@@ -43,6 +43,7 @@ struct AppSettings: Codable, Equatable {
         var saturation: Float
         var clarity: Float
         var sharpen: Float
+        var portraitAuto: Bool?
     }
 
     private static let key = "app.settings.v1"

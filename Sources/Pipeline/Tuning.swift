@@ -111,6 +111,18 @@ struct Tuning {
     /// Desenfoque mínimo de todo lo que no es la persona (0…1 del radio máximo),
     /// como GCam: el fondo se desenfoca aunque la profundidad diga que está cerca.
     var portraitMinBlur: Float = 0.6
+    /// Desenfoque automático (por defecto): más cerca el sujeto, más desenfoque,
+    /// como pasa con una lente real. Si no, se usa portraitBlur (apertura elegida).
+    var portraitBlurAuto = true
+
+    /// Apertura → radio del bokeh (fracción del ancho). f/1.4 ≈ el de GCam.
+    static func blur(forAperture f: Float) -> Float { 0.0168 / max(f, 0.5) }
+
+    /// Radio del bokeh para un sujeto que ocupa `coverage` (0…1) del cuadro.
+    func portraitBlurRadius(coverage: Float) -> Float {
+        guard portraitBlurAuto else { return portraitBlur }
+        return 0.008 + 0.016 * min(coverage.squareRoot() / 0.7, 1)
+    }
 
     // MARK: - Look (color y contraste local, medido sobre fotos de GCam)
     /// Multiplica la saturación del look (1 = como GCam).

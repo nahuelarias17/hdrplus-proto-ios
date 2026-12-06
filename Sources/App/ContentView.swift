@@ -21,9 +21,10 @@ final class AppModel: ObservableObject {
             motion.threshold = tuning.tripodSpeedRadPerSec
             let look = AppSettings.LookPrefs(portraitBlur: tuning.portraitBlur, portraitMinBlur: tuning.portraitMinBlur,
                                              saturation: tuning.lookSaturation, clarity: tuning.lookClarity,
-                                             sharpen: tuning.sharpenGlobalScale)
+                                             sharpen: tuning.sharpenGlobalScale,
+                                             portraitAuto: tuning.portraitBlurAuto)
             if settings.look != look { settings.look = look }
-            livePortrait.update(blur: tuning.portraitBlur, minBlur: tuning.portraitMinBlur)
+            livePortrait.update(tuning: tuning)
         }
     }
     @Published var settings = AppSettings.load() {
@@ -130,6 +131,7 @@ final class AppModel: ObservableObject {
             var t = tuning
             t.portraitBlur = l.portraitBlur
             t.portraitMinBlur = l.portraitMinBlur
+            t.portraitBlurAuto = l.portraitAuto ?? true
             t.lookSaturation = l.saturation
             t.lookClarity = l.clarity
             t.sharpenGlobalScale = l.sharpen
@@ -224,7 +226,7 @@ final class AppModel: ObservableObject {
     private func updateLivePortrait() {
         if mode == .portrait {
             let lp = livePortrait
-            lp.update(blur: tuning.portraitBlur, minBlur: tuning.portraitMinBlur)
+            lp.update(tuning: tuning)
             camera.portraitPreviewHandler = { lp.handle($0) }
             livePortraitOn = true
         } else {
@@ -742,7 +744,7 @@ struct ContentView: View {
                 Button { cycleGrid() } label: { Image(systemName: "grid").chip(highlight: model.settings.grid != .none) }
                 if model.mode.isPhoto {
                     Button { withAnimation(.easeOut(duration: 0.2)) { showLook.toggle() } } label: {
-                        Label(model.mode == .portrait ? String(format: "f/%.1f", fNumber) : "Ajustes",
+                        Label(model.mode == .portrait ? apertureLabel : "Ajustes",
                               systemImage: model.mode == .portrait ? "camera.aperture" : "slider.horizontal.3")
                             .chip(highlight: showLook)
                     }
@@ -783,13 +785,45 @@ struct ContentView: View {
 
     /// Desenfoque mostrado como apertura: más chico = más desenfoque (f/1.4 ≈ el de GCam).
     private var fNumber: Float { 0.0168 / max(model.tuning.portraitBlur, 0.001) }
+    private var apertureLabel: String {
+        model.tuning.portraitBlurAuto ? "f/ Auto" : String(format: "f/%.1f", fNumber)
+    }
+    /// Aperturas fijas, como en las apps de cámara (nil = automático).
+    private static let apertures: [Float?] = [nil, 1.4, 2, 2.8, 4, 8]
+
+    private var aperturePresets: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.apertures.indices, id: \.self) { i in
+                let f = Self.apertures[i]
+                let selected = f == nil ? model.tuning.portraitBlurAuto
+                    : (!model.tuning.portraitBlurAuto && abs(fNumber - f!) < 0.05)
+                Button {
+                    if let f {
+                        model.tuning.portraitBlurAuto = false
+                        model.tuning.portraitBlur = Tuning.blur(forAperture: f)
+                    } else {
+                        model.tuning.portraitBlurAuto = true
+                    }
+                } label: {
+                    Text(f.map { String(format: $0 < 2 || $0 == 2.8 ? "%.1f" : "%.0f", $0) } ?? "Auto")
+                        .font(.caption.bold())
+                        .foregroundColor(selected ? .black : .white)
+                        .padding(.horizontal, 9).padding(.vertical, 6)
+                        .background(Capsule().fill(selected ? Color.yellow : Color.white.opacity(0.15)))
+                }
+            }
+        }
+    }
 
     private var lookPanel: some View {
         VStack(spacing: 6) {
             if model.mode == .portrait {
-                quickSlider("Desenfoque", Binding(get: { fNumber },
-                                                  set: { model.tuning.portraitBlur = 0.0168 / $0 }),
-                            0.6...8, "f/%.1f", reversed: true)
+                aperturePresets
+                if !model.tuning.portraitBlurAuto {
+                    quickSlider("Ajuste fino", Binding(get: { fNumber },
+                                                       set: { model.tuning.portraitBlur = Tuning.blur(forAperture: $0) }),
+                                0.6...8, "f/%.1f", reversed: true)
+                }
                 quickSlider("Fondo mínimo", $model.tuning.portraitMinBlur, 0...1, "%.0f%%", scale: 100)
             }
             quickSlider("Saturación", $model.tuning.lookSaturation, 0...2, "×%.2f")
@@ -798,6 +832,7 @@ struct ContentView: View {
             Button("Restablecer") {
                 let d = Tuning()
                 model.tuning.portraitBlur = d.portraitBlur
+                model.tuning.portraitBlurAuto = d.portraitBlurAuto
                 model.tuning.portraitMinBlur = d.portraitMinBlur
                 model.tuning.lookSaturation = d.lookSaturation
                 model.tuning.lookClarity = d.lookClarity

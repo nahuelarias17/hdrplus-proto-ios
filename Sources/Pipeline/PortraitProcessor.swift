@@ -156,7 +156,8 @@ final class PortraitProcessor {
         }
 
         while faces.count < 4 { faces.append(.zero) }
-        var p = PortraitParams(maxRadius: tuning.portraitBlur * Float(source.width),
+        let coverage = Float(segArr.lazy.filter { $0 > 0.5 }.count) / Float(max(segArr.count, 1))
+        var p = PortraitParams(maxRadius: tuning.portraitBlurRadius(coverage: coverage) * Float(source.width),
                                brighten: tuning.portraitBrighten,
                                faceCount: UInt32(result.faces),
                                minBlur: fineMatte != nil ? tuning.portraitMinBlur : 0,

@@ -14,6 +14,8 @@ final class LivePortrait {
     private let visionQueue = DispatchQueue(label: "liveportrait.vision", qos: .userInitiated)
     private let lock = NSLock()
     private var mask: CIImage?           // 1 = sujeto, en coordenadas del cuadro
+    private var maskCoverage: Float = 0
+    private var tuning = Tuning()
     private var busy = false
     private var blur: Float = 0.012
     private var minBlur: Float = 0.6
@@ -24,6 +26,10 @@ final class LivePortrait {
 
     func update(blur: Float, minBlur: Float) {
         lock.lock(); self.blur = blur; self.minBlur = minBlur; lock.unlock()
+    }
+
+    func update(tuning t: Tuning) {
+        lock.lock(); tuning = t; blur = t.portraitBlur; minBlur = t.portraitMinBlur; lock.unlock()
     }
 
     /// Zoom digital del visor: se recorta acá, a resolución completa del sensor,
@@ -43,13 +49,14 @@ final class LivePortrait {
         lock.lock()
         let launch = !busy
         if launch { busy = true }
-        let m = mask, r = blur, mb = minBlur, z = zoom
+        let m = mask, mb = minBlur, z = zoom
+        let r = tuning.portraitBlurRadius(coverage: maskCoverage)
         lock.unlock()
         if launch {
             visionQueue.async { [self] in
                 let newMask = computeMask(pb)
                 lock.lock()
-                if let newMask { mask = newMask }
+                if let newMask { mask = newMask.0; maskCoverage = newMask.1 }
                 busy = false
                 lock.unlock()
             }
@@ -88,14 +95,15 @@ final class LivePortrait {
         sink.show(out, at: CMSampleBufferGetPresentationTimeStamp(sample))
     }
 
-    private func computeMask(_ pb: CVPixelBuffer) -> CIImage? {
+    private func computeMask(_ pb: CVPixelBuffer) -> (CIImage, Float)? {
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
         let seg = VNGeneratePersonSegmentationRequest()
         seg.qualityLevel = .balanced
         seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
         try? handler.perform([seg])
-        if let m = seg.results?.first?.pixelBuffer, coverage(m) > 0.01 {
-            return CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()])
+        if let m = seg.results?.first?.pixelBuffer {
+            let c = coverage(m)
+            if c > 0.01 { return (CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()]), c) }
         }
         // Objetos: la máscara de sujeto es más pesada; unas 4 veces por segundo.
         guard #available(iOS 17.0, *), Date().timeIntervalSince(lastObjectMask) > 0.25 else { return nil }
@@ -104,7 +112,13 @@ final class LivePortrait {
         try? handler.perform([fg])
         if let obs = fg.results?.first,
            let m = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
-            return CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()])
+            // Máscara en float: cobertura aproximada por la caja del sujeto.
+            let ci = CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()])
+            let avg = ci.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: ci.extent)])
+            var px = [Float](repeating: 0, count: 4)
+            self.ci.render(avg, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                           format: .RGBAf, colorSpace: nil)
+            return (ci, px[0])
         }
         return nil
     }
