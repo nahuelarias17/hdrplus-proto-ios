@@ -1,5 +1,6 @@
 import CoreImage
 import Metal
+import MetalPerformanceShaders
 import UniformTypeIdentifiers
 
 struct MergeParams {
@@ -34,6 +35,15 @@ struct HotPixelParams {
     var offset: Float
 }
 
+struct LookParams {
+    var satShadows: Float
+    var satHighlights: Float
+    var vibrance: Float
+    var clarity: Float
+}
+
+struct ZoomParams { var zoom: Float }
+
 struct PipelineReport {
     var kind: ShotKind = .normal
     var frames = 0
@@ -59,13 +69,15 @@ struct PipelineReport {
 /// Opciones de salida: recorte de Macro, relación de aspecto y espejado de la frontal.
 struct OutputOptions {
     var cropZoom: Float = 1
+    /// El pipeline RAW ya recortó en Metal (antes del retrato); acá no se repite.
+    var cropDoneInPipeline = false
     /// Ancho/alto deseado (0 = el del sensor).
     var aspect: Float = 0
     var mirror = false
 
     func apply(to image: CIImage) -> CIImage {
         var out = image
-        if cropZoom > 1.01 {
+        if cropZoom > 1.01 && !cropDoneInPipeline {
             // Macro: recorte central y vuelta al tamaño completo con Lanczos.
             let e = out.extent
             let cw = e.width / CGFloat(cropZoom), ch = e.height / CGFloat(cropZoom)
@@ -113,9 +125,9 @@ final class HDRPlusPipeline {
         self.tuning = tuning
     }
 
-    func makeSession(plan: ExposurePlan, portraitMode: Bool, depth: CIImage? = nil, output: OutputOptions = OutputOptions(),
+    func makeSession(plan: ExposurePlan, portraitMode: Bool, depth: CIImage? = nil, matte: CIImage? = nil, output: OutputOptions = OutputOptions(),
                      progress: @escaping (String) -> Void) -> BurstSession {
-        BurstSession(pipeline: self, tuning: tuning, plan: plan, portraitMode: portraitMode, depth: depth,
+        BurstSession(pipeline: self, tuning: tuning, plan: plan, portraitMode: portraitMode, depth: depth, matte: matte,
                      output: output, progress: progress)
     }
 }
@@ -127,6 +139,7 @@ final class BurstSession {
     private let plan: ExposurePlan
     private let portraitMode: Bool
     private let depth: CIImage?
+    private let matte: CIImage?
     private let output: OutputOptions
     private let progress: (String) -> Void
     private let start = Date()
@@ -148,8 +161,9 @@ final class BurstSession {
     private var cleansHotPixels: Bool { plan.kind == .night || plan.kind == .astro }
 
     init(pipeline: HDRPlusPipeline, tuning: Tuning, plan: ExposurePlan, portraitMode: Bool,
-         depth: CIImage?, output: OutputOptions, progress: @escaping (String) -> Void) {
+         depth: CIImage?, matte: CIImage?, output: OutputOptions, progress: @escaping (String) -> Void) {
         self.depth = depth
+        self.matte = matte
         self.output = output
         p = pipeline
         self.tuning = tuning
@@ -334,27 +348,57 @@ final class BurstSession {
         try p.toneMapper.apply(source: b, destination: a, gain: restore,
                                style: tuning.toneStyle(for: plan.kind), commandBuffer: cb)
 
+        // Look de GCam: claridad + saturación por luminancia (a → b), con la luma
+        // desenfocada a 1/4 de resolución como referencia de contraste local.
+        let qw = max(width / 4, 1), qh = max(height / 4, 1)
+        let q1 = try p.metal.makeTexture(.rgba16Float, width: qw, height: qh)
+        let q2 = try p.metal.makeTexture(.rgba16Float, width: qw, height: qh)
+        MPSImageBilinearScale(device: p.metal.device).encode(commandBuffer: cb, sourceTexture: a, destinationTexture: q1)
+        MPSImageGaussianBlur(device: p.metal.device, sigma: Float(qw) * 0.012)
+            .encode(commandBuffer: cb, sourceTexture: q1, destinationTexture: q2)
+        let ls = tuning.lookStyle(for: plan.kind)
+        var lp = LookParams(satShadows: ls.satShadows, satHighlights: ls.satHighlights,
+                            vibrance: ls.vibrance, clarity: ls.clarity)
         guard let enc2 = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
         enc2.setTexture(a, index: 0)
-        enc2.setTexture(b, index: 1)
+        enc2.setTexture(q2, index: 1)
+        enc2.setTexture(b, index: 2)
+        enc2.setBytes(&lp, length: MemoryLayout<LookParams>.stride, index: 0)
+        p.metal.dispatch(enc2, "look", width: width, height: height)
+        // Nitidez (b → a).
+        enc2.setTexture(b, index: 0)
+        enc2.setTexture(a, index: 1)
         enc2.setBytes(&sp, length: MemoryLayout<SharpenParams>.stride, index: 0)
         p.metal.dispatch(enc2, "sharpen", width: width, height: height)
+        // Zoom digital del RAW (a → b), antes del retrato para que coincida con la
+        // profundidad y el matte, que salen de una toma procesada ya con zoom.
+        var cur = a, other = b
+        if output.cropDoneInPipeline && output.cropZoom > 1.01 {
+            var zp = ZoomParams(zoom: output.cropZoom)
+            enc2.setTexture(a, index: 0)
+            enc2.setTexture(b, index: 1)
+            enc2.setBytes(&zp, length: MemoryLayout<ZoomParams>.stride, index: 0)
+            p.metal.dispatch(enc2, "zoom_crop", width: width, height: height)
+            cur = b
+            other = a
+        }
         enc2.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
 
-        var final = b
+        var final = cur
         if portraitMode {
             progress("Retrato: segmentando y desenfocando…")
-            let r = try p.portrait.process(source: b, destination: a, tuning: tuning, depth: depth)
+            let r = try p.portrait.process(source: cur, destination: other, tuning: tuning, depth: depth, matte: matte)
             report.faces = r.faces
-            report.extra = "\(r.subject)" + (r.hardwareDepth ? " · prof. cámara" : "") + (r.refined ? " · refinada GCam" : "")
-            final = a
+            report.extra = "\(r.subject)" + (r.appleMatte ? " · matte" : "") + (r.hardwareDepth ? " · prof. cámara" : "")
+                + (r.refined ? " · refinada GCam" : "")
+            final = other
         } else if plan.kind == .night || plan.kind == .astro {
             progress("Cielo: segmentando y limpiando…")
-            if let how = try p.sky.process(source: b, destination: a, kind: plan.kind, tuning: tuning) {
+            if let how = try p.sky.process(source: cur, destination: other, kind: plan.kind, tuning: tuning) {
                 report.extra = "cielo \(how)"
-                final = a
+                final = other
             }
         }
 

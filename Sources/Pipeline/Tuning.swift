@@ -108,6 +108,15 @@ struct Tuning {
     var portraitBrighten: Float = 0.25
     /// Cuánto crece el desenfoque con la distancia en profundidad al sujeto.
     var portraitDepthGain: Float = 3.0
+    /// Desenfoque mínimo de todo lo que no es la persona (0…1 del radio máximo),
+    /// como GCam: el fondo se desenfoca aunque la profundidad diga que está cerca.
+    var portraitMinBlur: Float = 0.6
+
+    // MARK: - Look (color y contraste local, medido sobre fotos de GCam)
+    /// Multiplica la saturación del look (1 = como GCam).
+    var lookSaturation: Float = 1.0
+    /// Multiplica el contraste local del look (1 = como GCam).
+    var lookClarity: Float = 1.0
 
     // MARK: - Larga exposición / Macro
     /// Duración de la ráfaga que se promedia (GCam Long Exposure: ~3 s).
@@ -127,12 +136,37 @@ struct Tuning {
     func toneStyle(for kind: ShotKind) -> ToneStyle {
         let s = hdrStrength
         switch kind {
-        case .normal, .longExposure, .highRes: return ToneStyle(ev: (-1.5 * s, 0, 1.0 * s), sigma: 0.2, saturation: 1.10,
-                                       blackLevel: 0.0, contrast: 0.25)
+        case .normal, .longExposure, .highRes: return ToneStyle(ev: (-1.5 * s, 0, 0.8 * s), sigma: 0.2, saturation: 1.10,
+                                       blackLevel: 0.01, contrast: 0.40)
         case .night:  return ToneStyle(ev: (-1.0 * s, 0, 1.3 * s), sigma: 0.2, saturation: 1.05,
                                        blackLevel: 0.02, contrast: 0.30)
         case .astro:  return ToneStyle(ev: (-1.0 * s, 0, 0.6 * s), sigma: 0.22, saturation: 1.0,
                                        blackLevel: 0.04, contrast: 0.35)
+        }
+    }
+}
+
+struct LookStyle {
+    var satShadows: Float
+    var satHighlights: Float
+    var vibrance: Float
+    var clarity: Float
+}
+
+extension Tuning {
+    /// Saturación y contraste local por tipo de toma. Los valores de foto se
+    /// ajustaron con una foto de GCam (saturación media ≈0.42, mucho contraste en
+    /// medios tonos, sombras profundas).
+    func lookStyle(for kind: ShotKind) -> LookStyle {
+        let k = lookSaturation, c = lookClarity
+        func sat(_ v: Float) -> Float { 1 + (v - 1) * k }
+        switch kind {
+        case .normal, .longExposure, .highRes:
+            return LookStyle(satShadows: sat(1.32), satHighlights: sat(1.18), vibrance: 0.55, clarity: 0.40 * c)
+        case .night:
+            return LookStyle(satShadows: sat(1.15), satHighlights: sat(1.15), vibrance: 0.5, clarity: 0.25 * c)
+        case .astro:
+            return LookStyle(satShadows: sat(1.05), satHighlights: sat(1.15), vibrance: 0.4, clarity: 0.15 * c)
         }
     }
 }

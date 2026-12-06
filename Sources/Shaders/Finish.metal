@@ -267,23 +267,26 @@ struct PortraitParams {
     float maxRadius;      // radio máximo del desenfoque, en píxeles
     float brighten;       // realce de caras (0 = nada)
     uint faceCount;       // hasta 4
-    uint pad;
+    float minBlur;        // desenfoque mínimo del fondo (0…1) cuando hay matte de persona
     float4 faces[4];      // centro x, centro y, radio x, radio y (normalizados, origen arriba-izq.)
 };
 
+// matte: 1 = sujeto nítido (alta resolución). amount: cuánto se desenfoca (profundidad).
 kernel void portrait_finish(texture2d<half, access::read> src [[texture(0)]],
-                            texture2d<float, access::sample> mask [[texture(1)]],
-                            texture2d<half, access::write> dst [[texture(2)]],
+                            texture2d<float, access::sample> matte [[texture(1)]],
+                            texture2d<float, access::sample> amount [[texture(2)]],
+                            texture2d<half, access::write> dst [[texture(3)]],
                             constant PortraitParams &p [[buffer(0)]],
                             uint2 gid [[thread_position_in_grid]]) {
     int w = dst.get_width(), h = dst.get_height();
     if (int(gid.x) >= w || int(gid.y) >= h) return;
     float2 size = float2(w, h);
     float2 uv = (float2(gid) + 0.5f) / size;
-    float fg = mask.sample(kLinear, uv).r;
+    float fg = clamp(matte.sample(kLinear, uv).r, 0.0f, 1.0f);
     float3 c = float3(src.read(gid).rgb);
 
-    // Realce de caras: ganancia suave dentro de una elipse algo más grande que la cara.
+    // Realce de caras: ganancia suave dentro de una elipse algo más grande que la
+    // cara, solo sobre el sujeto (si no, ilumina el fondo pegado a la cabeza).
     float boost = 0.0f;
     for (uint i = 0; i < min(p.faceCount, 4u); i++) {
         float4 f = p.faces[i];
@@ -291,37 +294,91 @@ kernel void portrait_finish(texture2d<half, access::read> src [[texture(0)]],
         float r = length(d);
         boost = max(boost, 1.0f - smoothstep(0.55f, 1.0f, r));
     }
+    boost *= fg;
     if (boost > 0.0f && p.brighten > 0.0f) {
         float3 l = float3(srgbDec(c.r), srgbDec(c.g), srgbDec(c.b)) * (1.0f + p.brighten * boost);
         c = float3(srgbEnc(l.r), srgbEnc(l.g), srgbEnc(l.b));
     }
 
     float bg = 1.0f - fg;
-    if (bg < 0.02f || p.maxRadius < 0.5f) {
+    float amt = max(clamp(amount.sample(kLinear, uv).r, 0.0f, 1.0f), p.minBlur);
+    float radius = p.maxRadius * amt;
+    if (bg < 0.02f || radius < 0.75f) {
         dst.write(half4(half3(c), 1.0h), gid);
         return;
     }
-    // Desenfoque de disco en lineal, con espiral de ángulo dorado. Solo se
-    // juntan muestras del fondo (no se "derrama" el sujeto sobre el fondo) y las
-    // altas luces pesan más, para que salgan discos de bokeh.
-    float radius = p.maxRadius * bg;
-    float3 acc = 0.0f;
-    float wsum = 0.0f;
-    const int N = 64;
+    // Desenfoque de disco en lineal, con espiral de ángulo dorado. Las muestras que
+    // caen sobre el sujeto no cuentan (peso bg³): así el sujeto no se derrama sobre
+    // el fondo y no queda un halo claro alrededor. Las altas luces pesan más (bokeh).
+    float3 cl = float3(srgbDec(c.r), srgbDec(c.g), srgbDec(c.b));
+    float3 acc = cl * (bg * bg * bg);
+    float wsum = bg * bg * bg;
+    const int N = 72;
     for (int i = 0; i < N; i++) {
         float rr = radius * sqrt((float(i) + 0.5f) / float(N));
         float a = float(i) * 2.39996323f;
         int2 q = clampXY(int2(float2(gid) + rr * float2(cos(a), sin(a))), w, h);
+        float sbg = 1.0f - clamp(matte.sample(kLinear, (float2(q) + 0.5f) / size).r, 0.0f, 1.0f);
+        float wb = sbg * sbg * sbg;
+        if (wb < 1e-4f) continue;
         float3 s = float3(src.read(uint2(q)).rgb);
         float3 sl = float3(srgbDec(s.r), srgbDec(s.g), srgbDec(s.b));
-        float sbg = 1.0f - mask.sample(kLinear, (float2(q) + 0.5f) / size).r;
         float lum = dot(sl, kLumaF);
-        float wgt = (0.05f + sbg) * (1.0f + 6.0f * max(lum - 0.7f, 0.0f));
+        float wgt = wb * (1.0f + 6.0f * max(lum - 0.7f, 0.0f));
         acc += wgt * sl;
         wsum += wgt;
     }
-    float3 blur = acc / max(wsum, 1e-6f);
-    float3 cl = float3(srgbDec(c.r), srgbDec(c.g), srgbDec(c.b));
+    float3 blur = wsum > 1e-5f ? acc / wsum : cl;
     float3 o = mix(cl, blur, smoothstep(0.0f, 1.0f, bg));
     dst.write(half4(half3(float3(srgbEnc(o.r), srgbEnc(o.g), srgbEnc(o.b))), 1.0h), gid);
+}
+
+// ---------------------------------------------------------------------------
+// Look de GCam: contraste local (claridad) y saturación por luminancia, en sRGB.
+// ---------------------------------------------------------------------------
+
+struct LookParams {
+    float satShadows;     // saturación en sombras
+    float satHighlights;  // saturación en luces
+    float vibrance;       // 0 = igual para todo; 1 = casi no toca lo ya saturado
+    float clarity;        // contraste local en medios tonos
+};
+
+kernel void look(texture2d<half, access::read> src [[texture(0)]],
+                 texture2d<float, access::sample> blur [[texture(1)]],
+                 texture2d<half, access::write> dst [[texture(2)]],
+                 constant LookParams &p [[buffer(0)]],
+                 uint2 gid [[thread_position_in_grid]]) {
+    uint w = dst.get_width(), h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float3 c = float3(src.read(gid).rgb);
+    float y = dot(c, kLumaF);
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float yb = dot(blur.sample(kLinear, uv).rgb, kLumaF);
+    float mid = 4.0f * y * (1.0f - y);
+    float yn = clamp(y + p.clarity * mid * (y - yb), 0.0f, 1.0f);
+    c += yn - y;
+
+    float mx = max(max(c.r, c.g), c.b), mn = min(min(c.r, c.g), c.b);
+    float s = mx > 1e-4f ? (mx - mn) / mx : 0.0f;
+    float sat = mix(p.satShadows, p.satHighlights, smoothstep(0.2f, 0.8f, yn));
+    sat = 1.0f + (sat - 1.0f) * (1.0f - p.vibrance * s);
+    float y2 = dot(c, kLumaF);
+    c = clamp(mix(float3(y2), c, sat), 0.0f, 1.0f);
+    dst.write(half4(half3(c), 1.0h), gid);
+}
+
+// Zoom digital: recorte central 1/zoom y vuelta al tamaño completo (bilineal).
+// El RAW Bayer siempre llega con el campo completo del sensor, sin el zoom del visor.
+struct ZoomParams { float zoom; };
+
+kernel void zoom_crop(texture2d<half, access::sample> src [[texture(0)]],
+                      texture2d<half, access::write> dst [[texture(1)]],
+                      constant ZoomParams &p [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    uint w = dst.get_width(), h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    uv = 0.5f + (uv - 0.5f) / p.zoom;
+    dst.write(src.sample(kLinear, uv), gid);
 }

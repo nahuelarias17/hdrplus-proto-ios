@@ -6,7 +6,7 @@ struct PortraitParams {
     var maxRadius: Float
     var brighten: Float
     var faceCount: UInt32
-    var pad: UInt32 = 0
+    var minBlur: Float
     var faces: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
 }
 
@@ -34,10 +34,11 @@ final class PortraitProcessor {
         var subject = "—"
         var refined = false
         var hardwareDepth = false
+        var appleMatte = false
     }
 
     func process(source: MTLTexture, destination: MTLTexture, tuning: Tuning,
-                 depth: CIImage?) throws -> Result {
+                 depth: CIImage?, matte appleMatte: CIImage? = nil) throws -> Result {
         var result = Result()
         guard let image = bridge.ciImage(source) else { throw PipelineError.output }
 
@@ -57,9 +58,17 @@ final class PortraitProcessor {
         result.faces = faces.count
 
         var mask: CIImage?
+        // Matte fino (borde y pelo): el de Apple si vino con la toma de profundidad;
+        // si no, la máscara de Vision. Sin gestión de color: son valores 0…1.
+        var fineMatte: CIImage?
         if let pb = seg.results?.first?.pixelBuffer, coverage(pb) > 0.01 {
             mask = CIImage(cvPixelBuffer: pb)
+            fineMatte = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()])
             result.subject = "persona"
+            if let appleMatte {
+                fineMatte = appleMatte
+                result.appleMatte = true
+            }
         } else if #available(iOS 17.0, *) {
             let fg = VNGenerateForegroundInstanceMaskRequest()
             try? handler.perform([fg])
@@ -115,29 +124,44 @@ final class PortraitProcessor {
             }
         }
         let focus = sum / max(n, 1)
-        // Cantidad de desenfoque: distancia en profundidad al plano de foco.
-        // El mapa guarda "cuánto es sujeto" (1 = nítido), que es lo que lee el kernel.
-        let keep: [Float] = (0..<(W * H)).map { i in
-            let amount = min(max(abs(depthArr[i] - focus) * tuning.portraitDepthGain - 0.05, 0), 1)
-            return max(1 - amount, min(segArr[i] * 1.2, 1) * (result.subject == "persona" ? 1 : 0.85))
+        // Cantidad de desenfoque (0…1): distancia en profundidad al plano de foco.
+        let amount: [Float] = (0..<(W * H)).map { i in
+            min(max(abs(depthArr[i] - focus) * tuning.portraitDepthGain - 0.05, 0), 1)
         }
-
-        let mw = max(source.width / 4, 1), mh = max(source.height / 4, 1)
-        guard let keepImg = bridge.ciImage(map: keep, width: W, height: H, orientation: rot) else {
+        guard let amountImg = bridge.ciImage(map: amount, width: W, height: H, orientation: rot, colorManaged: false) else {
             throw PipelineError.output
         }
-        let maskTex = try bridge.texture(from: keepImg, width: mw, height: mh, metal: metal)
+        let amountTex = try bridge.texture(from: amountImg, width: max(source.width / 8, 1),
+                                           height: max(source.height / 8, 1), metal: metal)
+
+        // Qué queda nítido. Con una persona manda el matte fino: la profundidad de la
+        // cámara es gruesa y "engorda" lo que está al lado (sillas, paredes), así que
+        // solo decide cuánto se desenfoca el fondo, no qué se salva.
+        let matteTex: MTLTexture
+        if let fineMatte {
+            matteTex = try bridge.texture(from: fit(fineMatte, to: image), width: max(source.width / 2, 1),
+                                          height: max(source.height / 2, 1), metal: metal)
+        } else {
+            let keep: [Float] = (0..<(W * H)).map { i in max(1 - amount[i], min(segArr[i] * 1.2, 1) * 0.85) }
+            guard let keepImg = bridge.ciImage(map: keep, width: W, height: H, orientation: rot, colorManaged: false) else {
+                throw PipelineError.output
+            }
+            matteTex = try bridge.texture(from: keepImg, width: max(source.width / 4, 1),
+                                          height: max(source.height / 4, 1), metal: metal)
+        }
 
         while faces.count < 4 { faces.append(.zero) }
         var p = PortraitParams(maxRadius: tuning.portraitBlur * Float(source.width),
                                brighten: tuning.portraitBrighten,
                                faceCount: UInt32(result.faces),
+                               minBlur: fineMatte != nil ? tuning.portraitMinBlur : 0,
                                faces: (faces[0], faces[1], faces[2], faces[3]))
         guard let cb = metal.queue.makeCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
         enc.setTexture(source, index: 0)
-        enc.setTexture(maskTex, index: 1)
-        enc.setTexture(destination, index: 2)
+        enc.setTexture(matteTex, index: 1)
+        enc.setTexture(amountTex, index: 2)
+        enc.setTexture(destination, index: 3)
         enc.setBytes(&p, length: MemoryLayout<PortraitParams>.stride, index: 0)
         metal.dispatch(enc, "portrait_finish", width: destination.width, height: destination.height)
         enc.endEncoding()

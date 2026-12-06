@@ -207,15 +207,15 @@ final class AppModel: ObservableObject {
         busy = true
         if mode == .portrait {
             message = "Retrato: midiendo profundidad…"
-            camera.captureDepth { [weak self] depth in
-                Task { @MainActor in self?.startBurst(depth: depth) }
+            camera.captureDepth { [weak self] depth, matte in
+                Task { @MainActor in self?.startBurst(depth: depth, matte: matte) }
             }
         } else {
-            startBurst(depth: nil)
+            startBurst(depth: nil, matte: nil)
         }
     }
 
-    private func startBurst(depth: CIImage?) {
+    private func startBurst(depth: CIImage?, matte: CIImage?) {
         guard let pipeline else { busy = false; return }
         var t = tuning
         if mode == .portrait { t.burstCount = t.portraitFrameCount }
@@ -228,10 +228,14 @@ final class AppModel: ObservableObject {
         pipeline.tuning = t
         let queue = processingQueue
         let state = ShotState()
-        let output = OutputOptions(cropZoom: mode == .macro ? max(camera.macroCrop, 1) : 1,
+        // El RAW llega siempre con el campo completo: el zoom del visor se aplica
+        // en el pipeline. Los frames procesados (frontal) ya vienen con zoom.
+        let rawZoom: Float = camera.hasRaw ? Float(max(zoom, 1)) : 1
+        var output = OutputOptions(cropZoom: rawZoom * (mode == .macro ? max(camera.macroCrop, 1) : 1),
                                    aspect: settings.aspect.value,
                                    mirror: settings.useFront && settings.mirrorFront)
-        let session = pipeline.makeSession(plan: plan, portraitMode: mode == .portrait, depth: depth,
+        output.cropDoneInPipeline = true
+        let session = pipeline.makeSession(plan: plan, portraitMode: mode == .portrait, depth: depth, matte: matte,
                                            output: output) { text in
             Task { @MainActor [weak self] in self?.message = text }
         }
@@ -846,6 +850,8 @@ struct SettingsView: View {
                     Stepper("Frames: \(model.tuning.burstCount)", value: $model.tuning.burstCount, in: 2...15)
                     slider("Subexposición", $model.tuning.underexposureEV, 0...3, "%.1f EV")
                     slider("Intensidad HDR", $model.tuning.hdrStrength, 0...2, "×%.2f")
+                    slider("Saturación", $model.tuning.lookSaturation, 0...2, "×%.2f")
+                    slider("Contraste local", $model.tuning.lookClarity, 0...2, "×%.2f")
                     VStack(alignment: .leading) {
                         Text(String(format: "Exposición máx.: %.0f ms", model.tuning.maxHandheldExposureMs))
                         Slider(value: $model.tuning.maxHandheldExposureMs, in: 10...model.tuning.maxExposureMs)
@@ -871,6 +877,7 @@ struct SettingsView: View {
                     slider("Desenfoque", $model.tuning.portraitBlur, 0...0.03, "%.3f")
                     slider("Realce de caras", $model.tuning.portraitBrighten, 0...0.6, "%.2f")
                     slider("Caída con la profundidad", $model.tuning.portraitDepthGain, 1...8, "%.1f")
+                    slider("Desenfoque mínimo del fondo", $model.tuning.portraitMinBlur, 0...1, "%.2f")
                 }
                 Section("Larga exposición") {
                     VStack(alignment: .leading) {

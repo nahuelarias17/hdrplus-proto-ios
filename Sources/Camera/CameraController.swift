@@ -177,7 +177,20 @@ final class CameraController: NSObject, ObservableObject {
         }
         session.beginConfiguration()
         photoOutput.isDepthDataDeliveryEnabled = m == .portrait && photoOutput.isDepthDataDeliverySupported
+        photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isDepthDataDeliveryEnabled
+            && photoOutput.isPortraitEffectsMatteDeliverySupported
         session.commitConfiguration()
+
+        // Cámara virtual (doble): en Retrato se fija la lente principal. Si al hacer
+        // zoom pasara al tele, cambian el ISO, los tiempos y el RAW en plena ráfaga.
+        if #available(iOS 15.0, *), let dev = device, dev.isVirtualDevice,
+           (try? dev.lockForConfiguration()) != nil {
+            let behavior: AVCaptureDevice.PrimaryConstituentDeviceSwitchingBehavior = m == .portrait ? .locked : .auto
+            if dev.activePrimaryConstituentDeviceSwitchingBehavior != behavior {
+                dev.setPrimaryConstituentDeviceSwitchingBehavior(behavior, restrictedSwitchingBehaviorConditions: [])
+            }
+            dev.unlockForConfiguration()
+        }
 
         if let dev = device {
             if m == .macro, dev.isAutoFocusRangeRestrictionSupported, (try? dev.lockForConfiguration()) != nil {
@@ -470,12 +483,20 @@ final class CameraController: NSObject, ObservableObject {
                 // ProRAW: una sola toma a máxima resolución (Apple ya fusiona varios frames).
                 let s = AVCapturePhotoSettings(rawPixelFormatType: self.rawFormat)
                 if #available(iOS 16.0, *) { s.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions }
-                self.photoOutput.capturePhoto(with: s, delegate: delegate)
+                self.safeCapture(s, delegate) { delegate.fail($0) }
                 return
+            }
+            // ISO y tiempo dentro del rango real del formato activo (fuera de rango,
+            // AVFoundation lanza una excepción y la app se cierra).
+            var iso = plan.iso, duration = plan.duration
+            if let f = self.device?.activeFormat {
+                iso = min(max(iso, f.minISO), f.maxISO)
+                if CMTimeCompare(duration, f.minExposureDuration) < 0 { duration = f.minExposureDuration }
+                if CMTimeCompare(duration, f.maxExposureDuration) > 0 { duration = f.maxExposureDuration }
             }
             let items = (0..<count).map { _ in
                 AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
-                    exposureDuration: plan.duration, iso: plan.iso)
+                    exposureDuration: duration, iso: iso)
             }
             let settings = self.rawFormat != 0
                 ? AVCapturePhotoBracketSettings(rawPixelFormatType: self.rawFormat, processedFormat: nil,
@@ -484,24 +505,48 @@ final class CameraController: NSObject, ObservableObject {
                                                 processedFormat: [AVVideoCodecKey: AVVideoCodecType.hevc],
                                                 bracketedSettings: items)
             settings.isLensStabilizationEnabled = self.photoOutput.isLensStabilizationDuringBracketedCaptureSupported
-            self.photoOutput.capturePhoto(with: settings, delegate: delegate)
+            self.safeCapture(settings, delegate) { delegate.fail($0) }
+        }
+    }
+
+    /// Llama a capturePhoto atrapando las excepciones de AVFoundation.
+    private func safeCapture(_ s: AVCapturePhotoSettings, _ d: AVCapturePhotoCaptureDelegate,
+                             onError: (Error) -> Void) {
+        var err: NSError?
+        if !HPTryObjC({ self.photoOutput.capturePhoto(with: s, delegate: d) }, &err) {
+            onError(err ?? CameraError.notReady)
         }
     }
 
     /// Retrato: una toma procesada con profundidad (cámara doble) antes de la ráfaga RAW.
-    /// Devuelve la disparidad normalizada a [0, 1] (1 = cerca), derecha.
-    func captureDepth(completion: @escaping @Sendable (CIImage?) -> Void) {
+    /// Devuelve la disparidad normalizada a [0, 1] (1 = cerca) y el matte de persona
+    /// de Apple (pelo incluido), los dos derechos.
+    func captureDepth(completion: @escaping @Sendable (CIImage?, CIImage?) -> Void) {
         sessionQueue.async {
-            guard self.photoOutput.isDepthDataDeliveryEnabled else { completion(nil); return }
+            guard self.photoOutput.isDepthDataDeliveryEnabled else { completion(nil, nil); return }
             let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
             s.isDepthDataDeliveryEnabled = true
+            s.isPortraitEffectsMatteDeliveryEnabled = self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
             let d = SinglePhotoDelegate { [weak self] photo in
                 self?.sessionQueue.async { self?.singleDelegate = nil }
-                completion(photo.flatMap(Self.normalizedDepth))
+                completion(photo.flatMap(Self.normalizedDepth), photo.flatMap(Self.matte))
             }
             self.singleDelegate = d
-            self.photoOutput.capturePhoto(with: s, delegate: d)
+            self.safeCapture(s, d) { _ in
+                self.singleDelegate = nil
+                completion(nil, nil)
+            }
         }
+    }
+
+    private static func matte(_ photo: AVCapturePhoto) -> CIImage? {
+        guard let m = photo.portraitEffectsMatte else { return nil }
+        var img = CIImage(cvPixelBuffer: m.mattingImage, options: [.colorSpace: NSNull()])
+        if let o = photo.metadata[kCGImagePropertyOrientation as String] as? UInt32,
+           let orient = CGImagePropertyOrientation(rawValue: o) {
+            img = img.oriented(orient)
+        }
+        return img
     }
 
     /// Alta resolución en iPhones sin ProRAW: HEIF a la resolución máxima del sensor.
@@ -726,6 +771,8 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
             requestMore()
         }
     }
+
+    func fail(_ error: Error) { finish(.failure(error)) }
 
     private func finish(_ result: Result<Int, Error>) {
         lock.lock()

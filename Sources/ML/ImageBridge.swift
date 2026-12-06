@@ -54,7 +54,7 @@ struct ImageBridge {
 
     /// Mapa w×h (fila 0 arriba) → CIImage en escala de grises, deshaciendo `orientation`.
     func ciImage(map: [Float], width w: Int, height h: Int,
-                 orientation: CGImagePropertyOrientation = .up) -> CIImage? {
+                 orientation: CGImagePropertyOrientation = .up, colorManaged: Bool = true) -> CIImage? {
         var bytes = map.map { UInt8(max(0, min(255, $0 * 255))) }
         let gray = CGColorSpaceCreateDeviceGray()
         guard let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
@@ -66,7 +66,9 @@ struct ImageBridge {
         case .left: inverse = .right
         default: inverse = orientation
         }
-        return CIImage(cgImage: cg).oriented(inverse)
+        // colorManaged = false: los valores pasan tal cual a la textura (sin linealizar).
+        let opts: [CIImageOption: Any] = colorManaged ? [:] : [.colorSpace: NSNull()]
+        return CIImage(cgImage: cg, options: opts).oriented(inverse)
     }
 
     /// Renderiza una CIImage (máscara) en una textura nueva del tamaño pedido, con la

@@ -38,3 +38,4 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nahue.hdrplusproto
         INFOPLIST_FILE: Support/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/ObjC/HDRPlusProto-Bridging-Header.h
