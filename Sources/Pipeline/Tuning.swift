@@ -156,6 +156,11 @@ struct Tuning {
     var vibranceBoost: Float = 0
     /// Viñeta 0…1 (modo Leica).
     var vignette: Float = 0
+    /// Botón AWB de LMC (ShotParams.recompute_wb_on_base_frame): el balance de
+    /// blancos se vuelve a medir sobre la foto fusionada.
+    var recomputeWB = false
+    /// Botón Upscale: factor de agrandado final (1 = nada).
+    var upscale: Float = 1
 
     // MARK: - Larga exposición / Macro
     /// Duración de la ráfaga que se promedia (GCam Long Exposure: ~3 s).

@@ -38,6 +38,12 @@ struct AppSettings: Codable, Equatable {
     var xmlProfile: Int?
     /// Ajustes de imagen elegidos por el usuario (se guardan entre sesiones).
     var look: LookPrefs?
+    /// Botones rápidos estilo LMC (opcional para no perder lo guardado antes).
+    var lmc: LMCButtons?
+    var buttons: LMCButtons {
+        get { lmc ?? LMCButtons() }
+        set { lmc = newValue }
+    }
 
     struct LookPrefs: Codable, Equatable {
         var portraitBlur: Float

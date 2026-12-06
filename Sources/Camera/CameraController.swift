@@ -38,6 +38,12 @@ final class CameraController: NSObject, ObservableObject {
     /// Cuadros del visor en Retrato (vista previa del desenfoque en vivo).
     var portraitPreviewHandler: ((CMSampleBuffer) -> Void)?
     var audioHandler: ((CMSampleBuffer) -> Void)?
+    /// Botón TF de LMC: sigue al sujeto tocado (cuadros del visor + Vision).
+    let tracker = FocusTracker()
+    private(set) var trackFocus = false
+    /// Botón HDRnet de LMC: HDR en vivo del visor.
+    private var previewHDR = false
+    private var lastFollow = CGPoint(x: -1, y: -1)
 
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
@@ -189,6 +195,55 @@ final class CameraController: NSObject, ObservableObject {
         case .movie: configureMovie(newMode, video)
         case .frames, .stitch: configureFrames(newMode, video)
         }
+        applyPreviewHDR()
+    }
+
+    // MARK: - Botones rápidos (TF, HDRnet)
+
+    func setTrackFocus(_ on: Bool) {
+        sessionQueue.async {
+            guard on != self.trackFocus else { return }
+            self.trackFocus = on
+            self.tracker.stop()
+            // Antes de arrancar solo queda anotado: la primera configuración lo usa.
+            if self.session.isRunning && self.mode.pipeline == .raw { self.applyMode(self.mode, video: self.lastVideo) }
+        }
+    }
+
+    /// El foco y la exposición siguen al sujeto (punto en coordenadas de dispositivo).
+    func follow(_ p: CGPoint) {
+        sessionQueue.async {
+            guard hypot(p.x - self.lastFollow.x, p.y - self.lastFollow.y) > 0.015,
+                  let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            self.lastFollow = p
+            if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = p }
+            if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+            if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = p }
+            if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+            dev.isSubjectAreaChangeMonitoringEnabled = false
+            dev.unlockForConfiguration()
+        }
+    }
+
+    func setPreviewHDR(_ on: Bool) {
+        sessionQueue.async {
+            self.previewHDR = on
+            self.applyPreviewHDR()
+        }
+    }
+
+    /// Si el formato activo admite HDR de video (el visor y los cuadros procesados).
+    var previewHDRSupported: Bool { device?.activeFormat.isVideoHDRSupported ?? false }
+
+    private func applyPreviewHDR() {
+        guard let dev = device, (try? dev.lockForConfiguration()) != nil else { return }
+        defer { dev.unlockForConfiguration() }
+        if previewHDR && dev.activeFormat.isVideoHDRSupported {
+            dev.automaticallyAdjustsVideoHDREnabled = false
+            dev.isVideoHDREnabled = true
+        } else {
+            dev.automaticallyAdjustsVideoHDREnabled = true
+        }
     }
 
     private func detachAll(keepAudio: Bool) {
@@ -267,7 +322,16 @@ final class CameraController: NSObject, ObservableObject {
                     }
                 }
             }
+        } else if trackFocus {
+            // Botón TF: cuadros del visor sin girar (orientación del sensor).
+            videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
+                                                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+            videoDataOutput.alwaysDiscardsLateVideoFrames = true
+            videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
+            if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
         }
+        tracker.rotated = m == .portrait
+        tracker.stop()
         session.commitConfiguration()
 
         // Cámara virtual (doble): en Retrato se fija la lente principal. Si al hacer
@@ -801,6 +865,7 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapt
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         if output === videoDataOutput {
+            if trackFocus && mode.pipeline == .raw { tracker.process(sampleBuffer) }
             if let h = frameHandler { h(sampleBuffer) } else { portraitPreviewHandler?(sampleBuffer) }
         } else {
             audioHandler?(sampleBuffer)

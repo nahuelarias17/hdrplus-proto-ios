@@ -423,6 +423,22 @@ final class BurstSession {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         guard var out = CIImage(mtlTexture: final, options: [.colorSpace: srgb]) else { throw PipelineError.output }
         out = output.apply(to: out)
+        if tuning.recomputeWB {
+            out = Self.rebalanceWhite(out, context: p.decoder.ciContext)
+            report.extra = [report.extra, "AWB"].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        if tuning.upscale > 1.01 {
+            // Tope de ~50 MP para no quedarse sin memoria al codificar.
+            let px = Float(out.extent.width * out.extent.height)
+            let k = min(tuning.upscale, (50_000_000 / max(px, 1)).squareRoot())
+            if k > 1.01 {
+                out = out.applyingFilter("CILanczosScaleTransform",
+                                         parameters: [kCIInputScaleKey: k, kCIInputAspectRatioKey: 1])
+                out = out.transformed(by: CGAffineTransform(translationX: -out.extent.minX, y: -out.extent.minY))
+                report.extra = [report.extra, String(format: "upscale ×%.2f", k)].filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+            }
+        }
         if let lut = tuning.lutName, let cube = LUTCache.shared.filter(named: lut) {
             cube.setValue(out, forKey: kCIInputImageKey)
             if var o = cube.outputImage {
@@ -443,6 +459,23 @@ final class BurstSession {
         }
         report.seconds = Date().timeIntervalSince(start)
         return (heic, report)
+    }
+
+    /// AWB sobre la foto fusionada: mundo gris (promedio en lineal) mezclado
+    /// al 60 % con el balance que ya tenía, con topes para no inventar dominantes.
+    static func rebalanceWhite(_ img: CIImage, context: CIContext) -> CIImage {
+        let avg = img.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: img.extent)])
+        var px = [Float](repeating: 0, count: 4)
+        context.render(avg, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBAf, colorSpace: nil)
+        let r = max(px[0], 1e-4), g = max(px[1], 1e-4), b = max(px[2], 1e-4)
+        let m = (r + g + b) / 3
+        func gain(_ c: Float) -> CGFloat { CGFloat(min(max(1 + 0.6 * (m / c - 1), 0.85), 1.2)) }
+        return img.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: gain(r), y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: gain(g), z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: gain(b), w: 0),
+        ])
     }
 
     private func sharpenParams(snr: Float) -> (strength: Float, threshold: Float) {

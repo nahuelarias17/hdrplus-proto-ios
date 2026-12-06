@@ -64,7 +64,8 @@ struct GCamXMLConfig {
 
     // MARK: - Carga
 
-    init(name: String, fileExtension: String = "xml", values: [String: String], profile: Int? = nil) {
+    init(name: String, fileExtension: String = "xml", values: [String: String], profile: Int? = nil,
+         colorMod: Bool = true) {
         self.name = name
         self.fileExtension = fileExtension
         self.values = values
@@ -75,12 +76,13 @@ struct GCamXMLConfig {
         let chosen = profile.flatMap { p in found.contains { $0.id == p } ? p : nil } ?? found.first?.id ?? 0
         selectedProfile = chosen
         var b = XMLBuilder(modder: modder, total: values.count, profile: chosen)
+        b.colorMod = colorMod
         XMLAdapters.run(modder, values, &b)
         profiles = b.finish()
         report = b.report
     }
 
-    init?(url: URL, profile: Int? = nil) {
+    init?(url: URL, profile: Int? = nil, colorMod: Bool = true) {
         guard let data = try? Data(contentsOf: url) else { return nil }
         let parser = PrefsParser()
         let xml = XMLParser(data: data)
@@ -89,7 +91,8 @@ struct GCamXMLConfig {
         _ = xml.parse()
         guard !parser.values.isEmpty else { return nil }
         self.init(name: url.deletingPathExtension().lastPathComponent,
-                  fileExtension: url.pathExtension.lowercased(), values: parser.values, profile: profile)
+                  fileExtension: url.pathExtension.lowercased(), values: parser.values, profile: profile,
+                  colorMod: colorMod)
     }
 
     var nickname: String? {
@@ -130,6 +133,35 @@ struct GCamXMLConfig {
         if let v = look.vibrance { t.vibranceBoost += v }
         if let v = look.vignette { t.vignette = v }
         return look.count
+    }
+
+    // MARK: - Botones rápidos de LMC
+
+    /// Exposición del botón EXP (Helper.GetAeCompension de LMC 8.4): un valor
+    /// por modo y por lente, en pasos del AE de Android (1/6 EV en los Pixel).
+    func autoExposure(lens: Lens, mode: CaptureMode) -> Float? {
+        let key: String
+        if mode == .portrait { key = "pref_exposure_portrait_option_available_key" }
+        else if mode == .night { key = "pref_exposure_ns_option_available_key" }
+        else if lens == .front { key = "pref_exposure_front_option_available_key" }
+        else if lens == .tele { key = "pref_exposure_tele_key" }
+        else if lens == .wide { key = "pref_exposure_wide_key" }
+        else { key = "pref_exposure_option_available_key" }
+        return number(key).map { min(max($0 / 6, -2), 2) }
+    }
+
+    /// Estado y visibilidad de los botones que trae la config (pref_show_button_*
+    /// y la clave que cada botón escribe en LMC). nil = la config no dice nada.
+    var lmcButtonState: (visible: Set<LMCButton>?, on: [LMCButton: Bool]) {
+        var visible = Set<LMCButton>(), anyShow = false
+        var on: [LMCButton: Bool] = [:]
+        for b in LMCButton.allCases {
+            for k in b.showKeys {
+                if let v = number(k) { anyShow = true; if v != 0 { visible.insert(b) } }
+            }
+            if let k = b.prefKey, let v = number(k) { on[b] = v != 0 }
+        }
+        return (anyShow ? visible : nil, on)
     }
 
     // MARK: - Opciones de la app (pref_*) → AppSettings / Tuning
@@ -378,6 +410,9 @@ enum XMLValue {
 /// Junta los valores de cada familia de claves por lente y los resume en un
 /// XMLLook (media geométrica para multiplicadores, con tope).
 struct XMLBuilder {
+    /// Botón JAWB de LMC (ColorMod): si está apagado, la saturación y el tono
+    /// por color de las opciones pref_satCCT / pref_*_hue no se aplican.
+    var colorMod = true
     enum Field: Hashable {
         case saturation, sharpen, luma, chroma, spatial, merge, contrast, clarity
         case shadows, highlights, white, exposure, black, dehaze, vibrance, vignette, lutIntensity
@@ -743,6 +778,7 @@ enum XMLAdapters {
         let colorIndex: [String: Int] = ["R": 0, "Y": 1, "G": 2, "C": 3, "B": 4, "M": 5]
         for (k, val) in v where k.hasPrefix("pref_satCCT_") || k.hasSuffix(where: "_hue_") || k.hasPrefix("pref_global_hue_") {
             used.insert(k)
+            guard b.colorMod else { b.unchanged(); continue }
             let parts = k.split(separator: "_").map(String.init)
             guard let id = parts.last, let lens = map[id] else { b.skip("Lente sin identificar"); continue }
             guard let x = XMLValue.number(val) else { b.unchanged(); continue }
@@ -773,7 +809,9 @@ enum XMLAdapters {
         struct Entry { let key: String; let base: String; let variant: String?; let slot: String; let value: String }
         // Perfil: 0 normal, 1 HSL, 2 LDR. Las claves de la variante elegida
         // reemplazan a las normales; las de otras variantes no se usan.
-        let wanted: String? = b.profile == 1 ? "_hsl" : (b.profile == 2 ? "_ldr" : nil)
+        // 3 = PRO: el botón PRO de LMC (pref_enable_pro_key) aplica el juego *_pro_key
+        // en lugar del normal (LibPatcher), igual que LDR con *_ldr_key.
+        let wanted: String? = [1: "_hsl", 2: "_ldr", 3: "_pro"][b.profile]
         var effective: [String: Entry] = [:]
         var overrides: [Entry] = []
         var ids = Set<String>()
@@ -786,7 +824,7 @@ enum XMLAdapters {
             let e = Entry(key: k, base: base, variant: g(2), slot: slot, value: val)
             if Int(slot) != nil { ids.insert(slot) }
             switch e.variant {
-            case nil, "_pro": effective["\(base)|\(slot)|\(e.variant ?? "")"] = e
+            case nil: effective["\(base)|\(slot)|"] = e
             case wanted: overrides.append(e)
             default:
                 used.insert(k)
@@ -811,8 +849,7 @@ enum XMLAdapters {
             used.insert(e.key)
             let raw = e.value.trimmingCharacters(in: .whitespaces)
             if raw.isEmpty || raw == "0" { b.unchanged(); continue }
-            guard var lens = map[e.slot] else { b.skip("Lente sin identificar"); continue }
-            if e.variant == "_pro" { lens = .mp48 }
+            guard let lens = map[e.slot] else { b.skip("Lente sin identificar"); continue }
             let isPlainNumber = Float(raw) != nil && !raw.contains(where: { $0.isLetter })
             let x = isPlainNumber ? Float(raw) : XMLValue.decodePatch(raw)
             guard let x else { b.skip("Valor ilegible"); continue }
@@ -847,6 +884,7 @@ enum XMLAdapters {
             if let m = lmcPref.firstMatch(in: k, range: r) {
                 func g(_ i: Int) -> String? { Range(m.range(at: i), in: k).map { String(k[$0]) } }
                 used.insert(k)
+                guard b.colorMod else { b.unchanged(); continue }
                 guard let what = g(1), let x = XMLValue.number(val) else { b.unchanged(); continue }
                 guard let lens = map[g(2) ?? g(3) ?? "main"] else { b.skip("Lente sin identificar"); continue }
                 if what == "satCCT" {
@@ -1049,12 +1087,13 @@ enum XMLAdapters {
             }
         case .lmc:
             func has(_ variant: String) -> Bool {
-                v.contains { ($0.key.contains("\(variant)_key") || $0.key.contains("_user_curve\(variant)_")
+                v.contains { $0.key.hasPrefix("lib_") && ($0.key.contains("\(variant)_key") || $0.key.contains("_user_curve\(variant)_")
                     || $0.key.contains("_user_gamma\(variant)_")) && !$0.value.isEmpty && $0.value != "0" }
             }
             var out = [XMLStyleProfile(id: 0, title: "Normal")]
             if has("_hsl") { out.append(XMLStyleProfile(id: 1, title: "HSL")) }
             if has("_ldr") { out.append(XMLStyleProfile(id: 2, title: "LDR (noche)")) }
+            if has("_pro") { out.append(XMLStyleProfile(id: 3, title: "PRO")) }
             return out
         default:
             return []
@@ -1131,10 +1170,11 @@ enum GCamXMLStore {
         return names.sorted()
     }
 
-    static func load(_ name: String, profile: Int? = nil) -> GCamXMLConfig? {
+    static func load(_ name: String, profile: Int? = nil, colorMod: Bool = true) -> GCamXMLConfig? {
         for dir in [folder, GCamPack.documents] {
             for ext in ["xml", "agc"] {
-                if let cfg = GCamXMLConfig(url: dir.appendingPathComponent(name + "." + ext), profile: profile) { return cfg }
+                if let cfg = GCamXMLConfig(url: dir.appendingPathComponent(name + "." + ext), profile: profile,
+                                                colorMod: colorMod) { return cfg }
             }
         }
         return nil

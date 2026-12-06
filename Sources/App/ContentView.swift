@@ -139,10 +139,14 @@ final class AppModel: ObservableObject {
         }
         motion.start()
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-        if let name = settings.xmlConfig { xmlConfig = GCamXMLStore.load(name, profile: settings.xmlProfile) }
+        reloadXML()
+        camera.tracker.onMove = { [weak self] p in
+            Task { @MainActor in self?.tracked(p) }
+        }
         if settings.saveLocation { location.start() }
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
         camera.start(mode: mode, video: settings.video)
+        applyButtonEffects()
         updateLivePortrait()
         do {
             pipeline = try HDRPlusPipeline(tuning: tuning)
@@ -178,6 +182,8 @@ final class AppModel: ObservableObject {
             camera.setMode(mode, video: settings.video)
         }
         if !mode.detail.isEmpty { message = mode.detail }
+        trackBase = nil
+        if isOn(.exp) { exposureBias = autoEV }
     }
 
     func refreshPack() {
@@ -190,22 +196,145 @@ final class AppModel: ObservableObject {
     /// Elige un XML (o ninguno). Las opciones de la app (pref_*) se aplican ya;
     /// las del procesado (lib_*) en cada disparo, según la lente.
     func selectXML(_ name: String?) {
-        if name != settings.xmlConfig { settings.xmlProfile = nil }
+        let isNew = name != settings.xmlConfig
+        if isNew { settings.xmlProfile = nil }
         settings.xmlConfig = name
-        xmlConfig = name.flatMap { GCamXMLStore.load($0, profile: settings.xmlProfile) }
+        reloadXML()
         if let cfg = xmlConfig {
             var s = settings, t = tuning, ev = exposureBias
             cfg.applyPrefs(to: &s, tuning: &t, exposure: &ev)
+            // Botones rápidos: los que la config de LMC muestra y cómo los deja.
+            if isNew { adoptButtons(from: cfg, settings: &s) }
             settings = s
             tuning = t
             exposureBias = ev
+            if isNew {
+                reloadXML()
+                applyButtonEffects()
+            }
         }
     }
 
     /// Elige un perfil de estilo dentro de la config activa.
     func selectXMLProfile(_ id: Int) {
         settings.xmlProfile = id
-        if let name = settings.xmlConfig { xmlConfig = GCamXMLStore.load(name, profile: id) }
+        reloadXML()
+    }
+
+    private func reloadXML() {
+        xmlConfig = settings.xmlConfig.flatMap {
+            GCamXMLStore.load($0, profile: settings.xmlProfile, colorMod: settings.buttons.on.contains(.jawb))
+        }
+    }
+
+    // MARK: - Botones rápidos de LMC
+
+    private func adoptButtons(from cfg: GCamXMLConfig, settings s: inout AppSettings) {
+        let state = cfg.lmcButtonState
+        var b = s.buttons
+        if let v = state.visible { b.visible = LMCButton.allCases.filter { v.contains($0) } }
+        for (btn, on) in state.on {
+            switch btn {
+            case .af: s.manualFocusControl = on
+            case .ldr: if on { s.xmlProfile = 2 }
+            case .pro: if on { s.xmlProfile = 3 }
+            default: if on { b.on.insert(btn) } else { b.on.remove(btn) }
+            }
+        }
+        s.buttons = b
+    }
+
+    func isOn(_ b: LMCButton) -> Bool {
+        switch b {
+        case .af: return settings.manualFocusControl
+        case .ldr: return xmlConfig?.selectedProfile == 2
+        case .pro: return xmlConfig?.selectedProfile == 3
+        case .frames: return settings.buttons.frames > 0
+        case .ois: return settings.video.stabilization != .off
+        default: return settings.buttons.on.contains(b)
+        }
+    }
+
+    func buttonText(_ b: LMCButton) -> String {
+        switch b {
+        case .frames:
+            let n = settings.buttons.frames
+            return n == 0 ? "Cuadros Auto" : "Cuadros \(n)"
+        case .upscale where isOn(b): return String(format: "Upscale ×%.2g", settings.buttons.upscale)
+        case .exp where isOn(b): return String(format: "EXP %+.1f", autoEV)
+        default: return b.title
+        }
+    }
+
+    func toggle(_ b: LMCButton) {
+        var bs = settings.buttons
+        switch b {
+        case .af:
+            settings.manualFocusControl.toggle()
+            if !settings.manualFocusControl { setManualFocus(nil) }
+        case .ldr, .pro:
+            let id = b == .ldr ? 2 : 3
+            guard let cfg = xmlConfig, cfg.styleProfiles.contains(where: { $0.id == id }) else {
+                message = xmlConfig == nil ? "\(b.title): elegí una config XML de LMC en Configuración"
+                    : "\(b.title): la config activa no trae ajustes \(b.title)"
+                return
+            }
+            selectXMLProfile(cfg.selectedProfile == id ? 0 : id)
+        case .frames:
+            let steps = LMCButtons.frameSteps
+            let i = steps.firstIndex(of: bs.frames) ?? 0
+            bs.frames = steps[(i + 1) % steps.count]
+            settings.buttons = bs
+            message = bs.frames == 0 ? "Cuadros: automático" : "Cuadros: \(bs.frames) por toma"
+            return
+        case .ois:
+            settings.video.stabilization = settings.video.stabilization == .off ? .standard : .off
+        default:
+            if bs.on.contains(b) { bs.on.remove(b) } else { bs.on.insert(b) }
+            settings.buttons = bs
+            applyButtonEffect(b)
+        }
+        var text = "\(b.title): \(isOn(b) ? "activado" : "desactivado")"
+        if b == .hdrnet && isOn(b) && !camera.previewHDRSupported { text += " (se usa en video; este formato de foto no tiene HDR en vivo)" }
+        if b == .tf && isOn(b) { text += " · tocá el sujeto" }
+        message = text
+    }
+
+    private func applyButtonEffect(_ b: LMCButton) {
+        switch b {
+        case .jawb: reloadXML()
+        case .hdrnet: camera.setPreviewHDR(isOn(.hdrnet))
+        case .tf:
+            camera.setTrackFocus(isOn(.tf))
+            if !isOn(.tf) { trackBase = nil }
+        case .exp: exposureBias = autoEV
+        default: break
+        }
+    }
+
+    private func applyButtonEffects() {
+        camera.setPreviewHDR(isOn(.hdrnet))
+        camera.setTrackFocus(isOn(.tf))
+        if isOn(.exp) { exposureBias = autoEV }
+    }
+
+    /// Exposición del botón EXP para el modo y la lente actuales (0 si está apagado).
+    var autoEV: Float {
+        guard settings.buttons.on.contains(.exp) else { return 0 }
+        return xmlConfig?.autoExposure(lens: xmlLens, mode: mode) ?? 0
+    }
+
+    /// Botón TF: punto de partida (dispositivo y pantalla) para mover el aro.
+    private var trackBase: (dev: CGPoint, screen: CGPoint)?
+
+    private func tracked(_ p: CGPoint?) {
+        guard let p, let base = trackBase else { trackBase = nil; return }
+        camera.follow(p)
+        if focusPoint != nil {
+            // Trasera en vertical: x del sensor = hacia abajo, y del sensor = hacia la izquierda.
+            let w = UIScreen.main.bounds.width, h = w * 4 / 3
+            focusPoint = CGPoint(x: base.screen.x - (p.y - base.dev.y) * w, y: base.screen.y + (p.x - base.dev.x) * h)
+        }
     }
 
     func importXML(_ urls: [URL]) -> String {
@@ -270,12 +399,16 @@ final class AppModel: ObservableObject {
         let b = UIScreen.main.bounds
         let s = previewScale
         let screen = CGPoint(x: b.midX + (viewPoint.x - b.midX) * s, y: b.midY + (viewPoint.y - b.midY) * s)
-        guard screen.y > 110, screen.y < b.height - 280 else { return }
+        guard screen.y > (settings.buttons.visible.isEmpty ? 110 : 150), screen.y < b.height - 280 else { return }
         focusPoint = screen
         scheduleFocusHide()
-        exposureBias = 0
+        exposureBias = autoEV
         manualFocusOn = false
         camera.focus(at: devicePoint)
+        if settings.buttons.on.contains(.tf) && mode.isPhoto {
+            trackBase = (devicePoint, screen)
+            camera.tracker.start(devicePoint: devicePoint)
+        }
     }
 
     func pinched(_ scale: CGFloat, ended: Bool) {
@@ -292,10 +425,12 @@ final class AppModel: ObservableObject {
     }
 
     func setZoom(_ z: CGFloat) {
+        let lensBefore = xmlLens
         livePortrait.update(zoom: camera.residualZoom(z, mode: mode))
         zoom = z
         pinchBase = z
         camera.setZoomFactor(z)
+        if isOn(.exp) && xmlLens != lensBefore { exposureBias = autoEV }
     }
 
     func setManualFocus(_ v: Float?) {
@@ -376,7 +511,13 @@ final class AppModel: ObservableObject {
         guard let pipeline else { busy = false; return }
         var t = tuning
         if mode == .portrait { t.burstCount = t.portraitFrameCount }
-        xmlConfig?.apply(to: &t, lens: xmlLens)
+        // Botones rápidos de LMC.
+        let bs = settings.buttons
+        if bs.frames > 0 { t.burstCount = bs.frames; t.nightFrameCount = bs.frames }
+        if bs.on.contains(.pat) { xmlConfig?.apply(to: &t, lens: xmlLens) }
+        if bs.on.contains(.awb) { t.recomputeWB = true }
+        if bs.on.contains(.leica) { t.vignette = max(t.vignette, 0.4) }
+        if bs.on.contains(.upscale) { t.upscale = bs.upscale }
         let kind = shotKind
         guard let plan = camera.plan(tuning: t, kind: kind) else {
             message = CameraError.notReady.localizedDescription
@@ -702,6 +843,7 @@ struct ContentView: View {
 
             VStack(spacing: 8) {
                 topBar
+                if !model.isRecording { quickButtons }
                 Spacer()
                 sideControls
                 if showLook && model.mode.isPhoto && !model.isRecording { lookPanel }
@@ -794,6 +936,25 @@ struct ContentView: View {
         }
         .padding(.horizontal)
         .padding(.top, 8)
+    }
+
+    // MARK: - Botones rápidos de LMC
+
+    @ViewBuilder private var quickButtons: some View {
+        let list = model.settings.buttons.visible.filter { model.mode.isPhoto || !$0.photoOnly }
+        if !list.isEmpty && model.mode.pipeline != .stitch {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(list) { b in
+                        Button { model.toggle(b) } label: {
+                            Text(model.buttonText(b)).chip(highlight: model.isOn(b))
+                        }
+                        .disabled(model.busy)
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
     }
 
     // MARK: - Ajustes rápidos de imagen (como el panel de GCam)
@@ -898,7 +1059,7 @@ struct ContentView: View {
         HStack {
             Spacer()
             VStack(spacing: 14) {
-                if model.focusPoint != nil {
+                if model.focusPoint != nil || model.isOn(.expSlide) {
                     VStack(spacing: 2) {
                         Image(systemName: "sun.max").foregroundColor(.white)
                         Slider(value: $model.exposureBias, in: -2...2)
@@ -1159,6 +1320,30 @@ struct SettingsView: View {
                     Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
                     Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
+                }
+                Section {
+                    ForEach(LMCButton.allCases) { b in
+                        Toggle(isOn: Binding(
+                            get: { model.settings.buttons.visible.contains(b) },
+                            set: { show in
+                                var bs = model.settings.buttons
+                                bs.visible.removeAll { $0 == b }
+                                if show { bs.visible = LMCButton.allCases.filter { bs.visible.contains($0) || $0 == b } }
+                                model.settings.buttons = bs
+                            })) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(b.title)
+                                Text(b.detail).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    Picker("Factor de Upscale", selection: $model.settings.buttons.upscale) {
+                        ForEach(LMCButtons.upscaleSteps, id: \.self) { Text(String(format: "×%.2g", $0)).tag($0) }
+                    }
+                } header: {
+                    Text("Botones rápidos (estilo LMC)")
+                } footer: {
+                    Text("Aparecen debajo de la barra de arriba. Al elegir una config de LMC se muestran los que esa config tiene activados (pref_show_button_*) y quedan como ella los deja.")
                 }
                 Section("Foto (HDR+)") {
                     Stepper("Frames: \(model.tuning.burstCount)", value: $model.tuning.burstCount, in: 2...15)
