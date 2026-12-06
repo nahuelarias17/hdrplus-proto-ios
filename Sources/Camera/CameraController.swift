@@ -808,9 +808,15 @@ final class CameraController: NSObject, ObservableObject {
         frozenExposure = (CMTimeGetSeconds(dev.exposureDuration), dev.iso)
     }
 
+    /// Exposición del visor que usó el último plan (para el log).
+    private(set) var lastViewfinder: (duration: Double, iso: Float, frozen: Bool, mode: String) = (0, 0, false, "")
+
     func plan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
         guard let dev = device else { return nil }
         defer { frozenExposure = nil }
+        let modes: [AVCaptureDevice.ExposureMode: String] = [.locked: "fija", .autoExpose: "toque", .continuousAutoExposure: "continua", .custom: "manual"]
+        lastViewfinder = (frozenExposure?.duration ?? CMTimeGetSeconds(dev.exposureDuration),
+                          frozenExposure?.iso ?? dev.iso, frozenExposure != nil, modes[dev.exposureMode] ?? "?")
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
                                     astroSeconds: tuning.astroDuration.rawValue, viewfinder: frozenExposure)
     }

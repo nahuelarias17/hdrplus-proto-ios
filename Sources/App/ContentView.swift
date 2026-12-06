@@ -247,6 +247,7 @@ final class AppModel: ObservableObject {
         let isNew = name != settings.xmlConfig
         if isNew { settings.xmlProfile = nil }
         settings.xmlConfig = name
+        ShotLog.write("CONFIG " + (name ?? "ninguna"))
         reloadXML()
         if let cfg = xmlConfig {
             var s = settings, t = tuning, ev = exposureBias
@@ -492,6 +493,7 @@ final class AppModel: ObservableObject {
         exposureBias = autoEV
         manualFocusOn = false
         camera.focus(at: devicePoint, lock: lock)
+        ShotLog.write(String(format: "TOQUE%@ en (%.2f, %.2f) del sensor", lock ? " largo (fijo)" : "", devicePoint.x, devicePoint.y))
         if lock { message = "Foco y exposición fijos (tocá de nuevo para soltar)" }
         if settings.buttons.on.contains(.tf) && mode.isPhoto {
             trackBase = (devicePoint, screen)
@@ -634,9 +636,18 @@ final class AppModel: ObservableObject {
         }
         guard let plan = camera.plan(tuning: t, kind: kind) else {
             message = CameraError.notReady.localizedDescription
+            ShotLog.write("TOMA sin plan: cámara no lista")
+            endFlash()
             busy = false
             return
         }
+        let vf = camera.lastViewfinder
+        ShotLog.write(String(format: "TOMA %@ · tipo %@%@%@ · config %@ · visor 1/%.0f s ISO %.0f (TET %.1f, AE %@%@, sesgo %+.2f EV) · captura 1/%.0f s ISO %.0f · %ld cuadros · EV modo %+.2f · ganancia ×%.2f · base %@ · zoom %.2f",
+                             mode.rawValue, kind.rawValue, autoNightNow ? " (noche auto)" : "", flashing ? " · flash" : "",
+                             settings.xmlConfig ?? "—", 1 / max(vf.duration, 1e-6), vf.iso, vf.duration * Double(vf.iso),
+                             vf.mode, vf.frozen ? ", al tocar el obturador" : "", exposureBias,
+                             1 / max(plan.durationSeconds, 1e-6), plan.iso, plan.frameCount, t.shotEV, plan.restoreGain,
+                             t.neutralBase ? "HDR+ (curva de la config)" : "iCam", Double(zoom)))
         // Modelo de ruido: el manual de LMC (en ISO de Android) y la escala.
         if let m = t.manualNoise { t.noise = m.model(baseISO: plan.iso / max(plan.analogGain, 1e-3)) }
         if abs(t.noiseScale - 1) > 0.01 { t.noise = t.noise.scaled(t.noiseScale) }
@@ -688,6 +699,7 @@ final class AppModel: ObservableObject {
             queue.async {
                 if case .failure(let e) = result { state.error = e }
                 if let e = state.error {
+                    ShotLog.write("ERROR en la captura: \(e.localizedDescription)")
                     Task { @MainActor in
                         self?.message = e.localizedDescription
                         self?.busy = false
@@ -725,8 +737,11 @@ final class AppModel: ObservableObject {
                 switch saved {
                 case .success:
                     self.message = "Guardada en Fotos"
+                    ShotLog.write("LISTA \(summary) · \(data.count / 1024) KB")
                     self.busy = false
                 case .failure(let e):
+                    let ne = e as NSError
+                    ShotLog.write("ERROR al guardar: \(ne.domain) \(ne.code) \(ne.localizedDescription) · \(data.count / 1024) KB · \(summary)")
                     self.retrySave(data, image: image, error: e, location: loc)
                 }
             }
@@ -754,7 +769,9 @@ final class AppModel: ObservableObject {
                 switch saved {
                 case .success:
                     self.message = "Guardada como JPEG (Fotos rechazó el HEIC: error \(e.code), \(data.count / 1024) KB)"
+                    ShotLog.write("Guardada como JPEG (\(jpeg.count / 1024) KB)")
                 case .failure(let e2):
+                    ShotLog.write("ERROR también con JPEG: \((e2 as NSError).domain) \((e2 as NSError).code)")
                     self.message = "No se pudo guardar: \(e2.localizedDescription) · HEIC en Archivos → iCam → rechazadas"
                 }
                 self.busy = false
@@ -1488,6 +1505,7 @@ struct SettingsView: View {
     @State private var xmlResult = ""
     @State private var importResult = ""
     @State private var confirmReset = false
+    @State private var logsURL: URL?
 
     var body: some View {
         NavigationView {
@@ -1715,6 +1733,17 @@ struct SettingsView: View {
                         .font(.caption2).foregroundColor(.secondary)
                 } header: {
                     Text("Config XML de GCam")
+                }
+                Section {
+                    Button("Preparar logs para compartir") { logsURL = ShotLog.bundle() }
+                    if let url = logsURL {
+                        ShareLink(item: url) { Label("Compartir logs", systemImage: "square.and.arrow.up") }
+                    }
+                    Button("Borrar logs", role: .destructive) { ShotLog.clear(); logsURL = nil }
+                } header: {
+                    Text("Logs")
+                } footer: {
+                    Text("Cada toma queda anotada: exposición del visor y de la captura, cuadros, ganancia, modo, flash, noche automática y config, más los toques y los errores al guardar. También están en Archivos → iCam → logs.")
                 }
                 Section {
                     TextField("Nombre", text: $exportName)
