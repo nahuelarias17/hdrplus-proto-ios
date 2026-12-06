@@ -118,6 +118,17 @@ struct Tuning {
     /// Multiplica el contraste local del look (1 = como GCam).
     var lookClarity: Float = 1.0
 
+    // MARK: - Ajustes de config XML de GCam (LibPatcher); 1 = sin cambios
+    var lumaDenoiseScale: Float = 1
+    var spatialDenoiseScale: Float = 1
+    var globalContrastScale: Float = 1
+    var dehaze: Float = 0
+    var blackLevelOffset: Float = 0
+    var whitePointScale: Float = 1
+    /// Escala de la exposición sintética larga (sombras) y corta (luces).
+    var shadowsScale: Float = 1
+    var highlightsScale: Float = 1
+
     // MARK: - Larga exposición / Macro
     /// Duración de la ráfaga que se promedia (GCam Long Exposure: ~3 s).
     var longExposureSeconds: Double = 2.5
@@ -134,6 +145,15 @@ struct Tuning {
 
     /// Estilo de tono por tipo de toma: exposiciones sintéticas en EV respecto de la del visor.
     func toneStyle(for kind: ShotKind) -> ToneStyle {
+        var t = baseToneStyle(for: kind)
+        t.ev.0 *= max(highlightsScale, 0)
+        t.ev.2 *= max(shadowsScale, 0)
+        t.contrast = min(max(t.contrast * globalContrastScale, 0), 1)
+        t.blackLevel = min(max(t.blackLevel + blackLevelOffset + dehaze * 0.04, 0), 0.15)
+        return t
+    }
+
+    private func baseToneStyle(for kind: ShotKind) -> ToneStyle {
         let s = hdrStrength
         switch kind {
         case .normal, .longExposure, .highRes: return ToneStyle(ev: (-1.5 * s, 0, 0.8 * s), sigma: 0.2, saturation: 1.10,

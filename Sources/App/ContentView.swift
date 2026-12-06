@@ -37,6 +37,8 @@ final class AppModel: ObservableObject {
     @Published var zoom: CGFloat = 1
     @Published var torch = false { didSet { camera.setTorch(torch) } }
     @Published var packSummary = GCamPack.summary
+    @Published var xmlConfigs: [String] = GCamXMLStore.list()
+    @Published private(set) var xmlConfig: GCamXMLConfig?
     @Published var mode: CaptureMode = .photo {
         didSet { if mode != oldValue { modeChanged() } }
     }
@@ -78,6 +80,7 @@ final class AppModel: ObservableObject {
             .sink { [weak self] in self?.roll = $0 }.store(in: &subscriptions)
         motion.threshold = tuning.tripodSpeedRadPerSec
         motion.start()
+        if let name = settings.xmlConfig { xmlConfig = GCamXMLStore.load(name) }
         if settings.saveLocation { location.start() }
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
         camera.start(mode: mode, video: settings.video)
@@ -117,7 +120,42 @@ final class AppModel: ObservableObject {
         if !mode.detail.isEmpty { message = mode.detail }
     }
 
-    func refreshPack() { packSummary = GCamPack.summary }
+    func refreshPack() {
+        packSummary = GCamPack.summary
+        xmlConfigs = GCamXMLStore.list()
+    }
+
+    // MARK: - Config XML de GCam
+
+    /// Elige un XML (o ninguno). Las opciones de la app (pref_*) se aplican ya;
+    /// las del procesado (lib_*) en cada disparo, según la lente.
+    func selectXML(_ name: String?) {
+        settings.xmlConfig = name
+        xmlConfig = name.flatMap(GCamXMLStore.load)
+        if let cfg = xmlConfig {
+            var s = settings, t = tuning, ev = exposureBias
+            cfg.applyPrefs(to: &s, tuning: &t, exposure: &ev)
+            settings = s
+            tuning = t
+            exposureBias = ev
+        }
+    }
+
+    func importXML(_ urls: [URL]) -> String {
+        let names = GCamXMLStore.importFiles(urls)
+        refreshPack()
+        guard let last = names.last else { return "No se pudo leer ningún XML" }
+        selectXML(last)
+        return names.count == 1 ? "Importado y activo: \(last)" : "\(names.count) XML importados; activo: \(last)"
+    }
+
+    /// Lente del disparo, para elegir las claves lib_* del XML.
+    var xmlLens: GCamXMLConfig.Lens {
+        if settings.useFront { return .front }
+        if mode == .highRes { return .mp48 }
+        if mode == .macro && camera.macroCrop > 1 { return .wide }
+        return .main
+    }
 
     // MARK: - Gestos y controles
 
@@ -222,6 +260,7 @@ final class AppModel: ObservableObject {
         guard let pipeline else { busy = false; return }
         var t = tuning
         if mode == .portrait { t.burstCount = t.portraitFrameCount }
+        xmlConfig?.apply(to: &t, lens: xmlLens)
         let kind = shotKind
         guard let plan = camera.plan(tuning: t, kind: kind) else {
             message = CameraError.notReady.localizedDescription
@@ -831,6 +870,8 @@ private extension View {
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State private var importing = false
+    @State private var importingXML = false
+    @State private var xmlResult = ""
     @State private var importResult = ""
 
     var body: some View {
@@ -925,6 +966,26 @@ struct SettingsView: View {
                 } header: {
                     Text("Pack de GCam (local)")
                 }
+                Section {
+                    Picker("Config activa", selection: Binding(
+                        get: { model.settings.xmlConfig ?? "" },
+                        set: { model.selectXML($0.isEmpty ? nil : $0) })) {
+                        Text("Ninguna").tag("")
+                        ForEach(model.xmlConfigs, id: \.self) { Text($0).tag($0) }
+                    }
+                    if let cfg = model.xmlConfig {
+                        if let nick = cfg.nickname { Text("Config: \(nick)").font(.caption) }
+                        if let log = cfg.changelog {
+                            Text(log).font(.caption2).foregroundColor(.secondary).lineLimit(8)
+                        }
+                    }
+                    Button("Importar XML…") { importingXML = true }
+                    if !xmlResult.isEmpty { Text(xmlResult).font(.caption).foregroundColor(.secondary) }
+                    Text("Los XML de GCam (trCam, MGC, LibPatcher). Las opciones de la app se aplican al elegirlo; saturación, nitidez, denoise, contraste, sombras y luces se aplican en cada foto según la lente (principal, ultra gran angular, 48 MP, frontal).")
+                        .font(.caption2).foregroundColor(.secondary)
+                } header: {
+                    Text("Config XML de GCam")
+                }
                 Section("Avanzado") {
                     slider("Robustez del merge", $model.tuning.mergeRobustness, 0.5...20, "%.1f")
                     slider("Denoise de croma", $model.tuning.chromaDenoiseMultiplier, 0.5...4, "×%.1f")
@@ -933,12 +994,20 @@ struct SettingsView: View {
             }
             .navigationTitle("Configuración")
             .onAppear { model.refreshPack() }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { r in
+            .fileImporter(isPresented: Binding(get: { importing || importingXML },
+                                               set: { if !$0 { importing = false; importingXML = false } }),
+                          allowedContentTypes: [.item], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r {
-                    let n = GCamPack.importFiles(urls)
-                    importResult = "\(n) archivo(s) importado(s)"
-                    model.refreshPack()
+                    if importingXML {
+                        xmlResult = model.importXML(urls)
+                    } else {
+                        let n = GCamPack.importFiles(urls)
+                        importResult = "\(n) archivo(s) importado(s)"
+                        model.refreshPack()
+                    }
                 }
+                importing = false
+                importingXML = false
             }
         }
     }

@@ -32,6 +32,8 @@ struct AppSettings: Codable, Equatable {
     var manualFocusControl = false
     var useFront = false
     var video = VideoSettings()
+    /// Config XML de GCam activa (nombre del archivo en Documents/xml_configs).
+    var xmlConfig: String?
 
     private static let key = "app.settings.v1"
 

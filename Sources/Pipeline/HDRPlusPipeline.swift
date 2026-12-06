@@ -309,8 +309,8 @@ final class BurstSession {
         let nEff = Float(mergedCount)
         var dn = DenoiseParams(shot: mp.shot / nEff,
                                read: mp.read / nEff,
-                               lumaStrength: interpolate(tuning.lumaDenoiseStrengthBySNR, at: snrMerged),
-                               coarseStrength: interpolate(tuning.lumaCoarseStrengthBySNR, at: snrMerged),
+                               lumaStrength: interpolate(tuning.lumaDenoiseStrengthBySNR, at: snrMerged) * tuning.lumaDenoiseScale,
+                               coarseStrength: interpolate(tuning.lumaCoarseStrengthBySNR, at: snrMerged) * tuning.spatialDenoiseScale,
                                revert: interpolate(tuning.lumaRevertFactorBySNR, at: snrMerged),
                                chromaMultiplier: tuning.chromaDenoiseMultiplier)
 
@@ -318,7 +318,7 @@ final class BurstSession {
                                                            expectedFrames: plan.frameCount,
                                                            actualFrames: mergedCount,
                                                            target: tuning.targetMergedSNR)
-        let restore = plan.restoreGain * pow(2, report.partialBurstEV)
+        let restore = plan.restoreGain * pow(2, report.partialBurstEV) * tuning.whitePointScale
         report.restoreGain = restore
 
         let sh = sharpenParams(snr: snrMerged)
