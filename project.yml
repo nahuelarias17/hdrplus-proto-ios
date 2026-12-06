@@ -11,10 +11,12 @@ settings:
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
     MTL_FAST_MATH: "YES"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
 targets:
   HDRPlusProto:
     type: application
     platform: iOS
+    scheme: {}
     sources:
       - path: Sources
     info:
@@ -27,6 +29,11 @@ targets:
         NSCameraUsageDescription: "La app usa la cámara para capturar ráfagas RAW."
         NSPhotoLibraryAddUsageDescription: "La app guarda las fotos y videos en tu fototeca."
         NSMicrophoneUsageDescription: "La app graba el sonido de los videos."
+        NSMotionUsageDescription: "La app usa el movimiento para detectar el trípode y armar panoramas."
+        NSLocationWhenInUseUsageDescription: "La app guarda la ubicación en tus fotos si activás esa opción."
+        LSApplicationQueriesSchemes: [googlephotos]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nahue.hdrplusproto

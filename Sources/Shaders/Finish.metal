@@ -212,6 +212,54 @@ kernel void fusion_apply(texture2d<half, access::read> src [[texture(0)]],
 }
 
 // ---------------------------------------------------------------------------
+// Cielo nocturno (sky_optimization.cc + sky_luma_denoise de GCam)
+// ---------------------------------------------------------------------------
+// Dentro del cielo: denoise de luma más fuerte que no borra estrellas (rango
+// chico: lo que sobresale mucho del entorno se conserva), quita ruido de color
+// y oscurece un poco el fondo para que el cielo quede negro-azulado y no gris.
+
+struct SkyParams {
+    float darken;      // 0..1, cuánto oscurecer el fondo del cielo
+    float denoise;     // sigma de rango del denoise (en valores sRGB)
+    float desaturate;  // 0..1, cuánto croma quitar en el cielo
+    float pad;
+};
+
+kernel void sky_finish(texture2d<half, access::read> src [[texture(0)]],
+                       texture2d<float, access::sample> sky [[texture(1)]],
+                       texture2d<half, access::write> dst [[texture(2)]],
+                       constant SkyParams &p [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    int w = dst.get_width(), h = dst.get_height();
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+    float3 c = float3(src.read(gid).rgb);
+    float m = smoothstep(0.3f, 0.7f, sky.sample(kLinear, (float2(gid) + 0.5f) / float2(w, h)).r);
+    if (m < 0.01f) { dst.write(half4(half3(c), 1.0h), gid); return; }
+
+    float y0 = dot(c, kLumaF);
+    float ys = 0.0f, ws = 0.0f;
+    for (int dy = -3; dy <= 3; dy++) {
+        for (int dx = -3; dx <= 3; dx++) {
+            float3 s = float3(src.read(uint2(clampXY(int2(gid) + int2(dx, dy), w, h))).rgb);
+            float ys1 = dot(s, kLumaF);
+            float d = ys1 - y0;
+            float wgt = exp(-0.5f * float(dx * dx + dy * dy) / 4.0f) * exp(-0.5f * d * d / (p.denoise * p.denoise));
+            ys += wgt * ys1;
+            ws += wgt;
+        }
+    }
+    float yd = ys / max(ws, 1e-6f);
+    // Estrellas: si el píxel sobresale mucho del promedio local, no se toca su luma.
+    float star = smoothstep(2.0f * p.denoise, 4.0f * p.denoise, y0 - yd);
+    float yo = mix(yd, y0, star);
+    // Oscurecer el fondo (más en lo oscuro, nada en las estrellas).
+    yo = yo * (1.0f - p.darken * (1.0f - star) * (1.0f - smoothstep(0.2f, 0.6f, yo)));
+    float3 chroma = (c - y0) * (1.0f - p.desaturate);
+    float3 o = max(yo + chroma, 0.0f);
+    dst.write(half4(half3(mix(c, o, m)), 1.0h), gid);
+}
+
+// ---------------------------------------------------------------------------
 // Retrato: bokeh de disco + realce de caras (PortraitBrightening)
 // ---------------------------------------------------------------------------
 

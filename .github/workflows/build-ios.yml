@@ -20,11 +20,14 @@ jobs:
       - name: Generar proyecto
         run: xcodegen generate
 
+      - name: Instalar pods (TensorFlow Lite)
+        run: pod install --repo-update
+
       - name: Compilar (sin firma)
         run: |
           set -o pipefail
-          xcodebuild -project HDRPlusProto.xcodeproj \
-            -target HDRPlusProto \
+          xcodebuild -workspace HDRPlusProto.xcworkspace \
+            -scheme HDRPlusProto \
             -configuration Release \
             -sdk iphoneos \
             SYMROOT="$PWD/build" \

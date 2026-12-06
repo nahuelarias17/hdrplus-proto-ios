@@ -1,8 +1,9 @@
 import AVFoundation
+import CoreImage
 import ImageIO
 
 struct CapturedFrame {
-    /// DNG tal como lo entrega AVFoundation (RAW Bayer, sin procesar).
+    /// DNG tal como lo entrega AVFoundation (RAW Bayer o ProRAW, sin procesar).
     let dng: Data
     let iso: Float
     let exposureSeconds: Double
@@ -17,7 +18,7 @@ enum CameraError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .notReady: return "La cámara no está lista o no ofrece RAW."
+        case .notReady: return "La cámara no está lista para este modo."
         case .noFrames: return "La ráfaga no devolvió frames."
         case .recording(let s): return "Video: \(s)"
         }
@@ -31,15 +32,35 @@ final class CameraController: NSObject, ObservableObject {
     @Published var isReady = false
     @Published var isRecording = false
 
+    /// Frames de video (modos timelapse, video nocturno, panorama, photo sphere).
+    /// Se llama en `videoQueue`.
+    var frameHandler: ((CMSampleBuffer) -> Void)?
+    var audioHandler: ((CMSampleBuffer) -> Void)?
+
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
+    private let videoDataOutput = AVCaptureVideoDataOutput()
+    private let audioDataOutput = AVCaptureAudioDataOutput()
+    let videoQueue = DispatchQueue(label: "hdrplus.camera.frames", qos: .userInitiated)
     private let sessionQueue = DispatchQueue(label: "hdrplus.camera.session")
-    private var device: AVCaptureDevice?
+
+    private var wide: AVCaptureDevice?
+    private var dual: AVCaptureDevice?
+    private var ultraWide: AVCaptureDevice?
+    private var front: AVCaptureDevice?
+    /// Cámara frontal elegida por el usuario.
+    private(set) var useFront = false
+    /// Ráfaga con frames procesados (cámara sin RAW, p. ej. la frontal).
+    private(set) var processedBurst = false
+    private(set) var device: AVCaptureDevice?
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private var rawFormat: OSType = 0
+    private(set) var proRAW = false
+    private(set) var macroCrop: Float = 1
     private var activeBurst: BurstCaptureDelegate?
     private var recordingDelegate: RecordingDelegate?
+    private var singleDelegate: SinglePhotoDelegate?
     private(set) var mode: CaptureMode = .photo
 
     func start(mode: CaptureMode, video: VideoSettings) {
@@ -49,125 +70,260 @@ final class CameraController: NSObject, ObservableObject {
                 return
             }
             self.sessionQueue.async {
-                self.setupInput()
+                self.discoverDevices()
                 self.applyMode(mode, video: video)
                 if !self.session.isRunning { self.session.startRunning() }
             }
         }
     }
 
-    private func setupInput() {
-        guard videoInput == nil else { return }
-        guard let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-              let input = try? AVCaptureDeviceInput(device: dev) else {
-            publish("No se pudo abrir la cámara")
-            return
-        }
-        session.beginConfiguration()
-        if session.canAddInput(input) { session.addInput(input) }
-        session.commitConfiguration()
-        device = dev
-        videoInput = input
+    private func discoverDevices() {
+        guard wide == nil else { return }
+        wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        dual = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
+        ultraWide = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
+        front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
     }
 
-    /// Cambia de modo reconfigurando la sesión: los modos de foto usan el preset
-    /// `.photo` con salida RAW; el video elige un formato por resolución, fps y
-    /// estabilización, y suma micrófono y salida de película.
+    private func use(_ dev: AVCaptureDevice?) {
+        guard let dev, dev !== device, let input = try? AVCaptureDeviceInput(device: dev) else { return }
+        if let old = videoInput { session.removeInput(old) }
+        if session.canAddInput(input) {
+            session.addInput(input)
+            videoInput = input
+            device = dev
+        } else if let old = videoInput, session.canAddInput(old) {
+            session.addInput(old)
+        }
+    }
+
     func setMode(_ mode: CaptureMode, video: VideoSettings) {
         sessionQueue.async { self.applyMode(mode, video: video) }
     }
 
-    private func applyMode(_ newMode: CaptureMode, video: VideoSettings) {
-        guard let dev = device else { return }
-        mode = newMode
-        DispatchQueue.main.async { self.isReady = false }
-        if newMode == .video {
-            configureVideo(dev, video)
-        } else {
-            configurePhoto(dev)
+    func setFront(_ on: Bool, mode: CaptureMode, video: VideoSettings) {
+        sessionQueue.async {
+            self.useFront = on && self.front != nil
+            self.applyMode(mode, video: video)
         }
     }
 
-    private func configurePhoto(_ dev: AVCaptureDevice) {
-        session.beginConfiguration()
-        if session.outputs.contains(movieOutput) { session.removeOutput(movieOutput) }
-        if let a = audioInput { session.removeInput(a); audioInput = nil }
-        if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
-            session.addOutput(photoOutput)
+    /// Cámara trasera principal o la frontal, según la elección.
+    private var mainCamera: AVCaptureDevice? { useFront ? (front ?? wide) : wide }
+
+    private func applyMode(_ newMode: CaptureMode, video: VideoSettings) {
+        mode = newMode
+        DispatchQueue.main.async { self.isReady = false }
+        switch newMode.pipeline {
+        case .raw: configurePhoto(newMode)
+        case .movie: configureMovie(newMode, video)
+        case .frames, .stitch: configureFrames(newMode, video)
         }
+    }
+
+    private func detachAll(keepAudio: Bool) {
+        for o in session.outputs { session.removeOutput(o) }
+        if !keepAudio, let a = audioInput { session.removeInput(a); audioInput = nil }
+    }
+
+    private func attachAudio() {
+        guard audioInput == nil, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              let mic = AVCaptureDevice.default(for: .audio),
+              let a = try? AVCaptureDeviceInput(device: mic), session.canAddInput(a) else { return }
+        session.addInput(a)
+        audioInput = a
+    }
+
+    // MARK: - Foto (RAW)
+
+    private func configurePhoto(_ m: CaptureMode) {
+        session.beginConfiguration()
+        detachAll(keepAudio: false)
+        macroCrop = 1
+        switch m {
+        case _ where useFront: use(front)
+        case .portrait: use(dual ?? wide)
+        case .macro:
+            if let uw = ultraWide, uw.minimumFocusDistance > 0, uw.minimumFocusDistance < (wide?.minimumFocusDistance ?? 1000) {
+                use(uw)
+                macroCrop = 2
+            } else {
+                use(wide)
+            }
+        default: use(wide)
+        }
+        processedBurst = false
+        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
         photoOutput.maxPhotoQualityPrioritization = .quality
-        if photoOutput.isAppleProRAWSupported {
-            // Queremos el Bayer crudo, no ProRAW (que ya viene fusionado por Apple).
-            photoOutput.isAppleProRAWEnabled = false
+        proRAW = m == .highRes && photoOutput.isAppleProRAWSupported
+        if photoOutput.isAppleProRAWSupported { photoOutput.isAppleProRAWEnabled = proRAW }
+        if #available(iOS 16.0, *), let dev = device {
+            let dims = dev.activeFormat.supportedMaxPhotoDimensions
+            if let maxDim = dims.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) {
+                photoOutput.maxPhotoDimensions = maxDim
+            }
         }
         session.commitConfiguration()
-        setZoom(dev, 1)
 
-        let bayer = photoOutput.availableRawPhotoPixelFormatTypes.filter {
-            !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
+        // Retrato: la cámara doble tiene que dar RAW Bayer; si no, se vuelve a la principal.
+        var formats = rawFormats()
+        if m == .portrait, formats.isEmpty, device === dual {
+            session.beginConfiguration()
+            use(wide)
+            session.commitConfiguration()
+            formats = rawFormats()
         }
-        guard let format = bayer.first else {
-            publish("Este iPhone no ofrece RAW Bayer en esta cámara")
+        session.beginConfiguration()
+        photoOutput.isDepthDataDeliveryEnabled = m == .portrait && photoOutput.isDepthDataDeliverySupported
+        session.commitConfiguration()
+
+        if let dev = device {
+            if m == .macro, dev.isAutoFocusRangeRestrictionSupported, (try? dev.lockForConfiguration()) != nil {
+                dev.autoFocusRangeRestriction = .near
+                dev.unlockForConfiguration()
+            } else if dev.isAutoFocusRangeRestrictionSupported, (try? dev.lockForConfiguration()) != nil {
+                dev.autoFocusRangeRestriction = .none
+                dev.unlockForConfiguration()
+            }
+            setZoom(dev, 1)
+        }
+
+        guard let format = formats.first else {
+            rawFormat = 0
+            // Sin RAW (cámara frontal): la ráfaga usa frames procesados y el mismo merge.
+            processedBurst = m != .highRes
+            let front = useFront
+            DispatchQueue.main.async {
+                self.isReady = true
+                self.status = m == .highRes ? "Alta resolución (HEIF del sensor)"
+                    : (front ? "Frontal · ráfaga procesada" : "Ráfaga procesada (sin RAW)")
+            }
             return
         }
         rawFormat = format
-        let maxExp = CMTimeGetSeconds(dev.activeFormat.maxExposureDuration)
+        let maxExp = CMTimeGetSeconds(device?.activeFormat.maxExposureDuration ?? .zero)
+        let depth = photoOutput.isDepthDataDeliveryEnabled
+        let pro = proRAW
         DispatchQueue.main.async {
             self.isReady = true
-            self.status = String(format: "RAW listo · exposición máx. %.2f s", maxExp)
+            var s = String(format: "%@ listo · exp. máx. %.2f s", pro ? "ProRAW" : "RAW", maxExp)
+            if depth { s += " · profundidad" }
+            self.status = s
         }
     }
 
-    private func configureVideo(_ dev: AVCaptureDevice, _ vs: VideoSettings) {
-        session.beginConfiguration()
-        if session.outputs.contains(photoOutput) { session.removeOutput(photoOutput) }
-        if audioInput == nil, AVCaptureDevice.authorizationStatus(for: .audio) != .denied,
-           let mic = AVCaptureDevice.default(for: .audio),
-           let a = try? AVCaptureDeviceInput(device: mic), session.canAddInput(a) {
-            session.addInput(a)
-            audioInput = a
+    private func rawFormats() -> [OSType] {
+        photoOutput.availableRawPhotoPixelFormatTypes.filter {
+            proRAW ? AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) : !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
         }
-        if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
-            session.addOutput(movieOutput)
+    }
+
+    // MARK: - Video (película)
+
+    private func configureMovie(_ m: CaptureMode, _ base: VideoSettings) {
+        var vs = base
+        switch m {
+        case .slowMotion:
+            vs.resolution = .hd1080
+            vs.fps = base.slowMotionFps
+            vs.stabilization = .standard
+        case .cinematicPan:
+            vs.fps = 60
+            vs.stabilization = .active
+        default: break
+        }
+        session.beginConfiguration()
+        detachAll(keepAudio: true)
+        use(mainCamera)
+        attachAudio()
+        if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
+        session.sessionPreset = .inputPriority
+        let chosen = applyVideoFormat(vs, connection: { self.movieOutput.connection(with: .video) })
+        if let c = movieOutput.connection(with: .video), vs.hevc,
+           movieOutput.availableVideoCodecTypes.contains(.hevc) {
+            movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: c)
+        }
+        session.commitConfiguration()
+        if let dev = device { setZoom(dev, vs.stabilization.zoom) }
+        publishVideoReady(vs, chosen)
+    }
+
+    // MARK: - Frames (timelapse, video nocturno, panorama, photo sphere)
+
+    private func configureFrames(_ m: CaptureMode, _ base: VideoSettings) {
+        var vs = base
+        switch m {
+        case .timelapse:
+            vs.fps = 30
+        case .nightVideo:
+            vs.fps = 30
+            vs.resolution = .hd1080
+        default:
+            vs.fps = 30
+            vs.resolution = .hd1080
+            vs.stabilization = .off
+        }
+        session.beginConfiguration()
+        detachAll(keepAudio: m == .nightVideo)
+        use(m.pipeline == .stitch ? wide : mainCamera)
+        if m == .nightVideo { attachAudio() }
+        videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        videoDataOutput.alwaysDiscardsLateVideoFrames = m != .timelapse
+        videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
+        if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
+        if m == .nightVideo {
+            audioDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
+            if session.canAddOutput(audioDataOutput) { session.addOutput(audioDataOutput) }
         }
         session.sessionPreset = .inputPriority
+        let chosen = applyVideoFormat(vs, connection: { self.videoDataOutput.connection(with: .video) })
+        session.commitConfiguration()
+        if let dev = device {
+            setZoom(dev, 1)
+            if m == .nightVideo, (try? dev.lockForConfiguration()) != nil {
+                if dev.isLowLightBoostSupported { dev.automaticallyEnablesLowLightBoostWhenAvailable = true }
+                dev.unlockForConfiguration()
+            }
+        }
+        publishVideoReady(vs, chosen)
+    }
 
-        let format = pickVideoFormat(dev, vs)
-        var chosenStab: AVCaptureVideoStabilizationMode = .off
-        do {
-            try dev.lockForConfiguration()
-            if let format { dev.activeFormat = format }
+    @discardableResult
+    private func applyVideoFormat(_ vs: VideoSettings,
+                                  connection: () -> AVCaptureConnection?) -> AVCaptureVideoStabilizationMode {
+        guard let dev = device else { return .off }
+        if let format = pickVideoFormat(dev, vs), (try? dev.lockForConfiguration()) != nil {
+            dev.activeFormat = format
             let fps = Int32(vs.fps)
-            if dev.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= Double(fps) }) {
+            if format.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= Double(fps) }) {
                 dev.activeVideoMinFrameDuration = CMTime(value: 1, timescale: fps)
                 dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: fps)
             }
             dev.unlockForConfiguration()
-        } catch {
-            publish("No se pudo configurar el formato de video")
         }
-
-        if let c = movieOutput.connection(with: .video) {
-            chosenStab = vs.stabilization.candidates.first { dev.activeFormat.isVideoStabilizationModeSupported($0) } ?? .off
-            if c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = chosenStab }
+        var chosen: AVCaptureVideoStabilizationMode = .off
+        if let c = connection() {
+            chosen = vs.stabilization.candidates.first { dev.activeFormat.isVideoStabilizationModeSupported($0) } ?? .off
+            if c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = chosen }
             if #available(iOS 17.0, *) {
                 if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
             } else if c.isVideoOrientationSupported {
                 c.videoOrientation = .portrait
             }
-            if vs.hevc, movieOutput.availableVideoCodecTypes.contains(.hevc) {
-                movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: c)
-            }
         }
-        session.commitConfiguration()
-        setZoom(dev, vs.stabilization.zoom)
+        return chosen
+    }
 
+    private func publishVideoReady(_ vs: VideoSettings, _ stab: AVCaptureVideoStabilizationMode) {
+        guard let dev = device else { return }
         let d = CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription)
-        let stabName = Self.name(of: chosenStab)
+        let fps = Int((1 / CMTimeGetSeconds(dev.activeVideoMinFrameDuration)).rounded())
+        let stabName = Self.name(of: stab)
         DispatchQueue.main.async {
             self.isReady = true
-            self.status = "Video \(d.width)x\(d.height) · \(vs.fps) fps · estab. \(stabName)"
+            self.status = "\(d.width)x\(d.height) · \(fps) fps · estab. \(stabName)"
         }
     }
 
@@ -191,34 +347,104 @@ final class CameraController: NSObject, ObservableObject {
         dev.unlockForConfiguration()
     }
 
+    // MARK: - Controles (toque para enfocar, exposición, enfoque manual, zoom, linterna)
+
+    /// Punto en coordenadas de dispositivo (0..1), como lo da la vista previa.
+    func focus(at p: CGPoint) {
+        sessionQueue.async {
+            guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = p }
+            if dev.isFocusModeSupported(.autoFocus) { dev.focusMode = .autoFocus }
+            if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = p }
+            if dev.isExposureModeSupported(.autoExpose) { dev.exposureMode = .autoExpose }
+            dev.isSubjectAreaChangeMonitoringEnabled = true
+            dev.unlockForConfiguration()
+        }
+    }
+
+    func setExposureBias(_ ev: Float) {
+        sessionQueue.async {
+            guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            dev.setExposureTargetBias(min(max(ev, dev.minExposureTargetBias), dev.maxExposureTargetBias))
+            dev.unlockForConfiguration()
+        }
+    }
+
+    /// Enfoque manual: 0 = lo más cerca, 1 = infinito. nil vuelve al autofoco.
+    func setManualFocus(_ lens: Float?) {
+        sessionQueue.async {
+            guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            if let lens, dev.isLockingFocusWithCustomLensPositionSupported {
+                dev.setFocusModeLocked(lensPosition: min(max(lens, 0), 1))
+            } else if dev.isFocusModeSupported(.continuousAutoFocus) {
+                dev.focusMode = .continuousAutoFocus
+            }
+            dev.unlockForConfiguration()
+        }
+    }
+
+    func setZoomFactor(_ z: CGFloat) {
+        sessionQueue.async { if let dev = self.device { self.setZoom(dev, z) } }
+    }
+
+    func setTorch(_ on: Bool) {
+        sessionQueue.async {
+            guard let dev = self.device, dev.hasTorch, (try? dev.lockForConfiguration()) != nil else { return }
+            dev.torchMode = on ? .on : .off
+            dev.unlockForConfiguration()
+        }
+    }
+
+    /// Fija exposición y balance de blancos (panorama / photo sphere).
+    func lockExposure(_ locked: Bool) {
+        sessionQueue.async {
+            guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            if locked {
+                if dev.isExposureModeSupported(.locked) { dev.exposureMode = .locked }
+                if dev.isWhiteBalanceModeSupported(.locked) { dev.whiteBalanceMode = .locked }
+            } else {
+                if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+                if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { dev.whiteBalanceMode = .continuousAutoWhiteBalance }
+            }
+            dev.unlockForConfiguration()
+        }
+    }
+
+    /// Campo visual del lado largo del sensor, en radianes.
+    var fieldOfViewLong: Double {
+        Double(device?.activeFormat.videoFieldOfView ?? 65) * .pi / 180
+    }
+
     static func name(of m: AVCaptureVideoStabilizationMode) -> String {
         switch m {
         case .off: return "apagada"
         case .standard: return "estándar"
         case .cinematic: return "cinemática"
-        case .cinematicExtended: return "cinemática extendida"
+        case .cinematicExtended: return "activa"
         case .auto: return "auto"
-        default: return "mejorada"
+        default: return "bloqueada"
         }
     }
 
     // MARK: - Ráfagas RAW
 
-    /// Plan de exposición con el AE actual del visor.
     func plan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
         guard let dev = device else { return nil }
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
                                     astroSeconds: tuning.astroDuration.rawValue)
     }
 
-    /// Captura `plan.frameCount` frames RAW iguales y entrega cada uno apenas llega
+    var hasRaw: Bool { rawFormat != 0 }
+
+    /// Captura `plan.frameCount` frames RAW y entrega cada uno apenas llega
     /// (no se guardan todos: astro puede tener cientos). iOS limita la cantidad por
     /// pedido (`maxBracketedCapturePhotoCount`), así que se encadenan pedidos.
     func captureBurst(plan: ExposurePlan,
                       onFrame: @escaping @Sendable (CapturedFrame, Int) -> Void,
                       completion: @escaping @Sendable (Result<Int, Error>) -> Void) {
         sessionQueue.async {
-            guard let dev = self.device, self.mode.isPhoto, self.rawFormat != 0, self.activeBurst == nil else {
+            guard let dev = self.device, self.mode.isPhoto, self.rawFormat != 0 || self.processedBurst,
+                  self.activeBurst == nil else {
                 completion(.failure(CameraError.notReady))
                 return
             }
@@ -230,28 +456,105 @@ final class CameraController: NSObject, ObservableObject {
             }
             burst.requestNext = { [weak self, weak burst] count in
                 guard let self, let burst else { return }
-                self.issueBracket(count: count, plan: plan, delegate: burst)
+                self.issue(count: count, plan: plan, delegate: burst)
             }
             self.activeBurst = burst
-            burst.start(maxPerRequest: self.photoOutput.maxBracketedCapturePhotoCount)
+            let perRequest = plan.kind == .highRes ? 1 : self.photoOutput.maxBracketedCapturePhotoCount
+            burst.start(maxPerRequest: perRequest)
         }
     }
 
-    private func issueBracket(count: Int, plan: ExposurePlan, delegate: BurstCaptureDelegate) {
+    private func issue(count: Int, plan: ExposurePlan, delegate: BurstCaptureDelegate) {
         sessionQueue.async {
+            if plan.kind == .highRes {
+                // ProRAW: una sola toma a máxima resolución (Apple ya fusiona varios frames).
+                let s = AVCapturePhotoSettings(rawPixelFormatType: self.rawFormat)
+                if #available(iOS 16.0, *) { s.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions }
+                self.photoOutput.capturePhoto(with: s, delegate: delegate)
+                return
+            }
             let items = (0..<count).map { _ in
                 AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
                     exposureDuration: plan.duration, iso: plan.iso)
             }
-            let settings = AVCapturePhotoBracketSettings(rawPixelFormatType: self.rawFormat,
-                                                         processedFormat: nil,
-                                                         bracketedSettings: items)
+            let settings = self.rawFormat != 0
+                ? AVCapturePhotoBracketSettings(rawPixelFormatType: self.rawFormat, processedFormat: nil,
+                                                bracketedSettings: items)
+                : AVCapturePhotoBracketSettings(rawPixelFormatType: 0,
+                                                processedFormat: [AVVideoCodecKey: AVVideoCodecType.hevc],
+                                                bracketedSettings: items)
             settings.isLensStabilizationEnabled = self.photoOutput.isLensStabilizationDuringBracketedCaptureSupported
             self.photoOutput.capturePhoto(with: settings, delegate: delegate)
         }
     }
 
-    // MARK: - Video
+    /// Retrato: una toma procesada con profundidad (cámara doble) antes de la ráfaga RAW.
+    /// Devuelve la disparidad normalizada a [0, 1] (1 = cerca), derecha.
+    func captureDepth(completion: @escaping @Sendable (CIImage?) -> Void) {
+        sessionQueue.async {
+            guard self.photoOutput.isDepthDataDeliveryEnabled else { completion(nil); return }
+            let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            s.isDepthDataDeliveryEnabled = true
+            let d = SinglePhotoDelegate { [weak self] photo in
+                self?.sessionQueue.async { self?.singleDelegate = nil }
+                completion(photo.flatMap(Self.normalizedDepth))
+            }
+            self.singleDelegate = d
+            self.photoOutput.capturePhoto(with: s, delegate: d)
+        }
+    }
+
+    /// Alta resolución en iPhones sin ProRAW: HEIF a la resolución máxima del sensor.
+    func captureProcessedMax(completion: @escaping @Sendable (Data?) -> Void) {
+        sessionQueue.async {
+            let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            if #available(iOS 16.0, *) { s.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions }
+            s.photoQualityPrioritization = .quality
+            let d = SinglePhotoDelegate { [weak self] photo in
+                self?.sessionQueue.async { self?.singleDelegate = nil }
+                completion(photo?.fileDataRepresentation())
+            }
+            self.singleDelegate = d
+            self.photoOutput.capturePhoto(with: s, delegate: d)
+        }
+    }
+
+    private static func normalizedDepth(_ photo: AVCapturePhoto) -> CIImage? {
+        guard var depth = photo.depthData else { return nil }
+        if depth.depthDataType != kCVPixelFormatType_DisparityFloat32 {
+            depth = depth.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
+        }
+        let map = depth.depthDataMap
+        CVPixelBufferLockBaseAddress(map, [])
+        defer { CVPixelBufferUnlockBaseAddress(map, []) }
+        guard let base = CVPixelBufferGetBaseAddress(map) else { return nil }
+        let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+        let row = CVPixelBufferGetBytesPerRow(map) / 4
+        let p = base.assumingMemoryBound(to: Float32.self)
+        var vals: [Float] = []
+        vals.reserveCapacity(w * h / 4)
+        for y in stride(from: 0, to: h, by: 2) {
+            for x in stride(from: 0, to: w, by: 2) where p[y * row + x].isFinite { vals.append(p[y * row + x]) }
+        }
+        guard vals.count > 16 else { return nil }
+        vals.sort()
+        let lo = vals[vals.count / 50], hi = vals[vals.count * 49 / 50]
+        guard hi - lo > 1e-6 else { return nil }
+        for y in 0..<h {
+            for x in 0..<w {
+                let v = p[y * row + x]
+                p[y * row + x] = v.isFinite ? min(max((v - lo) / (hi - lo), 0), 1) : 0
+            }
+        }
+        var img = CIImage(cvPixelBuffer: map)
+        if let o = photo.metadata[kCGImagePropertyOrientation as String] as? UInt32,
+           let orient = CGImagePropertyOrientation(rawValue: o) {
+            img = img.oriented(orient)
+        }
+        return img
+    }
+
+    // MARK: - Video (grabación a archivo)
 
     func toggleRecording(completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
         sessionQueue.async {
@@ -259,7 +562,7 @@ final class CameraController: NSObject, ObservableObject {
                 self.movieOutput.stopRecording()
                 return
             }
-            guard self.mode == .video, self.session.outputs.contains(self.movieOutput) else {
+            guard self.mode.pipeline == .movie, self.session.outputs.contains(self.movieOutput) else {
                 completion(.failure(CameraError.notReady))
                 return
             }
@@ -276,12 +579,49 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    func setRecordingFlag(_ on: Bool) {
+        DispatchQueue.main.async { self.isRecording = on }
+    }
+
     static func requestMicrophone(_ done: @escaping () -> Void) {
         AVCaptureDevice.requestAccess(for: .audio) { _ in done() }
     }
 
     private func publish(_ text: String) {
         DispatchQueue.main.async { self.status = text }
+    }
+}
+
+extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        if output === videoDataOutput {
+            frameHandler?(sampleBuffer)
+        } else {
+            audioHandler?(sampleBuffer)
+        }
+    }
+}
+
+final class SinglePhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
+    private let completion: (AVCapturePhoto?) -> Void
+    private var done = false
+
+    init(completion: @escaping (AVCapturePhoto?) -> Void) {
+        self.completion = completion
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        guard !done else { return }
+        done = true
+        completion(error == nil ? photo : nil)
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput,
+                     didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        guard !done else { return }
+        done = true
+        completion(nil)
     }
 }
 
@@ -306,7 +646,7 @@ final class RecordingDelegate: NSObject, AVCaptureFileOutputRecordingDelegate {
     }
 }
 
-/// Entrega los frames de uno o varios pedidos de bracketing a medida que llegan.
+/// Entrega los frames de uno o varios pedidos a medida que llegan.
 final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     var requestNext: ((Int) -> Void)?
 
@@ -351,7 +691,7 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
             finish(.failure(error))
             return
         }
-        guard photo.isRawPhoto, let data = photo.fileDataRepresentation() else { return }
+        guard let data = photo.fileDataRepresentation() else { return }
         let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? plan.iso
         let exposure = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue
@@ -381,7 +721,6 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         if n >= target {
             finish(.success(n))
         } else if !gotNew {
-            // El pedido no devolvió nada: cortar con lo que haya para no quedar en bucle.
             finish(n > 0 ? .success(n) : .failure(CameraError.noFrames))
         } else {
             requestMore()

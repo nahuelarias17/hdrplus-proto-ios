@@ -4,3 +4,6 @@ Payload/
 *.ipa
 Support/Info.plist
 .DS_Store
+Pods/
+*.xcworkspace/
+Podfile.lock

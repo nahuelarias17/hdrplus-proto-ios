@@ -106,12 +106,28 @@ struct Tuning {
     var portraitBlur: Float = 0.012
     /// Realce de caras (PortraitBrighteningProcessor).
     var portraitBrighten: Float = 0.25
+    /// Cuánto crece el desenfoque con la distancia en profundidad al sujeto.
+    var portraitDepthGain: Float = 3.0
+
+    // MARK: - Larga exposición / Macro
+    /// Duración de la ráfaga que se promedia (GCam Long Exposure: ~3 s).
+    var longExposureSeconds: Double = 2.5
+    /// Recorte digital de Macro con la ultra gran angular (GCam recorta el centro).
+    var macroCrop: Float = 2.0
+
+    // MARK: - Video nocturno
+    /// Cuánto pesa el frame anterior en el denoise temporal (0 = nada).
+    var nightVideoTemporal: Float = 0.75
+    var nightVideoGain: Float = 2.0
+
+    // MARK: - Cielo (sky_optimization, MAPA 5.10)
+    var astroSkyDarken: Float = 0.35
 
     /// Estilo de tono por tipo de toma: exposiciones sintéticas en EV respecto de la del visor.
     func toneStyle(for kind: ShotKind) -> ToneStyle {
         let s = hdrStrength
         switch kind {
-        case .normal: return ToneStyle(ev: (-1.5 * s, 0, 1.0 * s), sigma: 0.2, saturation: 1.10,
+        case .normal, .longExposure, .highRes: return ToneStyle(ev: (-1.5 * s, 0, 1.0 * s), sigma: 0.2, saturation: 1.10,
                                        blackLevel: 0.0, contrast: 0.25)
         case .night:  return ToneStyle(ev: (-1.0 * s, 0, 1.3 * s), sigma: 0.2, saturation: 1.05,
                                        blackLevel: 0.02, contrast: 0.30)

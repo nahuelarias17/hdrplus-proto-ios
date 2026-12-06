@@ -1,20 +1,86 @@
 import AVFoundation
 
-/// Modos del carrusel, en el mismo orden que GCam (enum `iig` del APK:
-/// NIGHT, PORTRAIT, NONE = Foto, y el video aparte con `glj.VIDEO`).
+/// Modos de GCam (enum `iig` del APK + `glj.VIDEO`). Los cuatro principales van en
+/// el carrusel; el resto, en "Más", como en la app original.
 enum CaptureMode: String, CaseIterable, Identifiable {
     case night = "Noche"
     case portrait = "Retrato"
     case photo = "Foto"
     case video = "Video"
+    // "Más"
+    case panorama = "Panorama"            // iig.PANORAMA
+    case photosphere = "Photo Sphere"     // iig.PHOTOSPHERE
+    case slowMotion = "Cámara lenta"      // fzw SLOW_MOTION
+    case timelapse = "Timelapse"          // iig.TIMELAPSE
+    case longExposure = "Larga exposición" // iig.LANDSCAPE (motion blur)
+    case highRes = "Alta resolución"      // iig.HIGH_RESOLUTION
+    case macro = "Macro"                  // iig.MACRO_FOCUS
+    case nightVideo = "Video nocturno"    // iig.VIDEO_NIGHT_SIGHT
+    case cinematicPan = "Paneo cinemático" // iig.CINEMATIC
 
     var id: String { rawValue }
-    var isPhoto: Bool { self != .video }
+
+    static let carousel: [CaptureMode] = [.night, .portrait, .photo, .video]
+    static let more: [CaptureMode] = [.panorama, .photosphere, .slowMotion, .timelapse, .longExposure,
+                                      .highRes, .macro, .nightVideo, .cinematicPan]
+
+    enum Pipeline { case raw, movie, frames, stitch }
+
+    var pipeline: Pipeline {
+        switch self {
+        case .night, .portrait, .photo, .longExposure, .highRes, .macro: return .raw
+        case .video, .slowMotion, .cinematicPan: return .movie
+        case .timelapse, .nightVideo: return .frames
+        case .panorama, .photosphere: return .stitch
+        }
+    }
+
+    var isPhoto: Bool { pipeline == .raw }
+
+    var icon: String {
+        switch self {
+        case .night: return "moon.fill"
+        case .portrait: return "person.crop.circle"
+        case .photo: return "camera"
+        case .video: return "video"
+        case .panorama: return "pano"
+        case .photosphere: return "globe"
+        case .slowMotion: return "slowmo"
+        case .timelapse: return "timelapse"
+        case .longExposure: return "water.waves"
+        case .highRes: return "48.square"
+        case .macro: return "camera.macro"
+        case .nightVideo: return "moon.stars"
+        case .cinematicPan: return "video.badge.waveform"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .panorama: return "Girá despacio de izquierda a derecha."
+        case .photosphere: return "Apuntá en todas direcciones: se captura sola."
+        case .slowMotion: return "Graba a 120/240 fps y guarda el video ralentizado."
+        case .timelapse: return "Acelera la escena ×5 a ×120."
+        case .longExposure: return "Desenfoca lo que se mueve (agua, autos) con el fondo nítido."
+        case .highRes: return "Foto de máxima resolución del sensor."
+        case .macro: return "Enfoque cercano con la ultra gran angular."
+        case .nightVideo: return "Video con poca luz: exposición larga y denoise temporal."
+        case .cinematicPan: return "Paneos muy suaves y a mitad de velocidad."
+        default: return ""
+        }
+    }
+}
+
+/// Velocidad del timelapse (GCam: auto, 5×, 10×, 30×, 120×).
+enum TimelapseSpeed: Int, CaseIterable, Identifiable, Codable {
+    case x5 = 5, x10 = 10, x30 = 30, x120 = 120
+    var id: Int { rawValue }
+    var label: String { "\(rawValue)×" }
 }
 
 /// Estabilización de video. Son las 4 opciones de GCam (enum `hbq` del APK:
 /// DEFAULT, CINEMATIC, LOCKED, ACTIVE) más "apagada", llevadas a los modos de iOS.
-enum VideoStabilization: String, CaseIterable, Identifiable {
+enum VideoStabilization: String, CaseIterable, Identifiable, Codable {
     case off = "Apagada"
     case standard = "Estándar"
     case cinematic = "Cinemática"
@@ -51,18 +117,20 @@ enum VideoStabilization: String, CaseIterable, Identifiable {
     var zoom: CGFloat { self == .locked ? 2.0 : 1.0 }
 }
 
-enum VideoResolution: String, CaseIterable, Identifiable {
+enum VideoResolution: String, CaseIterable, Identifiable, Codable {
     case hd1080 = "1080p"
     case uhd4k = "4K"
     var id: String { rawValue }
     var width: Int32 { self == .uhd4k ? 3840 : 1920 }
 }
 
-struct VideoSettings: Equatable {
+struct VideoSettings: Equatable, Codable {
     var resolution: VideoResolution = .uhd4k
     var fps: Int = 30
     var stabilization: VideoStabilization = .standard
     var hevc = true
+    var slowMotionFps: Int = 240
+    var timelapseSpeed: TimelapseSpeed = .x10
 }
 
 /// Duración total de la toma astro (GCam: hasta 4 min en trípode).

@@ -44,13 +44,52 @@ struct PipelineReport {
     var restoreGain: Float = 1
     var partialBurstEV: Float = 0
     var faces = -1
+    var extra = ""
     var seconds: Double = 0
 
     var summary: String {
         var s = String(format: "%@ · %d frames · base #%d · SNR %.1f → %.1f · ganancia ×%.2f · %.1f s",
                        kind.rawValue, frames, baseIndex, snrBase, snrMerged, restoreGain, seconds)
         if faces >= 0 { s += " · \(faces) cara(s)" }
+        if !extra.isEmpty { s += " · " + extra }
         return s
+    }
+}
+
+/// Opciones de salida: recorte de Macro, relación de aspecto y espejado de la frontal.
+struct OutputOptions {
+    var cropZoom: Float = 1
+    /// Ancho/alto deseado (0 = el del sensor).
+    var aspect: Float = 0
+    var mirror = false
+
+    func apply(to image: CIImage) -> CIImage {
+        var out = image
+        if cropZoom > 1.01 {
+            // Macro: recorte central y vuelta al tamaño completo con Lanczos.
+            let e = out.extent
+            let cw = e.width / CGFloat(cropZoom), ch = e.height / CGFloat(cropZoom)
+            let crop = out.cropped(to: CGRect(x: e.midX - cw / 2, y: e.midY - ch / 2, width: cw, height: ch))
+            let moved = crop.transformed(by: CGAffineTransform(translationX: -crop.extent.minX, y: -crop.extent.minY))
+            out = moved.applyingFilter("CILanczosScaleTransform",
+                                       parameters: [kCIInputScaleKey: cropZoom, kCIInputAspectRatioKey: 1])
+        }
+        if aspect > 0 {
+            let e = out.extent
+            let current = e.width / e.height
+            var r = e
+            if current > CGFloat(aspect) {
+                r.size.width = e.height * CGFloat(aspect)
+                r.origin.x = e.midX - r.width / 2
+            } else {
+                r.size.height = e.width / CGFloat(aspect)
+                r.origin.y = e.midY - r.height / 2
+            }
+            out = out.cropped(to: r.integral)
+            out = out.transformed(by: CGAffineTransform(translationX: -out.extent.minX, y: -out.extent.minY))
+        }
+        if mirror { out = out.oriented(.upMirrored) }
+        return out
     }
 }
 
@@ -62,6 +101,7 @@ final class HDRPlusPipeline {
     let decoder: RawDecoder
     let toneMapper: LocalToneMapper
     let portrait: PortraitProcessor
+    let sky: SkyProcessor
     var tuning: Tuning
 
     init(tuning: Tuning) throws {
@@ -69,12 +109,14 @@ final class HDRPlusPipeline {
         decoder = RawDecoder(metal: metal)
         toneMapper = LocalToneMapper(metal: metal)
         portrait = PortraitProcessor(metal: metal, ciContext: decoder.ciContext)
+        sky = SkyProcessor(metal: metal, ciContext: decoder.ciContext)
         self.tuning = tuning
     }
 
-    func makeSession(plan: ExposurePlan, portraitMode: Bool,
+    func makeSession(plan: ExposurePlan, portraitMode: Bool, depth: CIImage? = nil, output: OutputOptions = OutputOptions(),
                      progress: @escaping (String) -> Void) -> BurstSession {
-        BurstSession(pipeline: self, tuning: tuning, plan: plan, portraitMode: portraitMode, progress: progress)
+        BurstSession(pipeline: self, tuning: tuning, plan: plan, portraitMode: portraitMode, depth: depth,
+                     output: output, progress: progress)
     }
 }
 
@@ -84,6 +126,8 @@ final class BurstSession {
     private let tuning: Tuning
     private let plan: ExposurePlan
     private let portraitMode: Bool
+    private let depth: CIImage?
+    private let output: OutputOptions
     private let progress: (String) -> Void
     private let start = Date()
     private var report = PipelineReport()
@@ -101,10 +145,12 @@ final class BurstSession {
     private var baseGain: Float = 1
     private var mergedCount = 0
 
-    private var cleansHotPixels: Bool { plan.kind != .normal }
+    private var cleansHotPixels: Bool { plan.kind == .night || plan.kind == .astro }
 
     init(pipeline: HDRPlusPipeline, tuning: Tuning, plan: ExposurePlan, portraitMode: Bool,
-         progress: @escaping (String) -> Void) {
+         depth: CIImage?, output: OutputOptions, progress: @escaping (String) -> Void) {
+        self.depth = depth
+        self.output = output
         p = pipeline
         self.tuning = tuning
         self.plan = plan
@@ -164,14 +210,19 @@ final class BurstSession {
         let tex = try decodeClean(base)
         let al = try Aligner(metal: p.metal, tileSize: tuning.alignTileSize, radius: tuning.alignSearchRadius)
         guard let cb = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
-        refPyr = try al.buildPyramid(from: tex, commandBuffer: cb)
-        let acc = try p.metal.makeBuffer(length: tex.width * tex.height * MemoryLayout<SIMD4<Float>>.stride,
-                                         label: "acumulador")
+        // Un solo frame (Alta resolución): ni pirámide ni acumulador, que a 48 MP son ~1 GB.
+        let single = plan.frameCount <= 1
+        if !single { refPyr = try al.buildPyramid(from: tex, commandBuffer: cb) }
+        let acc: MTLBuffer? = single ? nil
+            : try p.metal.makeBuffer(length: tex.width * tex.height * MemoryLayout<SIMD4<Float>>.stride,
+                                     label: "acumulador")
         var params = MergeParams(width: UInt32(tex.width), height: UInt32(tex.height),
                                  tileSize: UInt32(tuning.alignTileSize), gridW: 1, gridH: 1,
-                                 frameWeight: 1, robustness: tuning.mergeRobustness,
+                                 frameWeight: 1,
+                                 // Larga exposición: se acepta todo el movimiento (eso es el efecto).
+                                 robustness: plan.kind == .longExposure ? 1e6 : tuning.mergeRobustness,
                                  shot: shot, read: read, sigmaSpatial: 0.5)
-        if let enc = cb.makeComputeCommandEncoder() {
+        if let acc, let enc = cb.makeComputeCommandEncoder() {
             enc.setTexture(tex, index: 0)
             enc.setBuffer(acc, offset: 0, index: 0)
             enc.setBytes(&params, length: MemoryLayout<MergeParams>.stride, index: 1)
@@ -229,7 +280,7 @@ final class BurstSession {
             guard !pending.isEmpty else { throw CameraError.noFrames }
             try chooseBaseAndFlush()
         }
-        guard let refTex, let accum, var mp else { throw CameraError.noFrames }
+        guard let refTex, var mp else { throw CameraError.noFrames }
         let width = refTex.width, height = refTex.height
         self.refTex = nil
         refPyr = nil
@@ -262,12 +313,18 @@ final class BurstSession {
 
         guard let cb = p.metal.queue.makeCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
-        enc.setBuffer(accum, offset: 0, index: 0)
-        enc.setTexture(a, index: 0)
-        enc.setBytes(&mp, length: MemoryLayout<MergeParams>.stride, index: 1)
-        p.metal.dispatch(enc, "merge_normalize", width: width, height: height)
-
-        enc.setTexture(a, index: 0)
+        if let accum {
+            enc.setBuffer(accum, offset: 0, index: 0)
+            enc.setTexture(a, index: 0)
+            enc.setBytes(&mp, length: MemoryLayout<MergeParams>.stride, index: 1)
+            p.metal.dispatch(enc, "merge_normalize", width: width, height: height)
+            enc.setTexture(a, index: 0)
+        } else {
+            // ProRAW ya viene fusionado y con ruido bajo: denoise suave.
+            dn.lumaStrength *= 0.5
+            dn.chromaMultiplier *= 0.5
+            enc.setTexture(refTex, index: 0)
+        }
         enc.setTexture(b, index: 1)
         enc.setBytes(&dn, length: MemoryLayout<DenoiseParams>.stride, index: 0)
         p.metal.dispatch(enc, "denoise", width: width, height: height)
@@ -289,15 +346,23 @@ final class BurstSession {
         var final = b
         if portraitMode {
             progress("Retrato: segmentando y desenfocando…")
-            let r = try p.portrait.process(source: b, destination: a, tuning: tuning)
+            let r = try p.portrait.process(source: b, destination: a, tuning: tuning, depth: depth)
             report.faces = r.faces
+            report.extra = "\(r.subject)" + (r.hardwareDepth ? " · prof. cámara" : "") + (r.refined ? " · refinada GCam" : "")
             final = a
+        } else if plan.kind == .night || plan.kind == .astro {
+            progress("Cielo: segmentando y limpiando…")
+            if let how = try p.sky.process(source: b, destination: a, kind: plan.kind, tuning: tuning) {
+                report.extra = "cielo \(how)"
+                final = a
+            }
         }
 
         progress("Codificando HEIC…")
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let out = CIImage(mtlTexture: final, options: [.colorSpace: srgb]),
-              let heic = p.decoder.ciContext.heifRepresentation(of: out, format: .RGBA8, colorSpace: srgb,
+        guard var out = CIImage(mtlTexture: final, options: [.colorSpace: srgb]) else { throw PipelineError.output }
+        out = output.apply(to: out)
+        guard let heic = p.decoder.ciContext.heifRepresentation(of: out, format: .RGBA8, colorSpace: srgb,
                                                                 options: [:]) else {
             throw PipelineError.output
         }

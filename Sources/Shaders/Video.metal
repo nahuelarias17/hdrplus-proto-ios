@@ -1,0 +1,121 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Video nocturno, panorama y photo sphere.
+
+constant float3 kLumaV = float3(0.2126f, 0.7152f, 0.0722f);
+constexpr sampler kLin(coord::normalized, filter::linear, address::clamp_to_edge);
+
+static inline float3 dec3(float3 c) { return pow(max(c, 0.0f), 2.2f); }
+static inline float3 enc3(float3 c) { return pow(clamp(c, 0.0f, 1.0f), 1.0f / 2.2f); }
+
+// ---------------------------------------------------------------------------
+// Video nocturno: denoise temporal recursivo con detección de movimiento,
+// denoise espacial suave y ganancia + tono para levantar la escena.
+// ---------------------------------------------------------------------------
+struct NightVideoParams {
+    float temporal;   // peso máximo del historial (0..0.95)
+    float gain;       // ganancia lineal
+    float noise;      // umbral de movimiento (diferencia en sRGB)
+    uint first;       // 1 en el primer frame
+};
+
+kernel void night_video(texture2d<half, access::read> cur [[texture(0)]],
+                        texture2d<half, access::read> hist [[texture(1)]],
+                        texture2d<half, access::write> histOut [[texture(2)]],
+                        texture2d<half, access::write> outFrame [[texture(3)]],
+                        constant NightVideoParams &p [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    uint w = cur.get_width(), h = cur.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    // Promedio 3x3 del frame actual (denoise espacial leve) para comparar con el historial.
+    float3 c = float3(cur.read(gid).rgb);
+    float3 avg = 0.0f;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(w - 1, h - 1)));
+            avg += float3(cur.read(q).rgb);
+        }
+    avg /= 9.0f;
+    float3 cs = mix(c, avg, 0.5f);
+    float3 hv = float3(hist.read(gid).rgb);
+    float d = abs(dot(avg - hv, kLumaV));
+    float a = p.first != 0 ? 0.0f : p.temporal * exp(-d * d / (2.0f * p.noise * p.noise));
+    float3 acc = mix(cs, hv, a);
+    histOut.write(half4(half3(acc), 1.0h), gid);
+
+    float3 lin = dec3(acc) * p.gain;
+    float y = dot(lin, kLumaV);
+    float yt = y / (1.0f + y * 0.6f) * 1.6f;     // hombro suave
+    float3 o = y > 1e-6f ? lin * (yt / y) : lin;
+    outFrame.write(half4(half3(enc3(o)), 1.0h), gid);
+}
+
+// ---------------------------------------------------------------------------
+// Panorama / Photo Sphere
+// ---------------------------------------------------------------------------
+
+// Guarda un frame de cámara (cualquier tamaño) en una capa del arreglo de keyframes.
+kernel void stitch_store(texture2d<float, access::sample> src [[texture(0)]],
+                         texture2d_array<half, access::write> dst [[texture(1)]],
+                         constant uint &slice [[buffer(0)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint w = dst.get_width(), h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    dst.write(half4(src.sample(kLin, uv)), gid, slice);
+}
+
+struct StitchParams {
+    uint mode;          // 0 = cilíndrico (panorama), 1 = equirectangular (photo sphere)
+    uint frameCount;
+    float focal;        // en píxeles del keyframe
+    float thetaMin;     // panorama: ángulo del borde izquierdo
+    float3 right;       // base del mundo (referencia CoreMotion)
+    float3 up;
+    float3 fwd;
+};
+
+struct FrameRotation {
+    float3 r0;          // filas: ejes del dispositivo expresados en la referencia
+    float3 r1;
+    float3 r2;
+};
+
+kernel void stitch_render(texture2d_array<float, access::sample> frames [[texture(0)]],
+                          texture2d<half, access::write> dst [[texture(1)]],
+                          constant StitchParams &p [[buffer(0)]],
+                          constant FrameRotation *rot [[buffer(1)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    uint W = dst.get_width(), H = dst.get_height();
+    if (gid.x >= W || gid.y >= H) return;
+    float fw = float(frames.get_width()), fh = float(frames.get_height());
+    float3 d;
+    if (p.mode == 0) {
+        float th = p.thetaMin + (float(gid.x) + 0.5f) / p.focal;
+        float hh = (float(H) * 0.5f - (float(gid.y) + 0.5f)) / p.focal;
+        d = normalize(sin(th) * p.right + hh * p.up + cos(th) * p.fwd);
+    } else {
+        float lon = ((float(gid.x) + 0.5f) / float(W)) * 2.0f * M_PI_F - M_PI_F;
+        float lat = M_PI_2_F - ((float(gid.y) + 0.5f) / float(H)) * M_PI_F;
+        d = cos(lat) * sin(lon) * p.right + sin(lat) * p.up + cos(lat) * cos(lon) * p.fwd;
+    }
+    float3 acc = 0.0f;
+    float ws = 0.0f;
+    for (uint i = 0; i < p.frameCount; i++) {
+        FrameRotation r = rot[i];
+        float3 v = float3(dot(r.r0, d), dot(r.r1, d), dot(r.r2, d));
+        float z = -v.z;                       // la cámara mira hacia -z del dispositivo
+        if (z < 0.05f) continue;
+        float px = p.focal * v.x / z + fw * 0.5f;
+        float py = fh * 0.5f - p.focal * v.y / z;
+        if (px < 0.0f || py < 0.0f || px >= fw || py >= fh) continue;
+        float edge = min(min(px, fw - px), min(py, fh - py)) / (0.2f * min(fw, fh));
+        float wgt = clamp(edge, 0.0f, 1.0f);
+        wgt = wgt * wgt + 1e-4f;
+        acc += wgt * frames.sample(kLin, float2(px / fw, py / fh), i).rgb;
+        ws += wgt;
+    }
+    float3 o = ws > 0.0f ? acc / ws : float3(0.0f);
+    dst.write(half4(half3(o), 1.0h), gid);
+}

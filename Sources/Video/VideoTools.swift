@@ -1,0 +1,213 @@
+import AVFoundation
+import CoreVideo
+import Metal
+
+/// Cámara lenta y paneo cinemático: el archivo grabado a 120/240/60 fps se
+/// estira en el tiempo y se exporta a 30 fps reales, como guarda GCam.
+enum VideoRetimer {
+    static func slowDown(_ url: URL, factor: Double, completion: @escaping (Result<URL, Error>) -> Void) {
+        let asset = AVURLAsset(url: url)
+        let comp = AVMutableComposition()
+        let range = CMTimeRange(start: .zero, duration: asset.duration)
+        do {
+            for track in asset.tracks {
+                guard let t = comp.addMutableTrack(withMediaType: track.mediaType,
+                                                   preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
+                try t.insertTimeRange(range, of: track, at: .zero)
+                t.preferredTransform = track.preferredTransform
+            }
+        } catch {
+            completion(.failure(error))
+            return
+        }
+        comp.scaleTimeRange(range, toDuration: CMTimeMultiplyByFloat64(asset.duration, multiplier: factor))
+        let out = url.deletingLastPathComponent().appendingPathComponent("lento-\(UUID().uuidString).mov")
+        guard let export = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHEVCHighestQuality)
+                ?? AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHighestQuality) else {
+            completion(.failure(CameraError.recording("no se pudo exportar")))
+            return
+        }
+        export.outputURL = out
+        export.outputFileType = .mov
+        let vc = AVMutableVideoComposition(propertiesOf: comp)
+        vc.frameDuration = CMTime(value: 1, timescale: 30)
+        export.videoComposition = vc
+        export.exportAsynchronously {
+            try? FileManager.default.removeItem(at: url)
+            if export.status == .completed { completion(.success(out)) }
+            else { completion(.failure(export.error ?? CameraError.recording("exportación fallida"))) }
+        }
+    }
+}
+
+/// Escritor de video cuadro a cuadro (timelapse y video nocturno).
+final class FrameRecorder {
+    let url: URL
+    private let writer: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let audio: AVAssetWriterInput?
+    let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private var started = false
+    private var startTime = CMTime.zero
+
+    init(width: Int, height: Int, hevc: Bool, withAudio: Bool) throws {
+        url = FileManager.default.temporaryDirectory.appendingPathComponent("frames-\(UUID().uuidString).mov")
+        writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ])
+        input.expectsMediaDataInRealTime = true
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ])
+        writer.add(input)
+        if withAudio {
+            let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 1,
+                AVSampleRateKey: 44_100, AVEncoderBitRateKey: 96_000,
+            ])
+            a.expectsMediaDataInRealTime = true
+            if writer.canAdd(a) { writer.add(a); audio = a } else { audio = nil }
+        } else {
+            audio = nil
+        }
+    }
+
+    func append(_ buffer: CVPixelBuffer, at time: CMTime) {
+        if !started {
+            guard writer.startWriting() else { return }
+            writer.startSession(atSourceTime: time)
+            startTime = time
+            started = true
+        }
+        if input.isReadyForMoreMediaData { adaptor.append(buffer, withPresentationTime: time) }
+    }
+
+    func appendAudio(_ sample: CMSampleBuffer) {
+        guard started, let audio, audio.isReadyForMoreMediaData,
+              CMSampleBufferGetPresentationTimeStamp(sample) >= startTime else { return }
+        audio.append(sample)
+    }
+
+    func finish(_ completion: @escaping (URL?) -> Void) {
+        guard started else { completion(nil); return }
+        input.markAsFinished()
+        audio?.markAsFinished()
+        writer.finishWriting { [writer, url] in
+            completion(writer.status == .completed ? url : nil)
+        }
+    }
+}
+
+struct NightVideoParams {
+    var temporal: Float
+    var gain: Float
+    var noise: Float
+    var first: UInt32
+}
+
+/// Video nocturno (VIDEO_NIGHT_SIGHT) y timelapse: reciben los frames de la
+/// cámara y escriben el archivo. El nocturno pasa cada frame por `night_video`.
+final class FrameModeRecorder {
+    enum Kind { case timelapse(Int), night }
+
+    private let kind: Kind
+    private let metal: MetalContext
+    private let tuning: Tuning
+    private let hevc: Bool
+    private var recorder: FrameRecorder?
+    private var cache: CVMetalTextureCache?
+    private var history: [MTLTexture] = []
+    private var frameIndex = 0
+    private var written = 0
+    private let lock = NSLock()
+    private var stopping = false
+
+    init(kind: Kind, metal: MetalContext, tuning: Tuning, hevc: Bool) {
+        self.kind = kind
+        self.metal = metal
+        self.tuning = tuning
+        self.hevc = hevc
+        CVMetalTextureCacheCreate(nil, nil, metal.device, nil, &cache)
+    }
+
+    /// Se llama en la cola de frames de la cámara.
+    func handle(_ sample: CMSampleBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopping, let pb = CMSampleBufferGetImageBuffer(sample) else { return }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        if recorder == nil {
+            var audio = false
+            if case .night = kind { audio = true }
+            recorder = try? FrameRecorder(width: w, height: h, hevc: hevc, withAudio: audio)
+        }
+        guard let recorder else { return }
+        frameIndex += 1
+        switch kind {
+        case .timelapse(let speed):
+            guard (frameIndex - 1) % max(speed, 1) == 0 else { return }
+            recorder.append(pb, at: CMTime(value: CMTimeValue(written), timescale: 30))
+            written += 1
+        case .night:
+            let t = CMSampleBufferGetPresentationTimeStamp(sample)
+            if let out = processNight(pb, width: w, height: h, pool: recorder.adaptor.pixelBufferPool) {
+                recorder.append(out, at: t)
+                written += 1
+            }
+        }
+    }
+
+    func handleAudio(_ sample: CMSampleBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        if case .night = kind, !stopping { recorder?.appendAudio(sample) }
+    }
+
+    var framesWritten: Int { lock.lock(); defer { lock.unlock() }; return written }
+
+    func stop(_ completion: @escaping (URL?) -> Void) {
+        lock.lock()
+        stopping = true
+        let r = recorder
+        lock.unlock()
+        guard let r else { completion(nil); return }
+        r.finish(completion)
+    }
+
+    private func texture(_ pb: CVPixelBuffer, w: Int, h: Int) -> MTLTexture? {
+        guard let cache else { return nil }
+        var cv: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, w, h, 0, &cv)
+        return cv.flatMap(CVMetalTextureGetTexture)
+    }
+
+    private func processNight(_ pb: CVPixelBuffer, width w: Int, height h: Int,
+                              pool: CVPixelBufferPool?) -> CVPixelBuffer? {
+        guard let pool, let src = texture(pb, w: w, h: h) else { return nil }
+        var outPB: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
+        guard let outPB, let dst = texture(outPB, w: w, h: h) else { return nil }
+        if history.count != 2 {
+            history = (0..<2).compactMap { _ in try? metal.makeTexture(.rgba16Float, width: w, height: h) }
+            guard history.count == 2 else { return nil }
+        }
+        let readHist = history[frameIndex % 2], writeHist = history[(frameIndex + 1) % 2]
+        var p = NightVideoParams(temporal: tuning.nightVideoTemporal, gain: tuning.nightVideoGain,
+                                 noise: 0.04, first: frameIndex <= 1 ? 1 : 0)
+        guard let cb = metal.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
+        enc.setTexture(src, index: 0)
+        enc.setTexture(readHist, index: 1)
+        enc.setTexture(writeHist, index: 2)
+        enc.setTexture(dst, index: 3)
+        enc.setBytes(&p, length: MemoryLayout<NightVideoParams>.stride, index: 0)
+        metal.dispatch(enc, "night_video", width: w, height: h)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        return outPB
+    }
+}

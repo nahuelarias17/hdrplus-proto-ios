@@ -10,34 +10,38 @@ struct PortraitParams {
     var faces: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
 }
 
-/// Posproceso de Retrato: segmentación de personas (Vision) en lugar de la
-/// máscara/profundidad de GCam, realce de caras (PortraitBrighteningProcessor)
-/// y bokeh de disco en Metal.
-///
-/// Coordenadas: la imagen pasa por Core Image en ambos sentidos, así que la fila 0
-/// de las texturas coincide con el origen abajo-izquierda de Vision; las cajas de
-/// caras se usan tal cual, sin invertir Y.
+/// Posproceso de Retrato, como GCam:
+/// 1. Segmentación: personas (Vision); si no hay, el sujeto principal
+///    (máscara de primer plano de iOS 17) o, en iOS 16, la saliencia.
+/// 2. Profundidad: la de la cámara doble si se capturó; si no, una aproximada
+///    a partir de la segmentación.
+/// 3. Refinado con el modelo de profundidad de GCam (rgb + profundidad +
+///    confianza + segmentación), si está en el pack.
+/// 4. Desenfoque según la distancia a la profundidad del sujeto, realce de caras
+///    (PortraitBrighteningProcessor) y bokeh de disco en Metal.
 final class PortraitProcessor {
     private let metal: MetalContext
-    private let ciContext: CIContext
+    private let bridge: ImageBridge
+    private lazy var refiner = DepthRefiner()
 
     init(metal: MetalContext, ciContext: CIContext) {
         self.metal = metal
-        self.ciContext = ciContext
+        bridge = ImageBridge(ciContext: ciContext)
     }
 
     struct Result {
         var faces = 0
-        var personFound = false
+        var subject = "—"
+        var refined = false
+        var hardwareDepth = false
     }
 
-    func process(source: MTLTexture, destination: MTLTexture, tuning: Tuning) throws -> Result {
+    func process(source: MTLTexture, destination: MTLTexture, tuning: Tuning,
+                 depth: CIImage?) throws -> Result {
         var result = Result()
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let image = CIImage(mtlTexture: source, options: [.colorSpace: srgb]) else {
-            throw PipelineError.output
-        }
+        guard let image = bridge.ciImage(source) else { throw PipelineError.output }
 
+        // 1. Segmentación y caras.
         let seg = VNGeneratePersonSegmentationRequest()
         seg.qualityLevel = .accurate
         seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
@@ -51,29 +55,82 @@ final class PortraitProcessor {
             faces.append(SIMD4(Float(b.midX), Float(b.midY), Float(b.width / 2), Float(b.height / 2)))
         }
         result.faces = faces.count
-        while faces.count < 4 { faces.append(.zero) }
 
-        // Máscara a 1/4 de resolución (se muestrea con filtro lineal en el shader).
-        let mw = max(source.width / 4, 1), mh = max(source.height / 4, 1)
-        let maskTex = try metal.makeTexture(.rgba16Float, width: mw, height: mh)
-        var blur = tuning.portraitBlur * Float(source.width)
-        if let pb = seg.results?.first?.pixelBuffer, maskCoverage(pb) > 0.01 {
-            result.personFound = true
-            let m = CIImage(cvPixelBuffer: pb)
-            let scaled = m.transformed(by: CGAffineTransform(scaleX: CGFloat(mw) / m.extent.width,
-                                                             y: CGFloat(mh) / m.extent.height))
-            guard let cb = metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
-            ciContext.render(scaled, to: maskTex, commandBuffer: cb,
-                             bounds: CGRect(x: 0, y: 0, width: mw, height: mh),
-                             colorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!)
-            cb.commit()
-            cb.waitUntilCompleted()
-        } else {
-            // Sin persona: GCam usaría profundidad; acá no se desenfoca nada.
-            blur = 0
+        var mask: CIImage?
+        if let pb = seg.results?.first?.pixelBuffer, coverage(pb) > 0.01 {
+            mask = CIImage(cvPixelBuffer: pb)
+            result.subject = "persona"
+        } else if #available(iOS 17.0, *) {
+            let fg = VNGenerateForegroundInstanceMaskRequest()
+            try? handler.perform([fg])
+            if let obs = fg.results?.first,
+               let pb = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
+                mask = CIImage(cvPixelBuffer: pb)
+                result.subject = "sujeto"
+            }
+        }
+        if mask == nil {
+            let sal = VNGenerateAttentionBasedSaliencyImageRequest()
+            try? handler.perform([sal])
+            if let pb = sal.results?.first?.pixelBuffer {
+                mask = CIImage(cvPixelBuffer: pb).applyingGaussianBlur(sigma: 2)
+                result.subject = "saliencia"
+            }
         }
 
-        var p = PortraitParams(maxRadius: blur, brighten: tuning.portraitBrighten,
+        // 2-3. Profundidad (apaisada, como la usa el modelo de GCam).
+        let W = DepthRefiner.width, H = DepthRefiner.height
+        let rot: CGImagePropertyOrientation = .right
+        let segArr = mask.flatMap { bridge.gray(fit($0, to: image), width: W, height: H, orientation: rot) }
+            ?? [Float](repeating: 0.5, count: W * H)
+        var depthArr: [Float]
+        var conf: [Float]
+        if let depth, let d = bridge.gray(fit(depth, to: image), width: W, height: H, orientation: rot) {
+            depthArr = d
+            conf = d.map { $0 > 0.001 ? 1 : 0 }
+            result.hardwareDepth = true
+        } else {
+            // Sin cámara doble: sujeto cerca (1) y fondo lejos (0.15), con transición suave.
+            depthArr = segArr.map { 0.15 + 0.85 * $0 }
+            conf = [Float](repeating: 0.3, count: W * H)
+        }
+        if let refiner, let rgb = bridge.rgb(image, width: W, height: H, orientation: rot),
+           let r = refiner.refine(rgb: rgb, depth: depthArr, confidence: conf, segmentation: segArr) {
+            depthArr = r
+            result.refined = true
+        }
+
+        // Profundidad del sujeto: promedio donde la segmentación es alta (o el centro).
+        var sum: Float = 0, n: Float = 0
+        for i in 0..<(W * H) where segArr[i] > 0.5 {
+            sum += depthArr[i]
+            n += 1
+        }
+        if n < 50 {
+            for y in (H / 3)..<(2 * H / 3) {
+                for x in (W / 3)..<(2 * W / 3) {
+                    sum += depthArr[y * W + x]
+                    n += 1
+                }
+            }
+        }
+        let focus = sum / max(n, 1)
+        // Cantidad de desenfoque: distancia en profundidad al plano de foco.
+        // El mapa guarda "cuánto es sujeto" (1 = nítido), que es lo que lee el kernel.
+        let keep: [Float] = (0..<(W * H)).map { i in
+            let amount = min(max(abs(depthArr[i] - focus) * tuning.portraitDepthGain - 0.05, 0), 1)
+            return max(1 - amount, min(segArr[i] * 1.2, 1) * (result.subject == "persona" ? 1 : 0.85))
+        }
+
+        let mw = max(source.width / 4, 1), mh = max(source.height / 4, 1)
+        guard let keepImg = bridge.ciImage(map: keep, width: W, height: H, orientation: rot) else {
+            throw PipelineError.output
+        }
+        let maskTex = try bridge.texture(from: keepImg, width: mw, height: mh, metal: metal)
+
+        while faces.count < 4 { faces.append(.zero) }
+        var p = PortraitParams(maxRadius: tuning.portraitBlur * Float(source.width),
+                               brighten: tuning.portraitBrighten,
                                faceCount: UInt32(result.faces),
                                faces: (faces[0], faces[1], faces[2], faces[3]))
         guard let cb = metal.queue.makeCommandBuffer(),
@@ -89,17 +146,25 @@ final class PortraitProcessor {
         return result
     }
 
+    /// Lleva una máscara o mapa al mismo extent que la imagen (escala y origen).
+    private func fit(_ m: CIImage, to image: CIImage) -> CIImage {
+        let e = m.extent, t = image.extent
+        return m.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            .transformed(by: CGAffineTransform(scaleX: t.width / e.width, y: t.height / e.height))
+            .transformed(by: CGAffineTransform(translationX: t.minX, y: t.minY))
+    }
+
     /// Fracción de la máscara que es persona (> 50 %).
-    private func maskCoverage(_ pb: CVPixelBuffer) -> Float {
+    private func coverage(_ pb: CVPixelBuffer) -> Float {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pb) else { return 0 }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
-        let stride = CVPixelBufferGetBytesPerRow(pb)
+        let rowBytes = CVPixelBufferGetBytesPerRow(pb)
         let ptr = base.assumingMemoryBound(to: UInt8.self)
         var count = 0
-        for y in Swift.stride(from: 0, to: h, by: 2) {
-            for x in Swift.stride(from: 0, to: w, by: 2) where ptr[y * stride + x] > 127 {
+        for y in stride(from: 0, to: h, by: 2) {
+            for x in stride(from: 0, to: w, by: 2) where ptr[y * rowBytes + x] > 127 {
                 count += 1
             }
         }

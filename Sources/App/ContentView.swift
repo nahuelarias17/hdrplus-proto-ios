@@ -1,10 +1,13 @@
-﻿import Combine
+import Combine
+import CoreLocation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
-/// Errores de una toma que llegan desde la cola de proceso.
+/// Estado de una toma que se comparte con la cola de proceso.
 final class ShotState: @unchecked Sendable {
     var error: Error?
+    var firstDNG: Data?
 }
 
 @MainActor
@@ -16,47 +19,68 @@ final class AppModel: ObservableObject {
     @Published var tuning = Tuning() {
         didSet { motion.threshold = tuning.tripodSpeedRadPerSec }
     }
+    @Published var settings = AppSettings.load() {
+        didSet { settingsChanged(from: oldValue) }
+    }
     @Published var cameraStatus = ""
     @Published var cameraReady = false
     @Published var isRecording = false
     @Published var onTripod = false
+    @Published var roll: Double = 0
     @Published var recordSeconds = 0
+    @Published var countdown: Int?
+    @Published var stitchCount = 0
+    @Published var focusPoint: CGPoint?
+    @Published var exposureBias: Float = 0 { didSet { camera.setExposureBias(exposureBias) } }
+    @Published var manualFocus: Float = 0.5
+    @Published var manualFocusOn = false
+    @Published var zoom: CGFloat = 1
+    @Published var torch = false { didSet { camera.setTorch(torch) } }
+    @Published var packSummary = GCamPack.summary
     @Published var mode: CaptureMode = .photo {
         didSet { if mode != oldValue { modeChanged() } }
-    }
-    @Published var video = VideoSettings() {
-        didSet { if video != oldValue, mode == .video { camera.setMode(.video, video: video) } }
     }
 
     let camera = CameraController()
     let motion = MotionMonitor()
+    private let location = LocationProvider()
     private let processingQueue = DispatchQueue(label: "hdrplus.processing", qos: .userInitiated)
     private var pipeline: HDRPlusPipeline?
     private var subscriptions: Set<AnyCancellable> = []
     private var recordTimer: Timer?
+    private var frameRecorder: FrameModeRecorder?
+    private var stitch: StitchSession?
+    private var pinchBase: CGFloat = 1
+    private var recordingMode: CaptureMode = .video
 
-    /// Qué toma sale al disparar en el modo actual.
     var shotKind: ShotKind {
-        mode == .night ? (onTripod ? .astro : .night) : .normal
+        switch mode {
+        case .night: return onTripod ? .astro : .night
+        case .longExposure: return .longExposure
+        case .highRes: return .highRes
+        default: return .normal
+        }
     }
+
+    // MARK: - Arranque y cambios
 
     func start() {
         guard pipeline == nil else { return }
         camera.$status.receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.cameraStatus = $0 }
-            .store(in: &subscriptions)
+            .sink { [weak self] in self?.cameraStatus = $0 }.store(in: &subscriptions)
         camera.$isReady.receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.cameraReady = $0 }
-            .store(in: &subscriptions)
+            .sink { [weak self] in self?.cameraReady = $0 }.store(in: &subscriptions)
         camera.$isRecording.receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.recordingChanged($0) }
-            .store(in: &subscriptions)
+            .sink { [weak self] in self?.recordingChanged($0) }.store(in: &subscriptions)
         motion.$onTripod.receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.onTripod = $0 }
-            .store(in: &subscriptions)
+            .sink { [weak self] in self?.onTripod = $0 }.store(in: &subscriptions)
+        motion.$roll.receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.roll = $0 }.store(in: &subscriptions)
         motion.threshold = tuning.tripodSpeedRadPerSec
         motion.start()
-        camera.start(mode: mode, video: video)
+        if settings.saveLocation { location.start() }
+        camera.setFront(settings.useFront, mode: mode, video: settings.video)
+        camera.start(mode: mode, video: settings.video)
         do {
             pipeline = try HDRPlusPipeline(tuning: tuning)
         } catch {
@@ -64,48 +88,162 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func modeChanged() {
-        message = ""
-        if mode == .video {
-            let v = video
-            CameraController.requestMicrophone { [weak self] in
-                Task { @MainActor in self?.camera.setMode(.video, video: v) }
-            }
-        } else {
-            camera.setMode(mode, video: video)
+    private func settingsChanged(from old: AppSettings) {
+        settings.save()
+        if settings.saveLocation != old.saveLocation {
+            if settings.saveLocation { location.start() } else { location.stop() }
+        }
+        if settings.useFront != old.useFront {
+            camera.setFront(settings.useFront, mode: mode, video: settings.video)
+            zoom = 1
+        } else if settings.video != old.video, mode.pipeline != .raw {
+            camera.setMode(mode, video: settings.video)
         }
     }
 
-    func shutter() {
-        if mode == .video { toggleRecording() } else { shoot() }
+    private func modeChanged() {
+        message = ""
+        zoom = 1
+        torch = false
+        manualFocusOn = false
+        if mode.pipeline == .movie || mode == .nightVideo {
+            let v = settings.video, m = mode
+            CameraController.requestMicrophone { [weak self] in
+                Task { @MainActor in self?.camera.setMode(m, video: v) }
+            }
+        } else {
+            camera.setMode(mode, video: settings.video)
+        }
+        if !mode.detail.isEmpty { message = mode.detail }
     }
 
-    // MARK: - Foto / Noche / Astro / Retrato
+    func refreshPack() { packSummary = GCamPack.summary }
+
+    // MARK: - Gestos y controles
+
+    func tapped(devicePoint: CGPoint, viewPoint: CGPoint) {
+        focusPoint = viewPoint
+        exposureBias = 0
+        manualFocusOn = false
+        camera.focus(at: devicePoint)
+    }
+
+    func pinched(_ scale: CGFloat, ended: Bool) {
+        let z = min(max(pinchBase * scale, 1), 10)
+        zoom = z
+        camera.setZoomFactor(z)
+        if ended { pinchBase = z }
+    }
+
+    func setZoom(_ z: CGFloat) {
+        zoom = z
+        pinchBase = z
+        camera.setZoomFactor(z)
+    }
+
+    func setManualFocus(_ v: Float?) {
+        if let v {
+            manualFocus = v
+            manualFocusOn = true
+        } else {
+            manualFocusOn = false
+        }
+        camera.setManualFocus(v)
+    }
+
+    func flipCamera() {
+        settings.useFront.toggle()
+    }
+
+    // MARK: - Disparador
+
+    func shutter() {
+        if isRecording || busy && mode.pipeline == .stitch { trigger(); return }
+        guard !busy else { return }
+        let delay = mode.pipeline == .raw ? settings.timer : 0
+        if delay > 0 {
+            countdown = delay
+            tick()
+        } else {
+            trigger()
+        }
+    }
+
+    private func tick() {
+        guard let c = countdown else { return }
+        if c <= 0 {
+            countdown = nil
+            trigger()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, let c = self.countdown else { return }
+            self.countdown = c - 1
+            self.tick()
+        }
+    }
+
+    private func trigger() {
+        switch mode.pipeline {
+        case .raw: shoot()
+        case .movie: toggleMovie()
+        case .frames: toggleFrames()
+        case .stitch: toggleStitch()
+        }
+    }
+
+    // MARK: - Fotos (HDR+, Noche/Astro, Retrato, Larga exposición, Alta resolución, Macro)
 
     private func shoot() {
-        guard !busy, let pipeline else { return }
+        guard !busy, pipeline != nil else { return }
+        if mode == .highRes && !camera.hasRaw && !camera.processedBurst {
+            busy = true
+            message = "Alta resolución…"
+            camera.captureProcessedMax { [weak self] data in
+                Task { @MainActor in self?.saveFinished(data, image: data.flatMap { UIImage(data: $0) }, summary: "Alta resolución (HEIF del sensor)") }
+            }
+            return
+        }
+        busy = true
+        if mode == .portrait {
+            message = "Retrato: midiendo profundidad…"
+            camera.captureDepth { [weak self] depth in
+                Task { @MainActor in self?.startBurst(depth: depth) }
+            }
+        } else {
+            startBurst(depth: nil)
+        }
+    }
+
+    private func startBurst(depth: CIImage?) {
+        guard let pipeline else { busy = false; return }
         var t = tuning
         if mode == .portrait { t.burstCount = t.portraitFrameCount }
         let kind = shotKind
         guard let plan = camera.plan(tuning: t, kind: kind) else {
             message = CameraError.notReady.localizedDescription
+            busy = false
             return
         }
-        busy = true
         pipeline.tuning = t
         let queue = processingQueue
         let state = ShotState()
-        let session = pipeline.makeSession(plan: plan, portraitMode: mode == .portrait) { text in
+        let output = OutputOptions(cropZoom: mode == .macro ? max(camera.macroCrop, 1) : 1,
+                                   aspect: settings.aspect.value,
+                                   mirror: settings.useFront && settings.mirrorFront)
+        let session = pipeline.makeSession(plan: plan, portraitMode: mode == .portrait, depth: depth,
+                                           output: output) { text in
             Task { @MainActor [weak self] in self?.message = text }
         }
         let total = plan.frameCount
         let perFrame = plan.durationSeconds
-        message = kind == .normal
-            ? "Capturando…"
+        let keepRAW = settings.saveRAW && camera.hasRaw
+        message = kind == .normal ? "Capturando…"
             : String(format: "%@: %d frames de %.2f s · no muevas el teléfono", kind.rawValue, total, perFrame)
 
         camera.captureBurst(plan: plan, onFrame: { [weak self] frame, n in
             queue.async {
+                if n == 1 && keepRAW { state.firstDNG = frame.dng }
                 guard state.error == nil else { return }
                 do { try session.add(frame) } catch { state.error = error }
             }
@@ -125,52 +263,161 @@ final class AppModel: ObservableObject {
                     }
                     return
                 }
-                self?.finish(session)
+                do {
+                    let out = try session.finish()
+                    let image = UIImage(data: out.heic)
+                    Task { @MainActor in
+                        self?.saveFinished(out.heic, image: image, summary: out.report.summary, raw: state.firstDNG)
+                    }
+                } catch {
+                    Task { @MainActor in
+                        self?.message = error.localizedDescription
+                        self?.busy = false
+                    }
+                }
             }
         })
     }
 
-    nonisolated private func finish(_ session: BurstSession) {
-        do {
-            let out = try session.finish()
-            let image = UIImage(data: out.heic)
-            PhotoSaver.saveHEIC(out.heic) { saved in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.lastImage = image
-                    self.report = out.report.summary
-                    switch saved {
-                    case .success: self.message = "Guardada en Fotos"
-                    case .failure(let e): self.message = e.localizedDescription
-                    }
-                    self.busy = false
-                }
-            }
-        } catch {
+    private func saveFinished(_ data: Data?, image: UIImage?, summary: String, raw: Data? = nil) {
+        guard let data else {
+            message = "No se pudo capturar"
+            busy = false
+            return
+        }
+        PhotoSaver.saveImage(data, rawDNG: raw, location: settings.saveLocation ? location.last : nil) { saved in
             Task { @MainActor [weak self] in
-                self?.message = error.localizedDescription
-                self?.busy = false
+                guard let self else { return }
+                self.lastImage = image
+                self.report = summary
+                switch saved {
+                case .success: self.message = "Guardada en Fotos"
+                case .failure(let e): self.message = e.localizedDescription
+                }
+                self.busy = false
             }
         }
     }
 
-    // MARK: - Video
+    // MARK: - Video, cámara lenta, paneo cinemático
 
-    private func toggleRecording() {
+    private func toggleMovie() {
+        if !isRecording { recordingMode = mode }
+        let m = recordingMode
+        let fps = settings.video.slowMotionFps
+        let loc = settings.saveLocation ? location.last : nil
         camera.toggleRecording { [weak self] result in
             switch result {
             case .failure(let e):
                 Task { @MainActor in self?.message = e.localizedDescription }
             case .success(let url):
-                PhotoSaver.saveVideo(url) { saved in
-                    Task { @MainActor in
-                        switch saved {
-                        case .success: self?.message = "Video guardado en Fotos"
-                        case .failure(let e): self?.message = e.localizedDescription
-                        }
+                let factor: Double? = m == .slowMotion ? Double(fps) / 30 : (m == .cinematicPan ? 2 : nil)
+                guard let factor else {
+                    Self.saveVideo(url, location: loc, model: self)
+                    return
+                }
+                Task { @MainActor in self?.message = "Procesando a \(m == .slowMotion ? "\(fps / 30)×" : "½") velocidad…" }
+                VideoRetimer.slowDown(url, factor: factor) { r in
+                    switch r {
+                    case .success(let out): Self.saveVideo(out, location: loc, model: self)
+                    case .failure(let e): Task { @MainActor in self?.message = e.localizedDescription }
                     }
                 }
             }
+        }
+    }
+
+    nonisolated private static func saveVideo(_ url: URL, location: CLLocation?, model: AppModel?) {
+        PhotoSaver.saveVideo(url, location: location) { [weak model] saved in
+            Task { @MainActor in
+                switch saved {
+                case .success: model?.message = "Video guardado en Fotos"
+                case .failure(let e): model?.message = e.localizedDescription
+                }
+            }
+        }
+    }
+
+    // MARK: - Timelapse y video nocturno
+
+    private func toggleFrames() {
+        if let rec = frameRecorder {
+            camera.frameHandler = nil
+            camera.audioHandler = nil
+            frameRecorder = nil
+            camera.setRecordingFlag(false)
+            message = "Guardando…"
+            let loc = settings.saveLocation ? location.last : nil
+            rec.stop { [weak self] url in
+                guard let url else {
+                    Task { @MainActor in self?.message = "No se grabó ningún cuadro" }
+                    return
+                }
+                Self.saveVideo(url, location: loc, model: self)
+            }
+            return
+        }
+        guard let pipeline else { return }
+        let kind: FrameModeRecorder.Kind = mode == .timelapse ? .timelapse(settings.video.timelapseSpeed.rawValue) : .night
+        let rec = FrameModeRecorder(kind: kind, metal: pipeline.metal, tuning: tuning, hevc: settings.video.hevc)
+        frameRecorder = rec
+        camera.frameHandler = { rec.handle($0) }
+        camera.audioHandler = { rec.handleAudio($0) }
+        camera.setRecordingFlag(true)
+    }
+
+    // MARK: - Panorama y Photo Sphere
+
+    private func toggleStitch() {
+        if let s = stitch {
+            camera.frameHandler = nil
+            camera.lockExposure(false)
+            stitch = nil
+            camera.setRecordingFlag(false)
+            guard let pipeline else { return }
+            busy = true
+            message = "Uniendo \(s.count) fotos…"
+            let ctx = pipeline.decoder.ciContext
+            processingQueue.async { [weak self] in
+                do {
+                    let out = try s.render(ciContext: ctx)
+                    let img = UIImage(data: out.data)
+                    Task { @MainActor in
+                        self?.saveFinished(out.data, image: img,
+                                           summary: "\(s.kind == .panorama ? "Panorama" : "Photo Sphere") · \(s.count) fotos")
+                    }
+                } catch {
+                    Task { @MainActor in
+                        self?.message = "Hacen falta al menos 2 fotos: girá más despacio"
+                        self?.busy = false
+                    }
+                }
+            }
+            return
+        }
+        guard let pipeline else { return }
+        do {
+            let s = try StitchSession(kind: mode == .panorama ? .panorama : .sphere, metal: pipeline.metal,
+                                      fieldOfViewLong: camera.fieldOfViewLong)
+            stitch = s
+            stitchCount = 0
+            camera.lockExposure(true)
+            let haptic = UIImpactFeedbackGenerator(style: .light)
+            camera.frameHandler = { [weak self] sample in
+                if s.offer(sample) {
+                    let n = s.count
+                    Task { @MainActor in
+                        haptic.impactOccurred()
+                        self?.stitchCount = n
+                        self?.message = "\(n) fotos · seguí girando"
+                        if n >= s.capacity { self?.toggleStitch() }
+                    }
+                }
+            }
+            camera.setRecordingFlag(true)
+            message = mode == .panorama ? "Girá despacio hacia un lado" : "Apuntá en todas direcciones"
+        } catch {
+            message = error.localizedDescription
         }
     }
 
@@ -179,7 +426,6 @@ final class AppModel: ObservableObject {
         recordTimer?.invalidate()
         recordSeconds = 0
         if rec {
-            message = ""
             recordTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.recordSeconds += 1 }
             }
@@ -187,62 +433,126 @@ final class AppModel: ObservableObject {
     }
 }
 
+
+// MARK: - Vista principal
+
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @State private var showSettings = false
+    @State private var showMore = false
+
+    private var previewAspect: CGFloat { model.mode.pipeline == .raw ? 3.0 / 4.0 : 9.0 / 16.0 }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            CameraPreview(session: model.camera.session)
+            CameraPreview(session: model.camera.session,
+                          onTap: { d, v in model.tapped(devicePoint: d, viewPoint: v) },
+                          onPinch: { s, e in model.pinched(s, ended: e) },
+                          onHardwareShutter: { model.shutter() },
+                          volumeShutter: model.settings.volumeShutter)
                 .ignoresSafeArea()
 
-            VStack(spacing: 10) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = w / previewAspect
+                let frame = CGRect(x: 0, y: (geo.size.height - h) / 2, width: w, height: h)
+                ZStack {
+                    if model.mode.pipeline == .raw { aspectMask(in: frame, full: geo.size) }
+                    GridOverlay(kind: model.settings.grid)
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.midX, y: frame.midY)
+                    if model.settings.showLevel {
+                        LevelOverlay(roll: model.roll)
+                            .position(x: frame.midX, y: frame.midY)
+                    }
+                    if let p = model.focusPoint {
+                        Circle().stroke(Color.white, lineWidth: 1.5).frame(width: 64, height: 64)
+                            .position(p)
+                    }
+                    if let c = model.countdown {
+                        Text("\(c)").font(.system(size: 96, weight: .thin)).foregroundColor(.white)
+                            .position(x: frame.midX, y: frame.midY)
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+            .ignoresSafeArea()
+
+            VStack(spacing: 8) {
                 topBar
                 Spacer()
+                sideControls
                 messages
+                zoomBar
                 modePicker
                 bottomBar
             }
         }
         .onAppear { model.start() }
         .sheet(isPresented: $showSettings) {
-            SettingsView(tuning: $model.tuning, video: $model.video)
+            SettingsView(model: model)
+        }
+        .sheet(isPresented: $showMore) {
+            MoreModesView(current: model.mode) { m in
+                model.mode = m
+                showMore = false
+            }
         }
     }
 
+    private func aspectMask(in frame: CGRect, full: CGSize) -> some View {
+        let a = CGFloat(model.settings.aspect.value)
+        var inner = frame
+        if a > 0 {
+            if frame.width / frame.height > a {
+                inner.size.width = frame.height * a
+                inner.origin.x = frame.midX - inner.width / 2
+            } else {
+                inner.size.height = frame.width / a
+                inner.origin.y = frame.midY - inner.height / 2
+            }
+        }
+        return Path { p in
+            p.addRect(frame)
+            p.addRect(inner)
+        }
+        .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+    }
+
+    // Barra superior: ajustes rápidos como el desplegable de GCam.
     private var topBar: some View {
         HStack(spacing: 10) {
-            if model.mode == .video {
-                if model.isRecording {
-                    Label(String(format: "%02d:%02d", model.recordSeconds / 60, model.recordSeconds % 60),
-                          systemImage: "record.circle")
-                        .foregroundColor(.red)
-                        .chip()
-                } else {
+            if model.isRecording {
+                Label(String(format: "%02d:%02d", model.recordSeconds / 60, model.recordSeconds % 60),
+                      systemImage: model.mode.pipeline == .stitch ? "photo.stack" : "record.circle")
+                    .foregroundColor(.red).chip()
+            } else {
+                if model.mode.pipeline == .raw {
+                    Button { cycleTimer() } label: {
+                        Label(model.settings.timer == 0 ? "Off" : "\(model.settings.timer) s", systemImage: "timer").chip()
+                    }
+                    Button { cycleAspect() } label: { Text(model.settings.aspect.rawValue).chip() }
+                }
+                Button { cycleGrid() } label: { Image(systemName: "grid").chip(highlight: model.settings.grid != .none) }
+                if model.mode == .video || model.mode == .slowMotion || model.mode == .cinematicPan {
                     Menu {
-                        Picker("Estabilización", selection: $model.video.stabilization) {
+                        Picker("Estabilización", selection: $model.settings.video.stabilization) {
                             ForEach(VideoStabilization.allCases) { Text($0.rawValue).tag($0) }
                         }
                     } label: {
-                        Label(model.video.stabilization.rawValue, systemImage: "hand.raised")
-                            .chip()
+                        Label(model.settings.video.stabilization.rawValue, systemImage: "hand.raised").chip()
                     }
-                    Menu {
-                        Picker("Resolución", selection: $model.video.resolution) {
-                            ForEach(VideoResolution.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                        Picker("FPS", selection: $model.video.fps) {
-                            Text("24").tag(24); Text("30").tag(30); Text("60").tag(60)
-                        }
-                    } label: {
-                        Text("\(model.video.resolution.rawValue) · \(model.video.fps)").chip()
+                    .disabled(model.mode != .video)
+                    Button { model.torch.toggle() } label: {
+                        Image(systemName: model.torch ? "flashlight.on.fill" : "flashlight.off.fill").chip(highlight: model.torch)
                     }
                 }
-            } else if model.mode == .night {
-                Label(model.onTripod ? "Astro · \(model.tuning.astroDuration.label)" : "Noche a mano",
-                      systemImage: model.onTripod ? "sparkles" : "moon.fill")
-                    .chip(highlight: model.onTripod)
+                if model.mode == .night {
+                    Label(model.onTripod ? "Astro · \(model.tuning.astroDuration.label)" : "Noche a mano",
+                          systemImage: model.onTripod ? "sparkles" : "moon.fill")
+                        .chip(highlight: model.onTripod)
+                }
             }
             Spacer()
             Button { showSettings = true } label: {
@@ -254,6 +564,56 @@ struct ContentView: View {
         .padding(.top, 8)
     }
 
+    private func cycleTimer() {
+        let opts = [0, 3, 10]
+        let i = opts.firstIndex(of: model.settings.timer) ?? 0
+        model.settings.timer = opts[(i + 1) % opts.count]
+    }
+
+    private func cycleAspect() {
+        let all = AppSettings.Aspect.allCases
+        let i = all.firstIndex(of: model.settings.aspect) ?? 0
+        model.settings.aspect = all[(i + 1) % all.count]
+    }
+
+    private func cycleGrid() {
+        let all = AppSettings.Grid.allCases
+        let i = all.firstIndex(of: model.settings.grid) ?? 0
+        model.settings.grid = all[(i + 1) % all.count]
+    }
+
+    // Exposición (tras tocar) y enfoque manual, a la derecha como en GCam.
+    @ViewBuilder private var sideControls: some View {
+        HStack {
+            Spacer()
+            VStack(spacing: 14) {
+                if model.focusPoint != nil {
+                    VStack(spacing: 2) {
+                        Image(systemName: "sun.max").foregroundColor(.white)
+                        Slider(value: $model.exposureBias, in: -2...2)
+                            .frame(width: 150)
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 30, height: 150)
+                        Text(String(format: "%+.1f", model.exposureBias)).font(.caption2).foregroundColor(.white)
+                    }
+                }
+                if model.settings.manualFocusControl && model.mode.pipeline != .stitch {
+                    VStack(spacing: 2) {
+                        Image(systemName: "scope").foregroundColor(model.manualFocusOn ? .yellow : .white)
+                        Slider(value: Binding(get: { model.manualFocus }, set: { model.setManualFocus($0) }), in: 0...1)
+                            .frame(width: 150)
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 30, height: 150)
+                        Button("AF") { model.setManualFocus(nil) }
+                            .font(.caption2.bold())
+                            .foregroundColor(model.manualFocusOn ? .white : .yellow)
+                    }
+                }
+            }
+            .padding(.trailing, 12)
+        }
+    }
+
     @ViewBuilder private var messages: some View {
         if !model.message.isEmpty {
             Text(model.message)
@@ -263,7 +623,7 @@ struct ContentView: View {
                 .foregroundColor(.white)
                 .cornerRadius(8)
         }
-        if !model.report.isEmpty && model.mode != .video {
+        if !model.report.isEmpty && model.mode.pipeline == .raw {
             Text(model.report)
                 .font(.caption2.monospaced())
                 .foregroundColor(.white.opacity(0.75))
@@ -274,39 +634,70 @@ struct ContentView: View {
             .foregroundColor(.white.opacity(0.6))
     }
 
-    private var modePicker: some View {
-        HStack(spacing: 22) {
-            ForEach(CaptureMode.allCases) { m in
-                Button { model.mode = m } label: {
-                    Text(m.rawValue)
-                        .font(.subheadline.weight(model.mode == m ? .semibold : .regular))
-                        .foregroundColor(model.mode == m ? .black : .white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(model.mode == m ? Color.white : Color.clear)
-                        .clipShape(Capsule())
+    private var zoomBar: some View {
+        HStack(spacing: 10) {
+            ForEach([1.0, 2.0, 5.0], id: \.self) { z in
+                Button { model.setZoom(z) } label: {
+                    Text(abs(model.zoom - z) < 0.05 ? String(format: "%.0f×", z) : String(format: "%.0f", z))
+                        .font(.caption.bold())
+                        .foregroundColor(abs(model.zoom - z) < 0.05 ? .yellow : .white)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(Color.black.opacity(0.5)))
                 }
-                .disabled(model.busy || model.isRecording)
             }
+        }
+        .opacity(model.mode.pipeline == .stitch ? 0 : 1)
+    }
+
+    private var modePicker: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 18) {
+                ForEach(CaptureMode.carousel) { m in modeButton(m.rawValue, selected: model.mode == m) { model.mode = m } }
+                modeButton(CaptureMode.more.contains(model.mode) ? model.mode.rawValue : "Más",
+                           selected: CaptureMode.more.contains(model.mode)) { showMore = true }
+            }
+            .padding(.horizontal, 20)
+        }
+        .disabled(model.busy || model.isRecording)
+    }
+
+    private func modeButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .foregroundColor(selected ? .black : .white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(selected ? Color.white : Color.clear)
+                .clipShape(Capsule())
         }
     }
 
     private var bottomBar: some View {
         HStack {
-            Group {
-                if let img = model.lastImage {
-                    Image(uiImage: img).resizable().scaledToFill()
-                } else {
-                    Color.white.opacity(0.1)
+            Button { PhotoSaver.openGallery() } label: {
+                Group {
+                    if let img = model.lastImage {
+                        Image(uiImage: img).resizable().scaledToFill()
+                    } else {
+                        Color.white.opacity(0.15).overlay(Image(systemName: "photo.on.rectangle").foregroundColor(.white))
+                    }
                 }
+                .frame(width: 56, height: 56)
+                .clipShape(Circle())
             }
-            .frame(width: 56, height: 56)
-            .clipShape(Circle())
             Spacer()
             Button(action: model.shutter) { shutterIcon }
-                .disabled(model.busy || !model.cameraReady)
+                .disabled(!model.cameraReady || (model.busy && !model.isRecording))
             Spacer()
-            Color.clear.frame(width: 56, height: 56)
+            Button { model.flipCamera() } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.camera")
+                    .font(.title2)
+                    .foregroundColor(.white)
+                    .frame(width: 56, height: 56)
+                    .background(Circle().fill(Color.white.opacity(0.15)))
+            }
+            .disabled(model.busy || model.isRecording || model.mode.pipeline == .stitch)
         }
         .padding(.horizontal, 30)
         .padding(.bottom, 24)
@@ -315,24 +706,100 @@ struct ContentView: View {
     private var shutterIcon: some View {
         ZStack {
             Circle().stroke(Color.white, lineWidth: 4).frame(width: 78, height: 78)
-            switch model.mode {
-            case .video:
+            switch model.mode.pipeline {
+            case .movie, .frames:
                 if model.isRecording {
                     RoundedRectangle(cornerRadius: 6).fill(Color.red).frame(width: 30, height: 30)
                 } else {
                     Circle().fill(Color.red).frame(width: 62, height: 62)
                 }
-            case .night:
-                Circle().fill(model.busy ? Color.gray : Color(white: 0.15)).frame(width: 64, height: 64)
-                Image(systemName: model.onTripod ? "sparkles" : "moon.fill")
-                    .foregroundColor(.yellow).font(.title2)
-            default:
-                Circle().fill(model.busy ? Color.gray : Color.white).frame(width: 64, height: 64)
-                if model.mode == .portrait {
-                    Image(systemName: "person.fill").foregroundColor(.black.opacity(0.5))
+            case .stitch:
+                Circle().fill(model.isRecording ? Color.red : Color.white).frame(width: 62, height: 62)
+                Image(systemName: model.isRecording ? "checkmark" : model.mode.icon)
+                    .foregroundColor(model.isRecording ? .white : .black)
+            case .raw:
+                if model.mode == .night {
+                    Circle().fill(model.busy ? Color.gray : Color(white: 0.15)).frame(width: 64, height: 64)
+                    Image(systemName: model.onTripod ? "sparkles" : "moon.fill").foregroundColor(.yellow).font(.title2)
+                } else {
+                    Circle().fill(model.busy ? Color.gray : Color.white).frame(width: 64, height: 64)
+                    if model.mode != .photo {
+                        Image(systemName: model.mode.icon).foregroundColor(.black.opacity(0.5))
+                    }
                 }
             }
-            if model.busy { ProgressView().tint(.white) }
+            if model.busy && !model.isRecording { ProgressView().tint(.white) }
+        }
+    }
+}
+
+// MARK: - Superposiciones
+
+struct GridOverlay: View {
+    let kind: AppSettings.Grid
+
+    var body: some View {
+        GeometryReader { g in
+            Path { p in
+                let w = g.size.width, h = g.size.height
+                let fractions: [CGFloat]
+                switch kind {
+                case .none: fractions = []
+                case .thirds: fractions = [1 / 3, 2 / 3]
+                case .fourths: fractions = [0.25, 0.5, 0.75]
+                case .golden: fractions = [0.382, 0.618]
+                }
+                for f in fractions {
+                    p.move(to: CGPoint(x: w * f, y: 0)); p.addLine(to: CGPoint(x: w * f, y: h))
+                    p.move(to: CGPoint(x: 0, y: h * f)); p.addLine(to: CGPoint(x: w, y: h * f))
+                }
+            }
+            .stroke(Color.white.opacity(0.45), lineWidth: 0.8)
+        }
+    }
+}
+
+/// Guía de horizonte: línea que gira con el teléfono y se pone amarilla al nivelar.
+struct LevelOverlay: View {
+    let roll: Double
+
+    var body: some View {
+        let level = abs(roll) < 0.02
+        ZStack {
+            Rectangle().fill(level ? Color.yellow : Color.white.opacity(0.8))
+                .frame(width: 120, height: 1.5)
+                .rotationEffect(.radians(-roll))
+            Rectangle().fill(Color.white.opacity(0.5)).frame(width: 30, height: 1)
+        }
+        .opacity(abs(roll) < 0.35 ? 1 : 0)
+    }
+}
+
+// MARK: - "Más" modos
+
+struct MoreModesView: View {
+    let current: CaptureMode
+    let choose: (CaptureMode) -> Void
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 16)], spacing: 20) {
+                    ForEach(CaptureMode.more) { m in
+                        Button { choose(m) } label: {
+                            VStack(spacing: 8) {
+                                Image(systemName: m.icon).font(.title)
+                                    .frame(width: 60, height: 60)
+                                    .background(Circle().fill(m == current ? Color.accentColor.opacity(0.3) : Color.gray.opacity(0.2)))
+                                Text(m.rawValue).font(.caption).multilineTextAlignment(.center)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("Modos")
         }
     }
 }
@@ -348,70 +815,122 @@ private extension View {
     }
 }
 
+// MARK: - Configuración
+
 struct SettingsView: View {
-    @Binding var tuning: Tuning
-    @Binding var video: VideoSettings
+    @ObservedObject var model: AppModel
+    @State private var importing = false
+    @State private var importResult = ""
 
     var body: some View {
         NavigationView {
             Form {
+                Section("General") {
+                    Picker("Cuadrícula", selection: $model.settings.grid) {
+                        ForEach(AppSettings.Grid.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Toggle("Guía de nivel", isOn: $model.settings.showLevel)
+                    Picker("Temporizador", selection: $model.settings.timer) {
+                        Text("No").tag(0); Text("3 s").tag(3); Text("10 s").tag(10)
+                    }
+                    Picker("Relación de aspecto", selection: $model.settings.aspect) {
+                        ForEach(AppSettings.Aspect.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Toggle("Guardar también el RAW (DNG)", isOn: $model.settings.saveRAW)
+                    Toggle("Guardar ubicación", isOn: $model.settings.saveLocation)
+                    Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
+                    Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
+                    Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
+                }
                 Section("Foto (HDR+)") {
-                    Stepper("Frames: \(tuning.burstCount)", value: $tuning.burstCount, in: 2...15)
-                    slider("Subexposición", value: $tuning.underexposureEV, range: 0...3, format: "%.1f EV")
-                    slider("Intensidad HDR", value: $tuning.hdrStrength, range: 0...2, format: "×%.2f")
+                    Stepper("Frames: \(model.tuning.burstCount)", value: $model.tuning.burstCount, in: 2...15)
+                    slider("Subexposición", $model.tuning.underexposureEV, 0...3, "%.1f EV")
+                    slider("Intensidad HDR", $model.tuning.hdrStrength, 0...2, "×%.2f")
                     VStack(alignment: .leading) {
-                        Text(String(format: "Exposición máx.: %.0f ms", tuning.maxHandheldExposureMs))
-                        Slider(value: $tuning.maxHandheldExposureMs, in: 10...tuning.maxExposureMs)
+                        Text(String(format: "Exposición máx.: %.0f ms", model.tuning.maxHandheldExposureMs))
+                        Slider(value: $model.tuning.maxHandheldExposureMs, in: 10...model.tuning.maxExposureMs)
                     }
                 }
-                Section("Noche") {
-                    Stepper("Frames: \(tuning.nightFrameCount)", value: $tuning.nightFrameCount, in: 4...30)
+                Section("Noche y Astro") {
+                    Stepper("Frames a mano: \(model.tuning.nightFrameCount)", value: $model.tuning.nightFrameCount, in: 4...30)
                     VStack(alignment: .leading) {
-                        Text(String(format: "Exposición por frame: %.0f ms", tuning.nightHandheldMaxMs))
-                        Slider(value: $tuning.nightHandheldMaxMs, in: 66...500)
+                        Text(String(format: "Exposición por frame: %.0f ms", model.tuning.nightHandheldMaxMs))
+                        Slider(value: $model.tuning.nightHandheldMaxMs, in: 66...500)
                     }
-                }
-                Section("Astro (en trípode)") {
-                    Picker("Duración", selection: $tuning.astroDuration) {
+                    Picker("Duración Astro", selection: $model.tuning.astroDuration) {
                         ForEach(AstroDuration.allCases) { Text($0.label).tag($0) }
                     }
                     VStack(alignment: .leading) {
-                        Text(String(format: "Umbral de trípode: %.3f rad/s", tuning.tripodSpeedRadPerSec))
-                        Slider(value: $tuning.tripodSpeedRadPerSec, in: 0.005...0.08)
+                        Text(String(format: "Umbral de trípode: %.3f rad/s", model.tuning.tripodSpeedRadPerSec))
+                        Slider(value: $model.tuning.tripodSpeedRadPerSec, in: 0.005...0.08)
                     }
-                    slider("Píxeles calientes (escala)", value: $tuning.hotPixelScale, range: 1.1...4, format: "%.2f")
+                    slider("Píxeles calientes", $model.tuning.hotPixelScale, 1.1...4, "%.2f")
+                    slider("Oscurecer cielo", $model.tuning.astroSkyDarken, 0...0.8, "%.2f")
                 }
                 Section("Retrato") {
-                    slider("Desenfoque", value: $tuning.portraitBlur, range: 0...0.03, format: "%.3f")
-                    slider("Realce de caras", value: $tuning.portraitBrighten, range: 0...0.6, format: "%.2f")
+                    slider("Desenfoque", $model.tuning.portraitBlur, 0...0.03, "%.3f")
+                    slider("Realce de caras", $model.tuning.portraitBrighten, 0...0.6, "%.2f")
+                    slider("Caída con la profundidad", $model.tuning.portraitDepthGain, 1...8, "%.1f")
+                }
+                Section("Larga exposición") {
+                    VStack(alignment: .leading) {
+                        Text(String(format: "Duración: %.1f s", model.tuning.longExposureSeconds))
+                        Slider(value: $model.tuning.longExposureSeconds, in: 1...5)
+                    }
                 }
                 Section {
-                    Picker("Estabilización", selection: $video.stabilization) {
+                    Picker("Estabilización", selection: $model.settings.video.stabilization) {
                         ForEach(VideoStabilization.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    Text(video.stabilization.detail).font(.caption).foregroundColor(.secondary)
-                    Picker("Resolución", selection: $video.resolution) {
+                    StabilizationPreview(mode: model.settings.video.stabilization)
+                    Text(model.settings.video.stabilization.detail).font(.caption).foregroundColor(.secondary)
+                    Picker("Resolución", selection: $model.settings.video.resolution) {
                         ForEach(VideoResolution.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    Picker("FPS", selection: $video.fps) {
+                    Picker("FPS", selection: $model.settings.video.fps) {
                         Text("24").tag(24); Text("30").tag(30); Text("60").tag(60)
                     }
-                    Toggle("HEVC (H.265)", isOn: $video.hevc)
+                    Toggle("HEVC (H.265)", isOn: $model.settings.video.hevc)
+                    Picker("Cámara lenta", selection: $model.settings.video.slowMotionFps) {
+                        Text("120 fps (¼)").tag(120); Text("240 fps (⅛)").tag(240)
+                    }
+                    Picker("Timelapse", selection: $model.settings.video.timelapseSpeed) {
+                        ForEach(TimelapseSpeed.allCases) { Text($0.label).tag($0) }
+                    }
+                    slider("Video nocturno: denoise temporal", $model.tuning.nightVideoTemporal, 0...0.95, "%.2f")
+                    slider("Video nocturno: ganancia", $model.tuning.nightVideoGain, 1...4, "×%.1f")
                 } header: {
                     Text("Video")
                 }
-                Section("Terminado") {
-                    slider("Robustez del merge", value: $tuning.mergeRobustness, range: 0.5...20, format: "%.1f")
-                    slider("Denoise de croma", value: $tuning.chromaDenoiseMultiplier, range: 0.5...4, format: "×%.1f")
-                    slider("Nitidez", value: $tuning.sharpenGlobalScale, range: 0...1, format: "×%.2f")
+                Section {
+                    Text(model.packSummary).font(.caption)
+                    Button("Importar archivos del pack…") { importing = true }
+                    if !importResult.isEmpty { Text(importResult).font(.caption).foregroundColor(.secondary) }
+                    Text("También podés copiar la carpeta gcam_pack desde la PC con iTunes → Compartir archivos.")
+                        .font(.caption2).foregroundColor(.secondary)
+                } header: {
+                    Text("Pack de GCam (local)")
+                }
+                Section("Avanzado") {
+                    slider("Robustez del merge", $model.tuning.mergeRobustness, 0.5...20, "%.1f")
+                    slider("Denoise de croma", $model.tuning.chromaDenoiseMultiplier, 0.5...4, "×%.1f")
+                    slider("Nitidez", $model.tuning.sharpenGlobalScale, 0...1, "×%.2f")
                 }
             }
-            .navigationTitle("Ajustes")
+            .navigationTitle("Configuración")
+            .onAppear { model.refreshPack() }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { r in
+                if case .success(let urls) = r {
+                    let n = GCamPack.importFiles(urls)
+                    importResult = "\(n) archivo(s) importado(s)"
+                    model.refreshPack()
+                }
+            }
         }
     }
 
-    private func slider(_ title: String, value: Binding<Float>, range: ClosedRange<Float>,
-                        format: String) -> some View {
+    private func slider(_ title: String, _ value: Binding<Float>, _ range: ClosedRange<Float>,
+                        _ format: String) -> some View {
         VStack(alignment: .leading) {
             Text("\(title): \(String(format: format, value.wrappedValue))")
             Slider(value: value, in: range)

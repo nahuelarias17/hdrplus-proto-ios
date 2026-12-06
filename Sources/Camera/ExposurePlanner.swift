@@ -5,6 +5,8 @@ enum ShotKind: String {
     case normal = "HDR+"
     case night = "Noche"
     case astro = "Astro"
+    case longExposure = "Larga exposición"
+    case highRes = "Alta resolución"
 }
 
 struct ExposurePlan {
@@ -57,6 +59,18 @@ enum ExposurePlanner {
             shortTET = targetTET / pow(2, Double(tuning.nightUnderexposureEV))
             maxDur = min(tuning.nightHandheldMaxMs / 1000, sensorMax)
             frames = tuning.nightFrameCount
+        case .longExposure:
+            // Muchos frames cortos durante ~2.5 s: al promediarlos lo que se mueve queda
+            // corrido y lo quieto, nítido (GCam "Long Exposure").
+            targetTET = autoTET
+            shortTET = autoTET
+            maxDur = min(1.0 / 15.0, sensorMax)
+            frames = 1
+        case .highRes:
+            targetTET = autoTET
+            shortTET = autoTET / 1.4
+            maxDur = min(tuning.maxHandheldExposureMs / 1000, sensorMax)
+            frames = 1
         case .astro:
             targetTET = autoTET * Double(tuning.astroBrightening)
             maxDur = min(tuning.astroMaxFrameSeconds, sensorMax)
@@ -71,6 +85,9 @@ enum ExposurePlanner {
         iso = min(max(iso, minISO), maxISO)
         duration = min(max(shortTET / Double(iso), minDur), maxDur)
 
+        if kind == .longExposure {
+            frames = min(max(Int((tuning.longExposureSeconds / max(duration, 0.01)).rounded()), 8), 40)
+        }
         if kind == .astro {
             frames = max(2, Int((Double(astroSeconds) / max(duration, 0.05)).rounded()))
             frames = min(frames, tuning.astroMaxFrames)
