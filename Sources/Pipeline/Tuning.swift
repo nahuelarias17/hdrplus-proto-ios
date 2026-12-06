@@ -1,0 +1,124 @@
+import Foundation
+
+/// Parámetros del pipeline. Los valores marcados "GCam" salen del análisis
+/// (ver gcam-ios/MAPA_PIPELINE.md); los marcados "proto" son elecciones propias
+/// de este prototipo y conviene ajustarlos probando.
+struct Tuning {
+
+    // MARK: - AE (MAPA 5.5 / 5.8)
+    /// GCam: max_exposure_time_ms por defecto (1/15 s).
+    var maxExposureMs: Double = 66.67
+    /// proto: tope de exposición a mano alzada en modo normal (evita trepidación).
+    var maxHandheldExposureMs: Double = 33.3
+    /// GCam: max_overall_gain por defecto.
+    var maxOverallGain: Float = 102
+    /// GCam: max_hdr_ratio en modo normal (relación TET largo / TET corto).
+    var maxHdrRatio: Float = 9.8
+    /// proto: cuánto subexponer la ráfaga respecto del AE del visor (en EV).
+    /// HDR+ captura corto para proteger altas luces y recupera sombras al fusionar.
+    var underexposureEV: Float = 1.0
+    /// GCam: num_base_frame_candidates.
+    var numBaseFrameCandidates: Int = 4
+
+    // MARK: - Ráfaga
+    /// proto: cantidad de frames por disparo.
+    var burstCount: Int = 8
+
+    // MARK: - Modelo de ruido (MAPA 5.8)
+    // var(x) = shot · x + read, con
+    //   shot = k_s · g · d + o_s
+    //   read = d² · (k_r2 · g² + k_r)
+    // g = ganancia analógica, d = ganancia digital. Unidades normalizadas [0, 1].
+    // GCam: modelo "C" de un sensor Pixel. Es un punto de partida: hay que
+    // recalibrarlo para el iPhone (fotos de un gris uniforme a varios ISO).
+    var noise = NoiseModel(ks: 1.141e-4, os: 1.649e-5, kr2: 8.507e-8, kr: 1.585e-6)
+
+    // MARK: - Alineado (paper HDR+ 2016 / MAPA 4)
+    /// Tamaño de tile en la pirámide (GCam usa 16 en el merge espacial).
+    var alignTileSize: Int = 16
+    /// Radio de búsqueda por nivel, en píxeles del nivel.
+    var alignSearchRadius: Int = 4
+
+    // MARK: - Merge (MAPA 5.7)
+    /// GCam SpatialBayer: SNR fusionada → σ del kernel espacial (en píxeles).
+    var mergeKernelSigmaBySNR: [(Float, Float)] = [(14.5, 0.60), (29.5, 0.42), (44, 0.35)]
+    /// GCam: tope del peso por frame.
+    var maxFrameWeight: Float = 50
+    /// proto: robustez del rechazo por movimiento. Más alto = acepta más diferencia.
+    var mergeRobustness: Float = 6.0
+
+    // MARK: - Denoise luma (MAPA 5.3 / 5.6)
+    /// GCam luma_denoise_default, banda 0 (la más fina), por SNR:
+    /// campo 1 = fuerza (en sigmas de ruido).
+    var lumaDenoiseStrengthBySNR: [(Float, Float)] = [(5, 1.5), (20, 0.92), (40, 1.454)]
+    // campo 3 = outlier_threshold (5 → 0.634, 20 → 0.504, 40 → 0.643): todavía no se usa,
+    // porque no se sabe en qué unidades lo aplica el Halide de GCam (MAPA 5.6).
+    /// campo 2 = revert_factor (fracción de la imagen original que se vuelve a mezclar).
+    var lumaRevertFactorBySNR: [(Float, Float)] = [(5, 0.1), (20, 0.1), (40, 0.15)]
+    /// GCam luma_denoise_default, banda 2 (media), por SNR: fuerza para el paso grueso.
+    var lumaCoarseStrengthBySNR: [(Float, Float)] = [(5, 0.71), (20, 0.68), (40, 0.36)]
+    /// proto: el chroma se limpia más fuerte que el luma.
+    var chromaDenoiseMultiplier: Float = 2.0
+
+    // MARK: - Sharpen (MAPA 5.2)
+    /// GCam default: SNR → (fuerza, umbral) de la banda fina.
+    var sharpenBySNR: [(Float, Float, Float)] = [(5, 1.6, 0.05), (10, 2.5, 0.05), (20, 3.2, 0.05), (40, 5.2, 0.02), (80, 4.7, 0.02)]
+    /// proto: la fuerza de GCam se aplica sobre una pirámide de 3 bandas; acá hay
+    /// una sola banda, así que se atenúa.
+    var sharpenGlobalScale: Float = 0.35
+
+    // MARK: - Ráfaga corta (MAPA 5.4)
+    /// GCam: SNR objetivo de la fusión.
+    var targetMergedSNR: Float = 1.25
+}
+
+struct NoiseModel {
+    var ks: Float
+    var os: Float
+    var kr2: Float
+    var kr: Float
+
+    /// Varianza del ruido para una señal x (normalizada), con ganancia analógica g y digital d.
+    func variance(signal x: Float, analogGain g: Float, digitalGain d: Float = 1) -> Float {
+        let shot = ks * g * d + os
+        let read = d * d * (kr2 * g * g + kr)
+        return shot * max(x, 0) + read
+    }
+
+    /// EstimateSnr de GCam (MAPA 5.6): señal 0.18 (gris medio) si no hay medida.
+    func snr(signal x: Float = 0.18, analogGain g: Float) -> Float {
+        return x / sqrt(max(variance(signal: x, analogGain: g), 1e-12))
+    }
+}
+
+/// Interpolación lineal en tabla (clave → valor), con valores fijos fuera del rango.
+/// Es como GCam interpola sus mapas por SNR.
+func interpolate(_ table: [(Float, Float)], at x: Float) -> Float {
+    guard let first = table.first, let last = table.last else { return 0 }
+    if x <= first.0 { return first.1 }
+    if x >= last.0 { return last.1 }
+    for i in 0..<(table.count - 1) {
+        let (x0, y0) = table[i]
+        let (x1, y1) = table[i + 1]
+        if x >= x0 && x <= x1 {
+            let t = (x - x0) / (x1 - x0)
+            return y0 + t * (y1 - y0)
+        }
+    }
+    return last.1
+}
+
+/// Exposure compensation para ráfagas cortas (MAPA 5.4, CalculateExposureCompensationStopsForPartialBurst).
+func partialBurstCompensationEV(snrOneFrame snr: Float, expectedFrames: Int, actualFrames: Int,
+                                nightFactor: Float = 0, target: Float = 1.25) -> Float {
+    let n = Float(max(actualFrames, 1))
+    if n.squareRoot() * snr >= target { return 0 }
+    let nThreshold = min(max((target * target) / max(snr * snr, 1e-6), 1), Float(max(expectedFrames, 1)))
+    let denom = nThreshold.squareRoot() - 1
+    let frac: Float = denom > 0 ? max(0, (nThreshold.squareRoot() - n.squareRoot()) / denom) : 0
+    let ecMin = interpolate([(0.25, -1.0), (0.5, -0.3), (1.25, 0)], at: snr)
+    var ec = min(max(frac * ecMin, ecMin), 0)
+    let nf = nightFactor > 0 ? nightFactor : 1
+    ec *= nf
+    return ec
+}

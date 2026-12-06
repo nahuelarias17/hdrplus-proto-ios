@@ -1,0 +1,32 @@
+name: HDRPlusProto
+options:
+  bundleIdPrefix: com.nahue.hdrplusproto
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    MTL_FAST_MATH: "YES"
+targets:
+  HDRPlusProto:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Support/Info.plist
+      properties:
+        CFBundleDisplayName: HDR+ Proto
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: "La app usa la cámara para capturar ráfagas RAW."
+        NSPhotoLibraryAddUsageDescription: "La app guarda las fotos procesadas en tu fototeca."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nahue.hdrplusproto
+        INFOPLIST_FILE: Support/Info.plist

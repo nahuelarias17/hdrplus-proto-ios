@@ -1,0 +1,53 @@
+name: build-ios
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versión de Xcode
+        run: xcodebuild -version
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Generar proyecto
+        run: xcodegen generate
+
+      - name: Compilar (sin firma)
+        run: |
+          set -o pipefail
+          xcodebuild -project HDRPlusProto.xcodeproj \
+            -target HDRPlusProto \
+            -configuration Release \
+            -sdk iphoneos \
+            SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tee build.log
+
+      - name: Empaquetar IPA sin firmar
+        run: |
+          mkdir -p Payload
+          cp -R build/Release-iphoneos/HDRPlusProto.app Payload/
+          zip -qry HDRPlusProto-unsigned.ipa Payload
+
+      - name: Subir IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: HDRPlusProto-unsigned-ipa
+          path: HDRPlusProto-unsigned.ipa
+
+      - name: Subir log si falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
