@@ -274,8 +274,10 @@ final class CameraController: NSObject, ObservableObject {
             vs.fps = 30
             vs.resolution = .hd1080
         case .magicZoom:
-            vs.fps = 30
-            vs.resolution = .hd1080
+            // 4K a 60 fps: el zoom es un recorte digital por cuadro, así que la
+            // resolución extra es la que se gasta al acercar.
+            vs.fps = 60
+            vs.resolution = .uhd4k
             if vs.stabilization == .off { vs.stabilization = .standard }
         default:
             vs.fps = 30
@@ -287,7 +289,13 @@ final class CameraController: NSObject, ObservableObject {
         detachAll(keepAudio: withAudio)
         use(m.pipeline == .stitch ? wide : mainCamera)
         if withAudio { attachAudio() }
-        videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        if m == .magicZoom, let dev = device {
+            if pickVideoFormat(dev, vs) == nil { vs.resolution = .hd1080 }
+            if pickVideoFormat(dev, vs) == nil { vs.fps = 30; vs.resolution = .uhd4k }
+            if pickVideoFormat(dev, vs) == nil { vs.resolution = .hd1080 }
+        }
+        let pixelFormat = m == .magicZoom ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+        videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
         videoDataOutput.alwaysDiscardsLateVideoFrames = m != .timelapse
         videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
         if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
@@ -297,6 +305,14 @@ final class CameraController: NSObject, ObservableObject {
         }
         session.sessionPreset = .inputPriority
         let chosen = applyVideoFormat(vs, connection: { self.videoDataOutput.connection(with: .video) })
+        if m == .magicZoom, let c = videoDataOutput.connection(with: .video) {
+            // Horizontal, como Xiaomi: cuadros apaisados en la orientación nativa del sensor.
+            if #available(iOS 17.0, *) {
+                if c.isVideoRotationAngleSupported(0) { c.videoRotationAngle = 0 }
+            } else if c.isVideoOrientationSupported {
+                c.videoOrientation = .landscapeRight
+            }
+        }
         session.commitConfiguration()
         if let dev = device {
             setZoom(dev, 1)
@@ -417,7 +433,7 @@ final class CameraController: NSObject, ObservableObject {
 
     /// El zoom se hace en software: modos de foto con RAW Bayer.
     var digitalZoom: Bool {
-        mode.isPhoto && rawFormat != 0
+        mode == .magicZoom || (mode.isPhoto && rawFormat != 0)
     }
 
     func setTorch(_ on: Bool) {

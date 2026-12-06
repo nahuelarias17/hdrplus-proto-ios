@@ -80,6 +80,7 @@ final class AppModel: ObservableObject {
             .sink { [weak self] in self?.roll = $0 }.store(in: &subscriptions)
         motion.threshold = tuning.tripodSpeedRadPerSec
         motion.start()
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         if let name = settings.xmlConfig { xmlConfig = GCamXMLStore.load(name) }
         if settings.saveLocation { location.start() }
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
@@ -408,31 +409,33 @@ final class AppModel: ObservableObject {
         guard let pipeline else { return }
         let kind: FrameModeRecorder.Kind
         switch mode {
-        case .timelapse: kind = .timelapse(settings.video.timelapseSpeed.rawValue)
-        case .magicZoom: kind = .passthrough
-        default: kind = .night
-        }
-        let rec = FrameModeRecorder(kind: kind, metal: pipeline.metal, tuning: tuning, hevc: settings.video.hevc)
-        frameRecorder = rec
-        if mode == .magicZoom {
-            let cam = camera
+        case .timelapse:
+            kind = .timelapse(settings.video.timelapseSpeed.rawValue)
+        case .magicZoom:
+            // Como Xiaomi: solo en horizontal (cuadro de cine 2.39:1).
+            let o = UIDevice.current.orientation
+            guard o == .landscapeLeft || o == .landscapeRight else {
+                message = "Zoom mágico se graba en horizontal: girá el teléfono"
+                return
+            }
             var shown: CGFloat = zoom
-            let tracker = MagicZoomTracker(startZoom: zoom, maxZoom: camera.maxZoomFactor,
-                                           currentZoom: { cam.currentZoomFactor }, setZoom: { z in
-                cam.setZoomFactor(z)
-                // El indicador de zoom se actualiza solo cuando cambia una décima.
-                if abs(z - shown) >= 0.1 {
+            let tracker = MagicZoomTracker(startZoom: zoom, maxZoom: 4, upsideDown: o == .landscapeRight,
+                                           onZoom: { z in
+                if abs(z - shown) >= 0.02 {
                     shown = z
                     Task { @MainActor [weak self] in self?.zoom = z }
                 }
             }, onStatus: { text in
                 Task { @MainActor [weak self] in self?.message = text }
             })
-            message = "Zoom mágico: buscando a la persona…"
-            camera.frameHandler = { tracker.handle($0); rec.handle($0) }
-        } else {
-            camera.frameHandler = { rec.handle($0) }
+            message = "Zoom mágico: buscando la cara…"
+            kind = .magicZoom(tracker, flip: o == .landscapeRight)
+        default:
+            kind = .night
         }
+        let rec = FrameModeRecorder(kind: kind, metal: pipeline.metal, tuning: tuning, hevc: settings.video.hevc)
+        frameRecorder = rec
+        camera.frameHandler = { rec.handle($0) }
         camera.audioHandler = { rec.handleAudio($0) }
         camera.setRecordingFlag(true)
     }

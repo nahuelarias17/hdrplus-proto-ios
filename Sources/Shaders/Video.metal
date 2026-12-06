@@ -119,3 +119,49 @@ kernel void stitch_render(texture2d_array<float, access::sample> frames [[textur
     float3 o = ws > 0.0f ? acc / ws : float3(0.0f);
     dst.write(half4(half3(o), 1.0h), gid);
 }
+
+// ---------------------------------------------------------------------------
+// Zoom mágico: recorte central 1/zoom de un cuadro YUV 4:2:0 (rango de video,
+// BT.709) y reescalado a la salida en RGB. 2×2 muestras bilineales por píxel de
+// salida: antialiasing al reducir 4K → 1080p y escala sub-píxel (fluido).
+// ---------------------------------------------------------------------------
+struct DollyParams {
+    float zoom;
+    uint flip;     // 1 = girar 180° (teléfono horizontal hacia el otro lado)
+    float band;    // alto visible (franjas de cine 2.39:1); 1 = sin franjas
+};
+
+kernel void dolly_yuv(texture2d<float, access::sample> lumaTex [[texture(0)]],
+                      texture2d<float, access::sample> chromaTex [[texture(1)]],
+                      texture2d<float, access::write> dst [[texture(2)]],
+                      constant DollyParams &p [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    uint w = dst.get_width(), h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    if (abs(uv.y - 0.5f) > p.band * 0.5f) {
+        dst.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+        return;
+    }
+    if (p.flip != 0) uv = 1.0f - uv;
+    float2 c = 0.5f + (uv - 0.5f) / p.zoom;
+    float2 step = (1.0f / float2(w, h)) / p.zoom;
+    float Y = 0.0f;
+    float2 C = 0.0f;
+    for (int j = 0; j < 2; j++) {
+        for (int i = 0; i < 2; i++) {
+            float2 q = c + step * (float2(i, j) * 0.5f - 0.25f);
+            Y += lumaTex.sample(kLin, q).r;
+            C += chromaTex.sample(kLin, q).rg;
+        }
+    }
+    Y *= 0.25f;
+    C *= 0.25f;
+    float yy = (Y - 16.0f / 255.0f) * (255.0f / 219.0f);
+    float cb = (C.x - 0.5f) * (255.0f / 224.0f);
+    float cr = (C.y - 0.5f) * (255.0f / 224.0f);
+    float3 rgb = float3(yy + 1.5748f * cr,
+                        yy - 0.1873f * cb - 0.4681f * cr,
+                        yy + 1.8556f * cb);
+    dst.write(float4(clamp(rgb, 0.0f, 1.0f), 1.0f), gid);
+}

@@ -113,15 +113,24 @@ struct NightVideoParams {
 
 /// Video nocturno (VIDEO_NIGHT_SIGHT) y timelapse: reciben los frames de la
 /// cámara y escriben el archivo. El nocturno pasa cada frame por `night_video`.
+struct DollyParams {
+    var zoom: Float
+    var flip: UInt32
+    var band: Float
+}
+
 final class FrameModeRecorder {
-    enum Kind { case timelapse(Int), night, passthrough }
+    enum Kind { case timelapse(Int), night, magicZoom(MagicZoomTracker, flip: Bool) }
 
     private var withAudio: Bool {
         switch kind {
-        case .night, .passthrough: return true
+        case .night, .magicZoom: return true
         case .timelapse: return false
         }
     }
+    private var lastPTS: CMTime?
+    /// Franjas de cine del Zoom mágico (2.39:1 dentro de 16:9), como Xiaomi.
+    private let cinemaBand: Float = Float((16.0 / 9.0) / 2.39)
 
     private let kind: Kind
     private let metal: MetalContext
@@ -148,8 +157,10 @@ final class FrameModeRecorder {
         lock.lock(); defer { lock.unlock() }
         guard !stopping, let pb = CMSampleBufferGetImageBuffer(sample) else { return }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        var outW = w, outH = h
+        if case .magicZoom = kind, max(w, h) > 2000 { outW = w / 2; outH = h / 2 }   // 4K → 1080p
         if recorder == nil {
-            recorder = try? FrameRecorder(width: w, height: h, hevc: hevc, withAudio: withAudio)
+            recorder = try? FrameRecorder(width: outW, height: outH, hevc: hevc, withAudio: withAudio)
         }
         guard let recorder else { return }
         frameIndex += 1
@@ -158,9 +169,16 @@ final class FrameModeRecorder {
             guard (frameIndex - 1) % max(speed, 1) == 0 else { return }
             recorder.append(pb, at: CMTime(value: CMTimeValue(written), timescale: 30))
             written += 1
-        case .passthrough:
-            recorder.append(pb, at: CMSampleBufferGetPresentationTimeStamp(sample))
-            written += 1
+        case .magicZoom(let tracker, let flip):
+            let t = CMSampleBufferGetPresentationTimeStamp(sample)
+            let dt = lastPTS.map { CGFloat(CMTimeGetSeconds(CMTimeSubtract(t, $0))) } ?? 1.0 / 60
+            lastPTS = t
+            let z = tracker.nextZoom(for: pb, dt: dt)
+            if let out = renderDolly(pb, zoom: Float(z), flip: flip, width: outW, height: outH,
+                                     pool: recorder.adaptor.pixelBufferPool) {
+                recorder.append(out, at: t)
+                written += 1
+            }
         case .night:
             let t = CMSampleBufferGetPresentationTimeStamp(sample)
             if let out = processNight(pb, width: w, height: h, pool: recorder.adaptor.pixelBufferPool) {
@@ -184,6 +202,32 @@ final class FrameModeRecorder {
         lock.unlock()
         guard let r else { completion(nil); return }
         r.finish(completion)
+    }
+
+    /// Zoom mágico: YUV 4:2:0 de la cámara → recorte con zoom continuo → BGRA de salida.
+    private func renderDolly(_ pb: CVPixelBuffer, zoom: Float, flip: Bool, width: Int, height: Int,
+                             pool: CVPixelBufferPool?) -> CVPixelBuffer? {
+        guard let pool, let cache, CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
+        let yw = CVPixelBufferGetWidthOfPlane(pb, 0), yh = CVPixelBufferGetHeightOfPlane(pb, 0)
+        let cw = CVPixelBufferGetWidthOfPlane(pb, 1), ch = CVPixelBufferGetHeightOfPlane(pb, 1)
+        var yTex: CVMetalTexture?, cTex: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .r8Unorm, yw, yh, 0, &yTex)
+        CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .rg8Unorm, cw, ch, 1, &cTex)
+        var outPB: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
+        guard let luma = yTex.flatMap(CVMetalTextureGetTexture), let chroma = cTex.flatMap(CVMetalTextureGetTexture),
+              let outPB, let dst = texture(outPB, w: width, h: height),
+              let cb = metal.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
+        var p = DollyParams(zoom: max(zoom, 1), flip: flip ? 1 : 0, band: cinemaBand)
+        enc.setTexture(luma, index: 0)
+        enc.setTexture(chroma, index: 1)
+        enc.setTexture(dst, index: 2)
+        enc.setBytes(&p, length: MemoryLayout<DollyParams>.stride, index: 0)
+        metal.dispatch(enc, "dolly_yuv", width: width, height: height)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        return outPB
     }
 
     private func texture(_ pb: CVPixelBuffer, w: Int, h: Int) -> MTLTexture? {

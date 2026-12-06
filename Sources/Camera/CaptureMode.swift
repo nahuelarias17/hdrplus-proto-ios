@@ -68,7 +68,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .macro: return "Enfoque cercano con la ultra gran angular."
         case .nightVideo: return "Video con poca luz: exposición larga y denoise temporal."
         case .cinematicPan: return "Paneos muy suaves y a mitad de velocidad."
-        case .magicZoom: return "Efecto vértigo: la persona queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
+        case .magicZoom: return "Efecto vértigo, en horizontal y con franjas de cine: la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
         default: return ""
         }
     }
