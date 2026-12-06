@@ -295,6 +295,8 @@ kernel void portrait_finish(texture2d<half, access::read> src [[texture(0)]],
         boost = max(boost, 1.0f - smoothstep(0.55f, 1.0f, r));
     }
     boost *= fg;
+    // No empujar lo que ya está cerca del blanco (piel con sol directo).
+    boost *= 1.0f - smoothstep(0.55f, 0.9f, max(max(c.r, c.g), c.b));
     if (boost > 0.0f && p.brighten > 0.0f) {
         float3 l = float3(srgbDec(c.r), srgbDec(c.g), srgbDec(c.b)) * (1.0f + p.brighten * boost);
         c = float3(srgbEnc(l.r), srgbEnc(l.g), srgbEnc(l.b));

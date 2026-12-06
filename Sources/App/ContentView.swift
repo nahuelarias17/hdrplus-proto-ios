@@ -550,6 +550,9 @@ final class AppModel: ObservableObject {
             return
         }
         busy = true
+        // La exposición es la del visor al tocar el obturador: en Retrato la
+        // foto de profundidad de iOS puede mover el AE justo antes de la ráfaga.
+        camera.freezeExposure()
         if mode == .portrait {
             message = "Retrato: midiendo profundidad…"
             camera.captureDepth { [weak self] depth, matte in

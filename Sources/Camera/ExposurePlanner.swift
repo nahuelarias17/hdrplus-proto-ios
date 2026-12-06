@@ -31,17 +31,22 @@ struct ExposurePlan {
 ///   repetidos hasta llenar el tiempo total elegido.
 enum ExposurePlanner {
     static func plan(device: AVCaptureDevice, tuning: Tuning, kind: ShotKind,
-                     astroSeconds: Int = 120) -> ExposurePlan {
+                     astroSeconds: Int = 120, viewfinder: (duration: Double, iso: Float)? = nil) -> ExposurePlan {
         let format = device.activeFormat
         let minISO = format.minISO
         let maxISO = min(format.maxISO, minISO * tuning.maxOverallGain)
         let minDur = CMTimeGetSeconds(format.minExposureDuration)
         let sensorMax = CMTimeGetSeconds(format.maxExposureDuration)
 
-        let autoDur = CMTimeGetSeconds(device.exposureDuration)
-        let autoISO = device.iso
-        // Compensación de exposición del modo (pref_expcomp_* de AGC).
-        let autoTET = max(autoDur * Double(autoISO), minDur * Double(minISO)) * pow(2, Double(tuning.shotEV))
+        let autoDur = viewfinder?.duration ?? CMTimeGetSeconds(device.exposureDuration)
+        let autoISO = viewfinder?.iso ?? device.iso
+        let viewTET = max(autoDur * Double(autoISO), minDur * Double(minISO))
+        // Compensación de exposición del modo (pref_expcomp_* de AGC, pref_exposure
+        // de MGC). Como en HDR+, cambia el brillo final; si es positiva, la captura
+        // no se aclara (seguiría protegiendo las luces) y el resto lo pone la ganancia.
+        let ev = Double(tuning.shotEV)
+        let autoTET = viewTET * pow(2, ev)
+        let captureTET = viewTET * pow(2, min(ev, 0))
 
         let targetTET: Double
         let shortTET: Double
@@ -51,25 +56,25 @@ enum ExposurePlanner {
         case .normal:
             let ratio = min(pow(2, Double(tuning.underexposureEV)), Double(tuning.maxHdrRatio))
             targetTET = autoTET
-            shortTET = autoTET / ratio
+            shortTET = captureTET / ratio
             maxDur = min(tuning.maxHandheldExposureMs / 1000, sensorMax)
             frames = tuning.burstCount
         case .night:
             targetTET = autoTET * Double(tuning.nightBrightening)
             // Night Sight subexpone poco: se apoya en la cantidad de frames.
-            shortTET = targetTET / pow(2, Double(tuning.nightUnderexposureEV))
+            shortTET = captureTET * Double(tuning.nightBrightening) / pow(2, Double(tuning.nightUnderexposureEV))
             maxDur = min(tuning.nightHandheldMaxMs / 1000, sensorMax)
             frames = tuning.nightFrameCount
         case .longExposure:
             // Muchos frames cortos durante ~2.5 s: al promediarlos lo que se mueve queda
             // corrido y lo quieto, nítido (GCam "Long Exposure").
             targetTET = autoTET
-            shortTET = autoTET
+            shortTET = captureTET
             maxDur = min(1.0 / 15.0, sensorMax)
             frames = 1
         case .highRes:
             targetTET = autoTET
-            shortTET = autoTET / 1.4
+            shortTET = captureTET / 1.4
             maxDur = min(tuning.maxHandheldExposureMs / 1000, sensorMax)
             frames = 1
         case .astro:

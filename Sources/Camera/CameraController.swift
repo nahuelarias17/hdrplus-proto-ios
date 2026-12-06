@@ -788,10 +788,19 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - Ráfagas RAW
 
+    /// Exposición del visor guardada al tocar el obturador.
+    private var frozenExposure: (duration: Double, iso: Float)?
+
+    func freezeExposure() {
+        guard let dev = device else { frozenExposure = nil; return }
+        frozenExposure = (CMTimeGetSeconds(dev.exposureDuration), dev.iso)
+    }
+
     func plan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
         guard let dev = device else { return nil }
+        defer { frozenExposure = nil }
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
-                                    astroSeconds: tuning.astroDuration.rawValue)
+                                    astroSeconds: tuning.astroDuration.rawValue, viewfinder: frozenExposure)
     }
 
     var hasRaw: Bool { rawFormat != 0 }
