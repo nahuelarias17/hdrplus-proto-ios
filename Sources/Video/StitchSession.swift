@@ -1,9 +1,11 @@
 import CoreImage
+import CoreMedia
 import CoreMotion
 import CoreVideo
 import ImageIO
 import Metal
 import UniformTypeIdentifiers
+import simd
 
 struct StitchParams {
     var mode: UInt32
@@ -151,9 +153,10 @@ final class StitchSession {
                              thetaMin: 0, right: right, up: upRef, fwd: fwd0)
         let outW: Int, outH: Int
         if kind == .panorama {
-            let yaws = fwds.map { atan2(simd_dot($0, right), simd_dot($0, fwd0)) }
-            let half = Float(fovShort / 2)
-            let lo = (yaws.min() ?? 0) - half, hi = (yaws.max() ?? 0) + half
+            let yaws: [Float] = fwds.map { atan2(simd_dot($0, right), simd_dot($0, fwd0)) }
+            let halfFov: Float = Float(fovShort / 2)
+            let lo: Float = (yaws.min() ?? 0) - halfFov
+            let hi: Float = (yaws.max() ?? 0) + halfFov
             p.thetaMin = lo
             outW = min(Int((hi - lo) * focal), 16_000)
             outH = Int(Float(frameH) * 0.92)

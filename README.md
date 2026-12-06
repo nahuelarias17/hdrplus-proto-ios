@@ -57,19 +57,37 @@ No funciona en el simulador, porque no tiene cámara.
 
 **Minutos de Actions:** en un repo **privado**, el plan gratuito da 2000 minutos al mes, pero los de macOS cuentan ×10. Quedan unos 200 minutos reales, y cada build tarda unos 5–10. En un repo **público** no se cobran minutos.
 
-## Modos (v2)
+## Modos
 
-Los modos siguen el orden del carrusel de GCam:
+**Carrusel:** Noche · Retrato · Foto · Video · Más (como en GCam).
 
 | Modo | Qué hace |
 |---|---|
-| **Noche** | Night Sight a mano: 15 frames de hasta 250 ms. Si el teléfono está apoyado (el giroscopio no detecta movimiento), cambia solo a **Astro**: frames del máximo que permite el sensor (~1 s en iPhone), durante 1, 2 o 4 min. Además limpia los píxeles calientes. |
-| **Retrato** | Ráfaga HDR+ de 6 frames. Después segmenta a la persona con Vision, realza la cara y desenfoca el fondo con bokeh de disco. |
-| **Foto** | HDR+ con tono local (exposure fusion de 3 exposiciones sintéticas). |
-| **Video** | Estabilización Estándar, Cinemática, Activa, Bloqueada o Apagada; 1080p o 4K; 24, 30 o 60 fps; HEVC. |
+| **Noche** | Night Sight a mano: 15 frames de hasta 250 ms. Con el teléfono apoyado pasa solo a **Astro**: frames del máximo del sensor durante 1, 2 o 4 min, píxeles calientes y cielo segmentado (modelo de GCam), limpio y oscurecido. |
+| **Retrato** | Profundidad de la cámara doble, refinada con el modelo de GCam. Toma cualquier sujeto (persona, mascota u objeto), realza la cara y aplica bokeh de disco. |
+| **Foto** | HDR+: ráfaga RAW, merge y tono local con 3 exposiciones sintéticas. |
+| **Video** | Estabilización Estándar, Cinemática, Activa, Bloqueada o Apagada (con animación de referencia); 1080p o 4K; 24, 30 o 60 fps; HEVC; linterna. |
+| Panorama | Gira y une los cuadros en cilindro con la orientación del giroscopio. |
+| Photo Sphere | Se captura sola mientras apuntás alrededor; sale equirectangular con metadatos 360° para Google Fotos. |
+| Cámara lenta | 120 o 240 fps, guardado ya ralentizado. |
+| Timelapse | ×5, ×10, ×30 o ×120. |
+| Larga exposición | Promedia ~2.5 s de frames alineados: lo que se mueve queda corrido. |
+| Alta resolución | ProRAW a 48 MP con el tono de la app; sin ProRAW, la foto de máxima resolución del sensor. |
+| Macro | Ultra gran angular con enfoque cercano y recorte central. |
+| Video nocturno | Denoise temporal y ganancia cuadro a cuadro. |
+| Paneo cinemático | Estabilización fuerte, a mitad de velocidad. |
 
-Los frames se fusionan a medida que llegan, así una toma astro de cientos de frames no se queda sin memoria.
+**Controles:**
+- Toque para enfocar, con control de exposición.
+- Enfoque manual, zoom con pellizco o con 1×/2×/5×.
+- Cámara frontal y botones de volumen como disparador.
+- Temporizador, cuadrícula, relación de aspecto y guía de nivel.
+- Opciones para guardar el RAW y la ubicación.
+- La miniatura abre Google Fotos.
 
+## Pack local de GCam
+
+Los modelos de GCam no están en este repo. Se arman en `gcam-ios/gcam_assets_local/pack/` y se copian al iPhone con iTunes (Compartir archivos) o con *Configuración → Pack de GCam → Importar*. La guía está en `gcam_assets_local/pack/COMO_USAR_EL_PACK.md`.
 ## Qué hace cada parte
 
 | Archivo | Etapa | De dónde salen los parámetros |
@@ -91,8 +109,6 @@ Los frames se fusionan a medida que llegan, así una toma astro de cientos de fr
 
 - **El merge es después del demosaico**, sobre RGB lineal de `CIRAWFilter`, no sobre el Bayer como en GCam. Es más simple, pero pierde algo de resolución y super-resolución.
 - **El modelo de ruido es el de un sensor Pixel** (modelo "C" de GCam). Hay que calibrar el del iPhone: fotos RAW de un gris uniforme a varios ISO, y ajustar `k_s`, `o_s`, `k_r2` y `k_r` en `Tuning.swift`. Mientras tanto, el denoise y el rechazo del merge pueden quedar flojos o pasados según el ISO.
-- **Astro no tiene todavía el segmentador de cielo**: el modelo TFLite de GCam va en el pack local, y oscurecer y limpiar el cielo es el paso siguiente.
-- **Retrato sin profundidad:** solo desenfoca cuando detecta una persona.
 - **No hay ZSL:** la ráfaga empieza al disparar, así que la latencia de captura es mayor que en un Pixel.
 - **Memoria:** a 12 MP usa entre ~500 y 600 MB durante el proceso. Con 48 MP no entra; dejar la cámara en 12 MP.
 - **No se compiló todavía:** se escribió en Windows, sin Xcode. Al primer build pueden aparecer errores menores de API o tipos.

@@ -7,18 +7,15 @@ import Foundation
 /// Nombres esperados (los arma `gcam-ios/gcam_assets_local/pack/`):
 /// - `sky_segmenter.tflite`         (modelo embebido en 0x7D85290)
 /// - `portrait_depth_refine.tflite` (modelo embebido en 0x61FAAC0)
-/// - `portrait_segmenter.tflite`    (modelo embebido en 0x6A7A170)
 enum GCamPack {
     enum Asset: String, CaseIterable {
         case skySegmenter = "sky_segmenter.tflite"
         case portraitDepthRefine = "portrait_depth_refine.tflite"
-        case portraitSegmenter = "portrait_segmenter.tflite"
 
         var label: String {
             switch self {
             case .skySegmenter: return "Cielo (Astro)"
             case .portraitDepthRefine: return "Profundidad (Retrato)"
-            case .portraitSegmenter: return "Segmentación (Retrato)"
             }
         }
     }
