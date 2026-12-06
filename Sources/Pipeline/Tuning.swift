@@ -162,6 +162,26 @@ struct Tuning {
     /// Botón Upscale: factor de agrandado final (1 = nada).
     var upscale: Float = 1
 
+    // MARK: - Por modo (pref_expcomp_*, pref_quality_*, pref_antibanding de AGC/LMC)
+    /// Compensación de exposición de la toma, en EV, por modo.
+    var evPhoto: Float = 0
+    var evNight: Float = 0
+    var evPortrait: Float = 0
+    var evAstro: Float = 0
+    /// La que usa este disparo (se elige al disparar según el modo).
+    var shotEV: Float = 0
+    /// Calidad HEIC 50…100 por modo (0 = la de iOS).
+    var qualityPhoto = 0
+    var qualityNight = 0
+    var qualityPortrait = 0
+    /// La que usa este disparo.
+    var heicQuality = 0
+    /// Antiparpadeo de luces de 50/60 Hz en los tiempos de la ráfaga.
+    var antibanding: Antibanding = .auto
+    /// Modelo de ruido: escala de la varianza (más = más denoise) y modelo manual de LMC.
+    var noiseScale: Float = 1
+    var manualNoise: ManualNoise?
+
     // MARK: - Larga exposición / Macro
     /// Duración de la ráfaga que se promedia (GCam Long Exposure: ~3 s).
     var longExposureSeconds: Double = 2.5
@@ -232,11 +252,67 @@ struct ToneStyle {
     var contrast: Float
 }
 
+/// Antibanding (CONTROL_AE_ANTIBANDING_MODE de Android: 0 apagado, 1 50 Hz, 2 60 Hz, 3 auto).
+enum Antibanding: String, Codable, CaseIterable, Identifiable {
+    case auto = "Automático"
+    case hz50 = "50 Hz"
+    case hz60 = "60 Hz"
+    case off = "Apagado"
+    var id: String { rawValue }
+
+    init?(android v: Int) {
+        switch v {
+        case 0: self = .off
+        case 1: self = .hz50
+        case 2: self = .hz60
+        case 3: self = .auto
+        default: return nil
+        }
+    }
+
+    /// Medio ciclo de la red eléctrica: la luz parpadea al doble de la frecuencia.
+    var period: Double? {
+        switch self {
+        case .hz50: return 1.0 / 100
+        case .hz60: return 1.0 / 120
+        case .off: return nil
+        case .auto: return Self.regionUses60Hz ? 1.0 / 120 : 1.0 / 100
+        }
+    }
+
+    /// Países con red de 60 Hz (el resto, 50 Hz).
+    static var regionUses60Hz: Bool {
+        let r = Locale.current.region?.identifier ?? ""
+        return ["US", "CA", "MX", "BR", "CO", "VE", "PE", "EC", "TW", "KR", "PH", "SA", "CR", "PA", "GT", "SV",
+                "HN", "NI", "DO", "PR", "CU", "BZ", "BS", "JM", "TT", "GU", "LR"].contains(r)
+    }
+}
+
+/// Modelo de ruido manual de LMC (NoiseModels.Manual_Noise_Modeler): en unidades
+/// de Android, por ISO. Disparo S = a·ISO + b, lectura O = c·ISO² + d.
+/// Promedio de los 4 canales Bayer.
+struct ManualNoise: Codable, Equatable {
+    var a: Double = 4e-7
+    var b: Double = 1e-6
+    var c: Double = 1e-12
+    var d: Double = 2e-7
+
+    /// En la escala de este pipeline (g = ISO / ISO base).
+    func model(baseISO: Float) -> NoiseModel {
+        let iso = Double(baseISO)
+        return NoiseModel(ks: Float(a * iso), os: Float(b), kr2: Float(c * iso * iso), kr: Float(d))
+    }
+}
+
 struct NoiseModel {
     var ks: Float
     var os: Float
     var kr2: Float
     var kr: Float
+
+    func scaled(_ k: Float) -> NoiseModel {
+        NoiseModel(ks: ks * k, os: os * k, kr2: kr2 * k, kr: kr * k)
+    }
 
     /// Varianza del ruido para una señal x (normalizada), con ganancia analógica g y digital d.
     func variance(signal x: Float, analogGain g: Float, digitalGain d: Float = 1) -> Float {

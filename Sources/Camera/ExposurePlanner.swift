@@ -40,7 +40,8 @@ enum ExposurePlanner {
 
         let autoDur = CMTimeGetSeconds(device.exposureDuration)
         let autoISO = device.iso
-        let autoTET = max(autoDur * Double(autoISO), minDur * Double(minISO))
+        // Compensación de exposición del modo (pref_expcomp_* de AGC).
+        let autoTET = max(autoDur * Double(autoISO), minDur * Double(minISO)) * pow(2, Double(tuning.shotEV))
 
         let targetTET: Double
         let shortTET: Double
@@ -84,6 +85,14 @@ enum ExposurePlanner {
         var iso = Float(shortTET / duration)
         iso = min(max(iso, minISO), maxISO)
         duration = min(max(shortTET / Double(iso), minDur), maxDur)
+
+        // Antibanding: con luces de red, un tiempo que no es múltiplo del medio
+        // ciclo deja franjas que cambian de frame a frame y el merge las mezcla.
+        // Se redondea hacia abajo y el ISO compensa (lo que falte, restoreGain).
+        if kind != .astro, let period = tuning.antibanding.period, duration > period {
+            duration = max((duration / period).rounded(.down) * period, period)
+            iso = min(max(Float(shortTET / duration), minISO), maxISO)
+        }
 
         if kind == .longExposure {
             frames = min(max(Int((tuning.longExposureSeconds / max(duration, 0.01)).rounded()), 8), 40)

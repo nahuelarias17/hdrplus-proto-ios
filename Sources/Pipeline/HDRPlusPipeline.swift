@@ -1,4 +1,5 @@
 import CoreImage
+import ImageIO
 import Metal
 import MetalPerformanceShaders
 import UniformTypeIdentifiers
@@ -453,8 +454,14 @@ final class BurstSession {
                 report.extra = [report.extra, "LUT \(lut)"].filter { !$0.isEmpty }.joined(separator: " · ")
             }
         }
+        // Calidad del modo (pref_quality_hdr / pref_quality_ns / pref_qjpg de LMC).
+        var heifOptions: [CIImageRepresentationOption: Any] = [:]
+        if tuning.heicQuality > 0 {
+            heifOptions[CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)] =
+                Double(min(tuning.heicQuality, 100)) / 100
+        }
         guard let heic = p.decoder.ciContext.heifRepresentation(of: out, format: .RGBA8, colorSpace: srgb,
-                                                                options: [:]) else {
+                                                                options: heifOptions) else {
             throw PipelineError.output
         }
         report.seconds = Date().timeIntervalSince(start)

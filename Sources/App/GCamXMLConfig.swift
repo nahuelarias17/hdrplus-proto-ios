@@ -171,6 +171,9 @@ struct GCamXMLConfig {
         "pref_frames_key", "pref_exposure_compensation_key", "pref_camera_selfie_mirror_key",
         "pref_volume_key_action", "pref_camera_recordlocation_key", "pref_camera_raw_output_key",
         "pref_camera_grid_lines_mode", "pref_video_stabilization_key", "pref_maxexpsec_key", "key_aspect_ratio",
+        "pref_frames_hdr_key", "pref_frames_ns_key", "pref_frame_count_key", "pref_frame_count_ns_key",
+        "pref_frame_count_astro_key", "pref_expcomp_key", "pref_expcomp_ns_key", "pref_expcomp_portrait_key",
+        "pref_qjpg_key", "pref_antibanding_key", "pref_noise_model_key",
     ]
 
     func applyPrefs(to s: inout AppSettings, tuning t: inout Tuning, exposure: inout Float) {
@@ -197,6 +200,38 @@ struct GCamXMLConfig {
         }
         if let v = values["key_aspect_ratio"], let a = Int(v) {
             s.aspect = a == 2 ? .wide : (a == 3 ? .square : .full)
+        }
+        applyProcessingPrefs(to: &t)
+    }
+
+    /// Cuadros, exposición, calidad, antibanding y modelo de ruido por modo
+    /// (LMC: pref_frames_hdr/ns, pref_qjpg, pref_noise_modeler_manual_*;
+    /// AGC: pref_frame_count*, pref_expcomp*; los dos: pref_antibanding).
+    private func applyProcessingPrefs(to t: inout Tuning) {
+        func n(_ base: String) -> Float? { number(base + "_key") ?? number(base) }
+        func count(_ base: String) -> Int? { n(base).flatMap { $0 > 0 ? Int($0) : nil } }
+        if let f = count("pref_frames_hdr") ?? count("pref_frame_count") { t.burstCount = min(max(f, 2), 30) }
+        if let f = count("pref_frames_ns") ?? count("pref_frame_count_ns") { t.nightFrameCount = min(max(f, 4), 60) }
+        if let f = count("pref_frame_count_astro") { t.astroMaxFrames = min(max(f, 10), 600) }
+        // Exposición: en EV, o en pasos de 1/6 EV si viene como entero grande.
+        func ev(_ v: Float) -> Float { min(max(abs(v) <= 4 ? v : v / 6, -2), 2) }
+        if let v = n("pref_expcomp") { t.evPhoto = ev(v) }
+        if let v = n("pref_expcomp_ns") { t.evNight = ev(v) }
+        if let v = n("pref_expcomp_portrait") { t.evPortrait = ev(v) }
+        if let q = n("pref_qjpg") ?? n("pref_quality_jpg_option_available"), q >= 50 {
+            let v = min(Int(q), 100)
+            t.qualityPhoto = v; t.qualityNight = v; t.qualityPortrait = v
+        }
+        if let a = n("pref_antibanding").flatMap({ Antibanding(android: Int($0)) }) { t.antibanding = a }
+        // Modelo de ruido manual: opción 118 ("MANUAL NOISE MODELER") de LMC.
+        if n("pref_noise_model") == 118 {
+            func avg(_ p: String) -> Double? {
+                let v = (0..<4).compactMap { number("pref_noise_modeler_manual_\(p)_\($0)_key") }
+                return v.isEmpty ? nil : Double(v.reduce(0, +)) / Double(v.count)
+            }
+            if let a = avg("a"), let b = avg("b"), let c = avg("c"), let d = avg("d") {
+                t.manualNoise = ManualNoise(a: a, b: b, c: c, d: d)
+            }
         }
     }
 }

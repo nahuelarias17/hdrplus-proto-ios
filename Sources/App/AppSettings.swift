@@ -40,6 +40,8 @@ struct AppSettings: Codable, Equatable {
     var look: LookPrefs?
     /// Botones rápidos estilo LMC (opcional para no perder lo guardado antes).
     var lmc: LMCButtons?
+    /// Cuadros, exposición, calidad, antibanding y ruido por modo.
+    var processing: ProcessingPrefs?
     /// Obturador silencioso (opcional para no perder lo guardado antes).
     var muteShutter: Bool?
     var shutterMuted: Bool {
@@ -73,3 +75,89 @@ struct AppSettings: Codable, Equatable {
     }
 }
 
+
+/// Opciones de procesado que se guardan entre sesiones (cuadros, exposición,
+/// calidad, antibanding y modelo de ruido por modo).
+struct ProcessingPrefs: Codable, Equatable {
+    var framesPhoto = 8
+    var framesNight = 15
+    var framesPortrait = 6
+    var astroMaxFrames = 300
+    var maxPhotoMs = 33.3
+    var maxNightMs = 250.0
+    var evPhoto: Float = 0
+    var evNight: Float = 0
+    var evPortrait: Float = 0
+    var evAstro: Float = 0
+    var qualityPhoto = 0
+    var qualityNight = 0
+    var qualityPortrait = 0
+    var antibanding: Antibanding = .auto
+    var noiseScale: Float = 1
+    var manualNoise: ManualNoise?
+
+    init() {}
+
+    init(_ t: Tuning) {
+        framesPhoto = t.burstCount
+        framesNight = t.nightFrameCount
+        framesPortrait = t.portraitFrameCount
+        astroMaxFrames = t.astroMaxFrames
+        maxPhotoMs = t.maxHandheldExposureMs
+        maxNightMs = t.nightHandheldMaxMs
+        evPhoto = t.evPhoto
+        evNight = t.evNight
+        evPortrait = t.evPortrait
+        evAstro = t.evAstro
+        qualityPhoto = t.qualityPhoto
+        qualityNight = t.qualityNight
+        qualityPortrait = t.qualityPortrait
+        antibanding = t.antibanding
+        noiseScale = t.noiseScale
+        manualNoise = t.manualNoise
+    }
+
+    func apply(to t: inout Tuning) {
+        t.burstCount = framesPhoto
+        t.nightFrameCount = framesNight
+        t.portraitFrameCount = framesPortrait
+        t.astroMaxFrames = astroMaxFrames
+        t.maxHandheldExposureMs = maxPhotoMs
+        t.nightHandheldMaxMs = maxNightMs
+        t.evPhoto = evPhoto
+        t.evNight = evNight
+        t.evPortrait = evPortrait
+        t.evAstro = evAstro
+        t.qualityPhoto = qualityPhoto
+        t.qualityNight = qualityNight
+        t.qualityPortrait = qualityPortrait
+        t.antibanding = antibanding
+        t.noiseScale = noiseScale
+        t.manualNoise = manualNoise
+    }
+}
+
+extension ProcessingPrefs {
+    /// Tolerante: lo que falte queda con el valor por defecto.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func get<T: Decodable>(_ k: CodingKeys, _ d: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)) ?? d }
+        framesPhoto = get(.framesPhoto, framesPhoto)
+        framesNight = get(.framesNight, framesNight)
+        framesPortrait = get(.framesPortrait, framesPortrait)
+        astroMaxFrames = get(.astroMaxFrames, astroMaxFrames)
+        maxPhotoMs = get(.maxPhotoMs, maxPhotoMs)
+        maxNightMs = get(.maxNightMs, maxNightMs)
+        evPhoto = get(.evPhoto, evPhoto)
+        evNight = get(.evNight, evNight)
+        evPortrait = get(.evPortrait, evPortrait)
+        evAstro = get(.evAstro, evAstro)
+        qualityPhoto = get(.qualityPhoto, qualityPhoto)
+        qualityNight = get(.qualityNight, qualityNight)
+        qualityPortrait = get(.qualityPortrait, qualityPortrait)
+        antibanding = get(.antibanding, antibanding)
+        noiseScale = get(.noiseScale, noiseScale)
+        manualNoise = (try? c.decodeIfPresent(ManualNoise.self, forKey: .manualNoise)) ?? nil
+    }
+}

@@ -24,6 +24,8 @@ final class AppModel: ObservableObject {
                                              sharpen: tuning.sharpenGlobalScale,
                                              portraitAuto: tuning.portraitBlurAuto)
             if settings.look != look { settings.look = look }
+            let proc = ProcessingPrefs(tuning)
+            if settings.processing != proc { settings.processing = proc }
             livePortrait.update(tuning: tuning)
         }
     }
@@ -127,14 +129,17 @@ final class AppModel: ObservableObject {
         motion.$roll.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.roll = $0 }.store(in: &subscriptions)
         motion.threshold = tuning.tripodSpeedRadPerSec
-        if let l = settings.look {
+        do {
             var t = tuning
-            t.portraitBlur = l.portraitBlur
-            t.portraitMinBlur = l.portraitMinBlur
-            t.portraitBlurAuto = l.portraitAuto ?? true
-            t.lookSaturation = l.saturation
-            t.lookClarity = l.clarity
-            t.sharpenGlobalScale = l.sharpen
+            if let l = settings.look {
+                t.portraitBlur = l.portraitBlur
+                t.portraitMinBlur = l.portraitMinBlur
+                t.portraitBlurAuto = l.portraitAuto ?? true
+                t.lookSaturation = l.saturation
+                t.lookClarity = l.clarity
+                t.sharpenGlobalScale = l.sharpen
+            }
+            settings.processing?.apply(to: &t)
             tuning = t
         }
         motion.start()
@@ -523,11 +528,21 @@ final class AppModel: ObservableObject {
         if bs.on.contains(.leica) { t.vignette = max(t.vignette, 0.4) }
         if bs.on.contains(.upscale) { t.upscale = bs.upscale }
         let kind = shotKind
+        // Exposición y calidad del modo.
+        switch true {
+        case mode == .portrait: t.shotEV = t.evPortrait; t.heicQuality = t.qualityPortrait
+        case kind == .astro: t.shotEV = t.evAstro; t.heicQuality = t.qualityNight
+        case kind == .night: t.shotEV = t.evNight; t.heicQuality = t.qualityNight
+        default: t.shotEV = t.evPhoto; t.heicQuality = t.qualityPhoto
+        }
         guard let plan = camera.plan(tuning: t, kind: kind) else {
             message = CameraError.notReady.localizedDescription
             busy = false
             return
         }
+        // Modelo de ruido: el manual de LMC (en ISO de Android) y la escala.
+        if let m = t.manualNoise { t.noise = m.model(baseISO: plan.iso / max(plan.analogGain, 1e-3)) }
+        if abs(t.noiseScale - 1) > 0.01 { t.noise = t.noise.scaled(t.noiseScale) }
         pipeline.tuning = t
         let queue = processingQueue
         let state = ShotState()
@@ -1374,7 +1389,9 @@ struct SettingsView: View {
                     Text("Aparecen debajo de la barra de arriba. Al elegir una config de LMC se muestran los que esa config tiene activados (pref_show_button_*) y quedan como ella los deja.")
                 }
                 Section("Foto (HDR+)") {
-                    Stepper("Frames: \(model.tuning.burstCount)", value: $model.tuning.burstCount, in: 2...15)
+                    Stepper("Frames: \(model.tuning.burstCount)", value: $model.tuning.burstCount, in: 2...30)
+                    slider("Exposición", $model.tuning.evPhoto, -2...2, "%+.1f EV")
+                    qualityPicker("Calidad HEIC", $model.tuning.qualityPhoto)
                     slider("Subexposición", $model.tuning.underexposureEV, 0...3, "%.1f EV")
                     slider("Intensidad HDR", $model.tuning.hdrStrength, 0...2, "×%.2f")
                     slider("Saturación", $model.tuning.lookSaturation, 0...2, "×%.2f")
@@ -1385,7 +1402,12 @@ struct SettingsView: View {
                     }
                 }
                 Section("Noche y Astro") {
-                    Stepper("Frames a mano: \(model.tuning.nightFrameCount)", value: $model.tuning.nightFrameCount, in: 4...30)
+                    Stepper("Frames a mano: \(model.tuning.nightFrameCount)", value: $model.tuning.nightFrameCount, in: 4...60)
+                    Stepper("Frames máx. Astro: \(model.tuning.astroMaxFrames)", value: $model.tuning.astroMaxFrames,
+                            in: 30...600, step: 30)
+                    slider("Exposición Noche", $model.tuning.evNight, -2...2, "%+.1f EV")
+                    slider("Exposición Astro", $model.tuning.evAstro, -2...2, "%+.1f EV")
+                    qualityPicker("Calidad HEIC", $model.tuning.qualityNight)
                     VStack(alignment: .leading) {
                         Text(String(format: "Exposición por frame: %.0f ms", model.tuning.nightHandheldMaxMs))
                         Slider(value: $model.tuning.nightHandheldMaxMs, in: 66...500)
@@ -1401,10 +1423,34 @@ struct SettingsView: View {
                     slider("Oscurecer cielo", $model.tuning.astroSkyDarken, 0...0.8, "%.2f")
                 }
                 Section("Retrato") {
+                    Stepper("Frames: \(model.tuning.portraitFrameCount)", value: $model.tuning.portraitFrameCount, in: 2...15)
+                    slider("Exposición", $model.tuning.evPortrait, -2...2, "%+.1f EV")
+                    qualityPicker("Calidad HEIC", $model.tuning.qualityPortrait)
                     slider("Desenfoque", $model.tuning.portraitBlur, 0...0.03, "%.3f")
                     slider("Realce de caras", $model.tuning.portraitBrighten, 0...0.6, "%.2f")
                     slider("Caída con la profundidad", $model.tuning.portraitDepthGain, 1...8, "%.1f")
                     slider("Desenfoque mínimo del fondo", $model.tuning.portraitMinBlur, 0...1, "%.2f")
+                }
+                Section {
+                    Picker("Antibanding", selection: $model.tuning.antibanding) {
+                        ForEach(Antibanding.allCases) { a in
+                            Text(a == .auto ? "Automático (\(Antibanding.regionUses60Hz ? "60" : "50") Hz)" : a.rawValue).tag(a)
+                        }
+                    }
+                    slider("Modelo de ruido (escala)", $model.tuning.noiseScale, 0.25...4, "×%.2f")
+                    Toggle("Modelo de ruido manual", isOn: Binding(
+                        get: { model.tuning.manualNoise != nil },
+                        set: { model.tuning.manualNoise = $0 ? (model.tuning.manualNoise ?? ManualNoise()) : nil }))
+                    if model.tuning.manualNoise != nil {
+                        noiseField("a (disparo · ISO)", \.a)
+                        noiseField("b (disparo, fijo)", \.b)
+                        noiseField("c (lectura · ISO²)", \.c)
+                        noiseField("d (lectura, fijo)", \.d)
+                    }
+                } header: {
+                    Text("Procesado avanzado")
+                } footer: {
+                    Text("Antibanding: ajusta los tiempos de la ráfaga al parpadeo de las luces de la red (50 Hz en Argentina) para que no queden franjas. Modelo de ruido: más escala = más reducción de ruido. El manual usa los mismos valores que LMC (opción 118, en unidades de Android): escribilos o cargá una config que los traiga.")
                 }
                 Section("Larga exposición") {
                     VStack(alignment: .leading) {
@@ -1532,6 +1578,30 @@ struct SettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func qualityPicker(_ title: String, _ value: Binding<Int>) -> some View {
+        Picker(title, selection: value) {
+            Text("Automática").tag(0)
+            ForEach([80, 85, 90, 95, 100], id: \.self) { Text("\($0)").tag($0) }
+        }
+    }
+
+    private func noiseField(_ title: String, _ key: WritableKeyPath<ManualNoise, Double>) -> some View {
+        HStack {
+            Text(title).font(.caption)
+            Spacer()
+            TextField("0", text: Binding(
+                get: { String(format: "%.4g", model.tuning.manualNoise?[keyPath: key] ?? 0) },
+                set: { s in
+                    guard let v = Double(s.replacingOccurrences(of: ",", with: ".")) else { return }
+                    model.tuning.manualNoise?[keyPath: key] = v
+                }))
+                .keyboardType(.numbersAndPunctuation)
+                .multilineTextAlignment(.trailing)
+                .font(.caption.monospaced())
+                .frame(width: 130)
         }
     }
 
