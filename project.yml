@@ -22,7 +22,7 @@ targets:
     info:
       path: Support/Info.plist
       properties:
-        CFBundleDisplayName: HDR+ Proto
+        CFBundleDisplayName: iCam
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
