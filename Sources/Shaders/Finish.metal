@@ -342,16 +342,62 @@ struct LookParams {
     float satHighlights;  // saturación en luces
     float vibrance;       // 0 = igual para todo; 1 = casi no toca lo ya saturado
     float clarity;        // contraste local en medios tonos
+    float4 gains;         // R, G, B × exposición; w = 1 si hay curva
+    float4 hueSatA;       // saturación por color: rojo, amarillo, verde, cian
+    float4 hueSatB;       // azul, magenta
+    float4 hueShiftA;     // tono por color en grados
+    float4 hueShiftB;
 };
+
+static float3 rgb2hsv(float3 c) {
+    float mx = max(max(c.r, c.g), c.b), mn = min(min(c.r, c.g), c.b), d = mx - mn;
+    float h = 0.0f;
+    if (d > 1e-5f) {
+        if (mx == c.r) h = fmod((c.g - c.b) / d + 6.0f, 6.0f);
+        else if (mx == c.g) h = (c.b - c.r) / d + 2.0f;
+        else h = (c.r - c.g) / d + 4.0f;
+    }
+    return float3(h, mx > 1e-5f ? d / mx : 0.0f, mx);
+}
+
+static float3 hsv2rgb(float3 hsv) {
+    float h = fmod(hsv.x + 6.0f, 6.0f), s = hsv.y, v = hsv.z;
+    float3 k = clamp(abs(fmod(h + float3(0.0f, 4.0f, 2.0f), 6.0f) - 3.0f) - 1.0f, 0.0f, 1.0f);
+    return v * mix(float3(1.0f), k, s);
+}
+
+static float curve33(constant float *curve, float x) {
+    float f = clamp(x, 0.0f, 1.0f) * 32.0f;
+    int i = min(int(f), 31);
+    return mix(curve[i], curve[i + 1], f - float(i));
+}
 
 kernel void look(texture2d<half, access::read> src [[texture(0)]],
                  texture2d<float, access::sample> blur [[texture(1)]],
                  texture2d<half, access::write> dst [[texture(2)]],
                  constant LookParams &p [[buffer(0)]],
+                 constant float *curve [[buffer(1)]],
                  uint2 gid [[thread_position_in_grid]]) {
     uint w = dst.get_width(), h = dst.get_height();
     if (gid.x >= w || gid.y >= h) return;
-    float3 c = float3(src.read(gid).rgb);
+    float3 c = clamp(float3(src.read(gid).rgb) * p.gains.rgb, 0.0f, 1.0f);
+    if (p.gains.w > 0.5f) {
+        c = float3(curve33(curve, c.r), curve33(curve, c.g), curve33(curve, c.b));
+    }
+    // Saturación y tono por color (los 6 de GCam), con mezcla suave entre vecinos.
+    float3 hsv = rgb2hsv(c);
+    if (hsv.y > 1e-3f) {
+        float sats[6] = { p.hueSatA.x, p.hueSatA.y, p.hueSatA.z, p.hueSatA.w, p.hueSatB.x, p.hueSatB.y };
+        float shifts[6] = { p.hueShiftA.x, p.hueShiftA.y, p.hueShiftA.z, p.hueShiftA.w, p.hueShiftB.x, p.hueShiftB.y };
+        int i0 = int(floor(hsv.x)) % 6, i1 = (i0 + 1) % 6;
+        float t = hsv.x - floor(hsv.x);
+        float sm = mix(sats[i0], sats[i1], t), sh = mix(shifts[i0], shifts[i1], t);
+        if (abs(sm - 1.0f) > 1e-3f || abs(sh) > 1e-3f) {
+            hsv.x += sh / 60.0f;
+            hsv.y = clamp(hsv.y * sm, 0.0f, 1.0f);
+            c = hsv2rgb(hsv);
+        }
+    }
     float y = dot(c, kLumaF);
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     float yb = dot(blur.sample(kLinear, uv).rgb, kLumaF);

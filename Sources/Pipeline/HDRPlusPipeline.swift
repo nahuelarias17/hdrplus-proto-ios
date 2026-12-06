@@ -40,6 +40,11 @@ struct LookParams {
     var satHighlights: Float
     var vibrance: Float
     var clarity: Float
+    var gains = SIMD4<Float>(1, 1, 1, 0)
+    var hueSatA = SIMD4<Float>(1, 1, 1, 1)
+    var hueSatB = SIMD4<Float>(1, 1, 1, 1)
+    var hueShiftA = SIMD4<Float>(0, 0, 0, 0)
+    var hueShiftB = SIMD4<Float>(0, 0, 0, 0)
 }
 
 struct ZoomParams { var zoom: Float }
@@ -359,11 +364,21 @@ final class BurstSession {
         let ls = tuning.lookStyle(for: plan.kind)
         var lp = LookParams(satShadows: ls.satShadows, satHighlights: ls.satHighlights,
                             vibrance: ls.vibrance, clarity: ls.clarity)
+        // Color de la config XML: balance, exposición, curva y color por tono.
+        let g = tuning.channelGains * tuning.exposureGain
+        lp.gains = SIMD4(g.x, g.y, g.z, tuning.toneCurve != nil ? 1 : 0)
+        let hs = tuning.hueSat, hh = tuning.hueShift
+        lp.hueSatA = SIMD4(hs[0], hs[1], hs[2], hs[3])
+        lp.hueSatB = SIMD4(hs[4], hs[5], 1, 1)
+        lp.hueShiftA = SIMD4(hh[0], hh[1], hh[2], hh[3])
+        lp.hueShiftB = SIMD4(hh[4], hh[5], 0, 0)
+        var curve = tuning.toneCurve ?? (0...32).map { Float($0) / 32 }
         guard let enc2 = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
         enc2.setTexture(a, index: 0)
         enc2.setTexture(q2, index: 1)
         enc2.setTexture(b, index: 2)
         enc2.setBytes(&lp, length: MemoryLayout<LookParams>.stride, index: 0)
+        enc2.setBytes(&curve, length: MemoryLayout<Float>.stride * curve.count, index: 1)
         p.metal.dispatch(enc2, "look", width: width, height: height)
         // Nitidez (b → a).
         enc2.setTexture(b, index: 0)
@@ -406,6 +421,13 @@ final class BurstSession {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         guard var out = CIImage(mtlTexture: final, options: [.colorSpace: srgb]) else { throw PipelineError.output }
         out = output.apply(to: out)
+        if let lut = tuning.lutName, let cube = LUTCache.shared.filter(named: lut) {
+            cube.setValue(out, forKey: kCIInputImageKey)
+            if let o = cube.outputImage {
+                out = o
+                report.extra = [report.extra, "LUT \(lut)"].filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+        }
         guard let heic = p.decoder.ciContext.heifRepresentation(of: out, format: .RGBA8, colorSpace: srgb,
                                                                 options: [:]) else {
             throw PipelineError.output

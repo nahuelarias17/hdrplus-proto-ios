@@ -202,11 +202,15 @@ final class AppModel: ObservableObject {
     }
 
     func importXML(_ urls: [URL]) -> String {
-        let names = GCamXMLStore.importFiles(urls)
+        let configs = GCamXMLStore.importFiles(urls)
         refreshPack()
-        guard let last = names.last else { return "No se pudo leer ningún XML" }
-        selectXML(last)
-        return names.count == 1 ? "Importado y activo: \(last)" : "\(names.count) XML importados; activo: \(last)"
+        guard let last = configs.last else {
+            return urls.contains { $0.pathExtension.lowercased() == "png" } ? "LUT importada" : "No se pudo leer ningún XML"
+        }
+        selectXML(last.name)
+        let head = configs.count == 1 ? "Importado y activo: \(last.name)"
+            : "\(configs.count) configs importadas; activa: \(last.name)"
+        return head + "\n" + last.report.summary
     }
 
     /// Lente del disparo, para elegir las claves lib_* del XML.
@@ -1230,13 +1234,21 @@ struct SettingsView: View {
                     }
                     if let cfg = model.xmlConfig {
                         if let nick = cfg.nickname { Text("Config: \(nick)").font(.caption) }
+                        Text(cfg.report.summary).font(.caption)
+                        DisclosureGroup("Qué se aplicó") {
+                            ForEach(cfg.report.lines, id: \.self) { Text($0).font(.caption2) }
+                        }
+                        if let lut = cfg.profiles.values.compactMap(\.lut).first {
+                            Text(GCamXMLStore.lutURL(lut) != nil ? "LUT: \(lut) ✓" : "LUT: \(lut) — importala junto con el XML")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
                         if let log = cfg.changelog {
                             Text(log).font(.caption2).foregroundColor(.secondary).lineLimit(8)
                         }
                     }
                     Button("Importar XML…") { importTarget = .xml; showImporter = true }
                     if !xmlResult.isEmpty { Text(xmlResult).font(.caption).foregroundColor(.secondary) }
-                    Text("Los XML de GCam (trCam, MGC, LibPatcher). Las opciones de la app se aplican al elegirlo; saturación, nitidez, denoise, contraste, sombras y luces se aplican en cada foto según la lente (principal, ultra gran angular, 48 MP, frontal).")
+                    Text("Configs de GCam .xml y .agc (BSG/MGC, LMC, AGC, trCam, LibPatcher). Se detecta el modder solo; las opciones de la app se aplican al elegirla y el procesado (color, curva, nitidez, denoise, tono, LUT) en cada foto según la lente.")
                         .font(.caption2).foregroundColor(.secondary)
                 } header: {
                     Text("Config XML de GCam")
@@ -1254,8 +1266,9 @@ struct SettingsView: View {
                 // El destino se fija al tocar el botón (antes, el cierre de la hoja lo
                 // borraba primero y el XML terminaba en el pack). Los .xml van siempre a configs.
                 if case .success(let urls) = r {
-                    let xmls = urls.filter { $0.pathExtension.lowercased() == "xml" }
-                    let others = urls.filter { $0.pathExtension.lowercased() != "xml" }
+                    let isConfig = { (u: URL) in ["xml", "agc"].contains(u.pathExtension.lowercased()) }
+                    let xmls = urls.filter(isConfig)
+                    let others = urls.filter { !isConfig($0) }
                     if importTarget == .xml || !xmls.isEmpty {
                         xmlResult = model.importXML(importTarget == .xml ? urls : xmls)
                     }

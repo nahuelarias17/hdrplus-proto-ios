@@ -140,6 +140,16 @@ struct Tuning {
     /// Escala de la exposición sintética larga (sombras) y corta (luces).
     var shadowsScale: Float = 1
     var highlightsScale: Float = 1
+    /// Color de configs XML: balance R/G/B y exposición (multiplicadores).
+    var channelGains = SIMD3<Float>(1, 1, 1)
+    var exposureGain: Float = 1
+    /// Saturación (×) y tono (grados) por color: rojo, amarillo, verde, cian, azul, magenta.
+    var hueSat = [Float](repeating: 1, count: 6)
+    var hueShift = [Float](repeating: 0, count: 6)
+    /// Curva de 33 puntos (sRGB → sRGB) que traen algunos XML.
+    var toneCurve: [Float]?
+    /// LUT (.png de AGC o .cube) a aplicar al final.
+    var lutName: String?
 
     // MARK: - Larga exposición / Macro
     /// Duración de la ráfaga que se promedia (GCam Long Exposure: ~3 s).
