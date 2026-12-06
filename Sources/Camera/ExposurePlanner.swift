@@ -31,7 +31,8 @@ struct ExposurePlan {
 ///   repetidos hasta llenar el tiempo total elegido.
 enum ExposurePlanner {
     static func plan(device: AVCaptureDevice, tuning: Tuning, kind: ShotKind,
-                     astroSeconds: Int = 120, viewfinder: (duration: Double, iso: Float)? = nil) -> ExposurePlan {
+                     astroSeconds: Int = 120, viewfinder: (duration: Double, iso: Float)? = nil,
+                     clipped: Float = 0) -> ExposurePlan {
         let format = device.activeFormat
         let minISO = format.minISO
         let maxISO = min(format.maxISO, minISO * tuning.maxOverallGain)
@@ -47,6 +48,8 @@ enum ExposurePlanner {
         let ev = Double(tuning.shotEV)
         let autoTET = viewTET * pow(2, ev)
         let captureTET = viewTET * pow(2, min(ev, 0))
+        // Luces quemadas en el visor (lámparas, ventanas): más subexposición.
+        let protect = Double(HighlightMeter.extraEV(clipped))
 
         let targetTET: Double
         let shortTET: Double
@@ -54,7 +57,7 @@ enum ExposurePlanner {
         var frames: Int
         switch kind {
         case .normal:
-            let ratio = min(pow(2, Double(tuning.underexposureEV)), Double(tuning.maxHdrRatio))
+            let ratio = min(pow(2, Double(tuning.underexposureEV) + protect), Double(tuning.maxHdrRatio))
             targetTET = autoTET
             shortTET = captureTET / ratio
             maxDur = min(tuning.maxHandheldExposureMs / 1000, sensorMax)
@@ -62,7 +65,9 @@ enum ExposurePlanner {
         case .night:
             targetTET = autoTET * Double(tuning.nightBrightening)
             // Night Sight subexpone poco: se apoya en la cantidad de frames.
-            shortTET = captureTET * Double(tuning.nightBrightening) / pow(2, Double(tuning.nightUnderexposureEV))
+            // La captura nunca más clara que el visor: el brillo extra de Noche lo
+            // pone la ganancia, antes del tono local que comprime las luces.
+            shortTET = captureTET / pow(2, Double(tuning.nightUnderexposureEV) + protect)
             maxDur = min(tuning.nightHandheldMaxMs / 1000, sensorMax)
             frames = tuning.nightFrameCount
         case .longExposure:

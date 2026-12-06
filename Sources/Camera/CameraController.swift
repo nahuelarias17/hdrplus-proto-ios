@@ -414,8 +414,9 @@ final class CameraController: NSObject, ObservableObject {
                     }
                 }
             }
-        } else if trackFocus {
-            // Botón TF: cuadros del visor sin girar (orientación del sensor).
+        } else {
+            // Cuadros del visor sin girar (orientación del sensor): botón TF y
+            // medición de luces para la exposición de la ráfaga.
             videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
                                                 kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
             videoDataOutput.alwaysDiscardsLateVideoFrames = true
@@ -810,6 +811,9 @@ final class CameraController: NSObject, ObservableObject {
 
     /// Exposición del visor que usó el último plan (para el log).
     private(set) var lastViewfinder: (duration: Double, iso: Float, frozen: Bool, mode: String) = (0, 0, false, "")
+    /// Luces del visor (parte casi blanca) que usó el último plan.
+    private(set) var lastClipped: Float = 0
+    let highlights = HighlightMeter()
 
     func plan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
         guard let dev = device else { return nil }
@@ -817,8 +821,10 @@ final class CameraController: NSObject, ObservableObject {
         let modes: [AVCaptureDevice.ExposureMode: String] = [.locked: "fija", .autoExpose: "toque", .continuousAutoExposure: "continua", .custom: "manual"]
         lastViewfinder = (frozenExposure?.duration ?? CMTimeGetSeconds(dev.exposureDuration),
                           frozenExposure?.iso ?? dev.iso, frozenExposure != nil, modes[dev.exposureMode] ?? "?")
+        lastClipped = highlights.clippedFraction
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
-                                    astroSeconds: tuning.astroDuration.rawValue, viewfinder: frozenExposure)
+                                    astroSeconds: tuning.astroDuration.rawValue, viewfinder: frozenExposure,
+                                    clipped: lastClipped)
     }
 
     var hasRaw: Bool { rawFormat != 0 }
@@ -1018,6 +1024,7 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapt
                        from connection: AVCaptureConnection) {
         if output === videoDataOutput {
             if trackFocus && mode.pipeline == .raw { tracker.process(sampleBuffer) }
+            if mode.pipeline == .raw { highlights.process(sampleBuffer) }
             if let h = frameHandler { h(sampleBuffer) } else { portraitPreviewHandler?(sampleBuffer) }
         } else {
             audioHandler?(sampleBuffer)

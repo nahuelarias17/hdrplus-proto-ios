@@ -628,10 +628,11 @@ final class AppModel: ObservableObject {
         if bs.on.contains(.upscale) { t.upscale = bs.upscale }
         let kind = shotKind
         // Exposición y calidad del modo.
+        // Noche (también la automática de Foto y Retrato) usa la exposición de Noche.
         switch true {
-        case mode == .portrait: t.shotEV = t.evPortrait; t.heicQuality = t.qualityPortrait
         case kind == .astro: t.shotEV = t.evAstro; t.heicQuality = t.qualityNight
         case kind == .night: t.shotEV = t.evNight; t.heicQuality = t.qualityNight
+        case mode == .portrait: t.shotEV = t.evPortrait; t.heicQuality = t.qualityPortrait
         default: t.shotEV = t.evPhoto; t.heicQuality = t.qualityPhoto
         }
         guard let plan = camera.plan(tuning: t, kind: kind) else {
@@ -642,12 +643,13 @@ final class AppModel: ObservableObject {
             return
         }
         let vf = camera.lastViewfinder
-        ShotLog.write(String(format: "TOMA %@ · tipo %@%@%@ · config %@ · visor 1/%.0f s ISO %.0f (TET %.1f, AE %@%@, sesgo %+.2f EV) · captura 1/%.0f s ISO %.0f · %ld cuadros · EV modo %+.2f · ganancia ×%.2f · base %@ · zoom %.2f",
+        ShotLog.write(String(format: "TOMA %@ · tipo %@%@%@ · config %@ · visor 1/%.0f s ISO %.0f (TET %.1f, AE %@%@, sesgo %+.2f EV) · captura 1/%.0f s ISO %.0f · %ld cuadros · EV modo %+.2f · ganancia ×%.2f · base %@ · zoom %.2f · luces quemadas %.2f%% (+%.1f EV)",
                              mode.rawValue, kind.rawValue, autoNightNow ? " (noche auto)" : "", flashing ? " · flash" : "",
                              settings.xmlConfig ?? "—", 1 / max(vf.duration, 1e-6), vf.iso, vf.duration * Double(vf.iso),
                              vf.mode, vf.frozen ? ", al tocar el obturador" : "", exposureBias,
                              1 / max(plan.durationSeconds, 1e-6), plan.iso, plan.frameCount, t.shotEV, plan.restoreGain,
-                             t.neutralBase ? "HDR+ (curva de la config)" : "iCam", Double(zoom)))
+                             t.neutralBase ? "HDR+ (curva de la config)" : "iCam", Double(zoom),
+                             camera.lastClipped * 100, HighlightMeter.extraEV(camera.lastClipped)))
         // Modelo de ruido: el manual de LMC (en ISO de Android) y la escala.
         if let m = t.manualNoise { t.noise = m.model(baseISO: plan.iso / max(plan.analogGain, 1e-3)) }
         if abs(t.noiseScale - 1) > 0.01 { t.noise = t.noise.scaled(t.noiseScale) }

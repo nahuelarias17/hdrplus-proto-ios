@@ -352,8 +352,12 @@ final class BurstSession {
         enc.endEncoding()
 
         // Tono local (exposure fusion): b (lineal) → a (sRGB).
+        // Como HDR+: la exposición corta sintética llega hasta la que se capturó,
+        // así lo que se subexpuso para proteger las luces se recupera entero.
+        var style = tuning.toneStyle(for: plan.kind)
+        if plan.kind != .astro { style.ev.0 = min(style.ev.0, -log2(max(restore, 1))) }
         try p.toneMapper.apply(source: b, destination: a, gain: restore,
-                               style: tuning.toneStyle(for: plan.kind), commandBuffer: cb)
+                               style: style, commandBuffer: cb)
 
         // Look de GCam: claridad + saturación por luminancia (a → b), con la luma
         // desenfocada a 1/4 de resolución como referencia de contraste local.
