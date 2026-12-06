@@ -25,7 +25,8 @@ targets:
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSCameraUsageDescription: "La app usa la cámara para capturar ráfagas RAW."
-        NSPhotoLibraryAddUsageDescription: "La app guarda las fotos procesadas en tu fototeca."
+        NSPhotoLibraryAddUsageDescription: "La app guarda las fotos y videos en tu fototeca."
+        NSMicrophoneUsageDescription: "La app graba el sonido de los videos."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nahue.hdrplusproto

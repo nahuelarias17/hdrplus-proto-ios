@@ -70,6 +70,63 @@ struct Tuning {
     // MARK: - Ráfaga corta (MAPA 5.4)
     /// GCam: SNR objetivo de la fusión.
     var targetMergedSNR: Float = 1.25
+
+    // MARK: - Noche (Night Sight, MAPA 5.10)
+    /// proto: Night Sight ilumina más que el AE del visor.
+    var nightBrightening: Float = 1.6
+    var nightUnderexposureEV: Float = 0.3
+    /// proto: tope por frame a mano alzada (Pixel llega a ~1/3 s con poco movimiento).
+    var nightHandheldMaxMs: Double = 250
+    /// GCam Night Sight a mano: hasta 15 frames.
+    var nightFrameCount: Int = 15
+
+    // MARK: - Astro (MAPA 5.10)
+    /// GCam: tripod_speed_rad_per_sec (valor por defecto sin leer todavía; 0.02 es proto).
+    var tripodSpeedRadPerSec: Double = 0.02
+    /// GCam usa frames de hasta 16 s; el iPhone corta en su máximo de sensor (~1 s).
+    var astroMaxFrameSeconds: Double = 16
+    var astroMaxGain: Float = 24
+    var astroBrightening: Float = 2.0
+    /// proto: tope de frames para no tardar una eternidad en procesar.
+    var astroMaxFrames: Int = 300
+    var astroDuration: AstroDuration = .twoMin
+
+    // MARK: - Píxeles calientes (shader de GCam, MAPA 5.10)
+    var hotPixelScale: Float = 1.6
+    var hotPixelOffset: Float = 0.01
+
+    // MARK: - Tono local (hdr_raw.cc, MAPA 5.11)
+    /// Multiplica la separación entre exposiciones sintéticas (1 = estilo GCam).
+    var hdrStrength: Float = 1.0
+
+    // MARK: - Retrato
+    /// GCam frame_count_b_portrait: menos frames que en foto.
+    var portraitFrameCount: Int = 6
+    /// Radio máximo del bokeh, como fracción del ancho.
+    var portraitBlur: Float = 0.012
+    /// Realce de caras (PortraitBrighteningProcessor).
+    var portraitBrighten: Float = 0.25
+
+    /// Estilo de tono por tipo de toma: exposiciones sintéticas en EV respecto de la del visor.
+    func toneStyle(for kind: ShotKind) -> ToneStyle {
+        let s = hdrStrength
+        switch kind {
+        case .normal: return ToneStyle(ev: (-1.5 * s, 0, 1.0 * s), sigma: 0.2, saturation: 1.10,
+                                       blackLevel: 0.0, contrast: 0.25)
+        case .night:  return ToneStyle(ev: (-1.0 * s, 0, 1.3 * s), sigma: 0.2, saturation: 1.05,
+                                       blackLevel: 0.02, contrast: 0.30)
+        case .astro:  return ToneStyle(ev: (-1.0 * s, 0, 0.6 * s), sigma: 0.22, saturation: 1.0,
+                                       blackLevel: 0.04, contrast: 0.35)
+        }
+    }
+}
+
+struct ToneStyle {
+    var ev: (Float, Float, Float)
+    var sigma: Float
+    var saturation: Float
+    var blackLevel: Float
+    var contrast: Float
 }
 
 struct NoiseModel {

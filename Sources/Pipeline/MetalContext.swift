@@ -32,7 +32,9 @@ final class MetalContext {
         self.queue = queue
         let names = ["luma_half", "downsample_box", "align_tiles",
                      "merge_init", "merge_accumulate", "merge_normalize",
-                     "denoise", "tonemap", "sharpen"]
+                     "denoise", "tonemap", "sharpen",
+                     "hot_pixels", "fusion_down0", "pyr_down", "fusion_level", "fusion_apply",
+                     "portrait_finish"]
         for name in names {
             guard let fn = library.makeFunction(name: name) else { throw PipelineError.missingKernel(name) }
             pipelines[name] = try device.makeComputePipelineState(function: fn)

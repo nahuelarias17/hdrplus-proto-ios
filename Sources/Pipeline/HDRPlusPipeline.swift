@@ -24,206 +24,287 @@ struct DenoiseParams {
     var chromaMultiplier: Float
 }
 
-struct ToneParams {
-    var gain: Float
-    var whitePoint: Float
-    var shadowLift: Float
-    var saturation: Float
-}
-
 struct SharpenParams {
     var strength: Float
     var threshold: Float
 }
 
+struct HotPixelParams {
+    var scale: Float
+    var offset: Float
+}
+
 struct PipelineReport {
+    var kind: ShotKind = .normal
     var frames = 0
     var baseIndex = 0
-    var baseScores: [Float] = []
     var snrBase: Float = 0
     var snrMerged: Float = 0
     var kernelSigma: Float = 0
     var restoreGain: Float = 1
     var partialBurstEV: Float = 0
+    var faces = -1
     var seconds: Double = 0
 
     var summary: String {
-        String(format: "%d frames · base #%d · SNR %.1f → %.1f · σ %.2f · ganancia ×%.2f · %.1f s",
-               frames, baseIndex, snrBase, snrMerged, kernelSigma, restoreGain, seconds)
+        var s = String(format: "%@ · %d frames · base #%d · SNR %.1f → %.1f · ganancia ×%.2f · %.1f s",
+                       kind.rawValue, frames, baseIndex, snrBase, snrMerged, restoreGain, seconds)
+        if faces >= 0 { s += " · \(faces) cara(s)" }
+        return s
     }
 }
 
-/// Núcleo HDR+: base más nítido → alinear cada frame contra el base →
-/// merge robusto → denoise → tone mapping → sharpen → HEIC.
+/// Recursos compartidos (Metal, decodificador, etapas de terminado). Cada disparo
+/// crea una `BurstSession` que fusiona los frames a medida que llegan, así una
+/// toma astro de cientos de frames no necesita tenerlos todos en memoria.
 final class HDRPlusPipeline {
     let metal: MetalContext
     let decoder: RawDecoder
+    let toneMapper: LocalToneMapper
+    let portrait: PortraitProcessor
     var tuning: Tuning
 
     init(tuning: Tuning) throws {
         metal = try MetalContext()
         decoder = RawDecoder(metal: metal)
+        toneMapper = LocalToneMapper(metal: metal)
+        portrait = PortraitProcessor(metal: metal, ciContext: decoder.ciContext)
         self.tuning = tuning
     }
 
-    func process(_ burst: CapturedBurst,
-                 progress: @escaping (String) -> Void) throws -> (heic: Data, report: PipelineReport) {
-        let start = Date()
-        var report = PipelineReport()
-        let frames = burst.frames
-        guard !frames.isEmpty else { throw CameraError.noFrames }
-        report.frames = frames.count
+    func makeSession(plan: ExposurePlan, portraitMode: Bool,
+                     progress: @escaping (String) -> Void) -> BurstSession {
+        BurstSession(pipeline: self, tuning: tuning, plan: plan, portraitMode: portraitMode, progress: progress)
+    }
+}
 
-        // 1. Frame base.
+/// Un disparo. Todos los métodos se llaman en serie desde la misma cola.
+final class BurstSession {
+    private let p: HDRPlusPipeline
+    private let tuning: Tuning
+    private let plan: ExposurePlan
+    private let portraitMode: Bool
+    private let progress: (String) -> Void
+    private let start = Date()
+    private var report = PipelineReport()
+
+    private var pending: [CapturedFrame] = []
+    private var received = 0
+    private let candidates: Int
+
+    // Estado una vez elegido el base.
+    private var refTex: MTLTexture?
+    private var refPyr: LumaPyramid?
+    private var aligner: Aligner?
+    private var accum: MTLBuffer?
+    private var mp: MergeParams?
+    private var baseGain: Float = 1
+    private var mergedCount = 0
+
+    private var cleansHotPixels: Bool { plan.kind != .normal }
+
+    init(pipeline: HDRPlusPipeline, tuning: Tuning, plan: ExposurePlan, portraitMode: Bool,
+         progress: @escaping (String) -> Void) {
+        p = pipeline
+        self.tuning = tuning
+        self.plan = plan
+        self.portraitMode = portraitMode
+        self.progress = progress
+        report.kind = plan.kind
+        // En trípode (astro) todos los frames son igual de nítidos: el primero es el base.
+        candidates = plan.kind == .astro ? 1 : max(1, min(tuning.numBaseFrameCandidates, plan.frameCount))
+    }
+
+    func add(_ frame: CapturedFrame) throws {
+        received += 1
+        if refTex == nil {
+            pending.append(frame)
+            if pending.count >= candidates { try chooseBaseAndFlush() }
+        } else {
+            try merge(frame)
+        }
+    }
+
+    private func chooseBaseAndFlush() throws {
         progress("Eligiendo frame base…")
-        let sel = BaseFrameSelector.select(frames: frames, decoder: decoder,
-                                           candidates: tuning.numBaseFrameCandidates)
+        let sel = BaseFrameSelector.select(frames: pending, decoder: p.decoder, candidates: pending.count)
         report.baseIndex = sel.index
-        report.baseScores = sel.scores
-        let base = frames[sel.index]
+        let base = pending[sel.index]
+        try setBase(base)
+        let others = pending.enumerated().filter { $0.offset != sel.index }.map { $0.element }
+        pending.removeAll()
+        for f in others { try merge(f) }
+    }
 
-        // 2. Ruido y SNR (GCam EstimateSnr, MAPA 5.6).
+    private func decodeClean(_ frame: CapturedFrame) throws -> MTLTexture {
+        let tex = try p.decoder.decode(frame.dng)
+        guard cleansHotPixels else { return tex }
+        let out = try p.metal.makeTexture(.rgba16Float, width: tex.width, height: tex.height)
+        var hp = HotPixelParams(scale: tuning.hotPixelScale, offset: tuning.hotPixelOffset)
+        guard let cb = p.metal.queue.makeCommandBuffer(),
+              let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
+        enc.setTexture(tex, index: 0)
+        enc.setTexture(out, index: 1)
+        enc.setBytes(&hp, length: MemoryLayout<HotPixelParams>.stride, index: 0)
+        p.metal.dispatch(enc, "hot_pixels", width: tex.width, height: tex.height)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        return out
+    }
+
+    private func setBase(_ base: CapturedFrame) throws {
         let g = max(base.analogGain, 1)
+        baseGain = g
         let shot = tuning.noise.ks * g + tuning.noise.os
         let read = tuning.noise.kr2 * g * g + tuning.noise.kr
         report.snrBase = tuning.noise.snr(analogGain: g)
 
-        // 3. Base decodificado + pirámide.
         progress("Decodificando base…")
-        let refTex = try decoder.decode(base.dng)
-        let width = refTex.width, height = refTex.height
-        let aligner = try Aligner(metal: metal, tileSize: tuning.alignTileSize, radius: tuning.alignSearchRadius)
-        guard let cbRef = metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
-        let refPyr = try aligner.buildPyramid(from: refTex, commandBuffer: cbRef)
-        let accum = try metal.makeBuffer(length: width * height * MemoryLayout<SIMD4<Float>>.stride,
+        let tex = try decodeClean(base)
+        let al = try Aligner(metal: p.metal, tileSize: tuning.alignTileSize, radius: tuning.alignSearchRadius)
+        guard let cb = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
+        refPyr = try al.buildPyramid(from: tex, commandBuffer: cb)
+        let acc = try p.metal.makeBuffer(length: tex.width * tex.height * MemoryLayout<SIMD4<Float>>.stride,
                                          label: "acumulador")
-        var mp = MergeParams(width: UInt32(width), height: UInt32(height),
-                             tileSize: UInt32(tuning.alignTileSize), gridW: 1, gridH: 1,
-                             frameWeight: 1, robustness: tuning.mergeRobustness,
-                             shot: shot, read: read, sigmaSpatial: 0.5)
-        if let enc = cbRef.makeComputeCommandEncoder() {
-            enc.setTexture(refTex, index: 0)
-            enc.setBuffer(accum, offset: 0, index: 0)
-            enc.setBytes(&mp, length: MemoryLayout<MergeParams>.stride, index: 1)
-            metal.dispatch(enc, "merge_init", width: width, height: height)
+        var params = MergeParams(width: UInt32(tex.width), height: UInt32(tex.height),
+                                 tileSize: UInt32(tuning.alignTileSize), gridW: 1, gridH: 1,
+                                 frameWeight: 1, robustness: tuning.mergeRobustness,
+                                 shot: shot, read: read, sigmaSpatial: 0.5)
+        if let enc = cb.makeComputeCommandEncoder() {
+            enc.setTexture(tex, index: 0)
+            enc.setBuffer(acc, offset: 0, index: 0)
+            enc.setBytes(&params, length: MemoryLayout<MergeParams>.stride, index: 1)
+            p.metal.dispatch(enc, "merge_init", width: tex.width, height: tex.height)
             enc.endEncoding()
         }
-        cbRef.commit()
-        cbRef.waitUntilCompleted()
+        cb.commit()
+        cb.waitUntilCompleted()
 
-        // σ del kernel espacial: tabla SpatialBayer indexada por SNR fusionada (MAPA 5.7).
-        let snrMerged = sqrt(Float(frames.count)) * report.snrBase
-        report.snrMerged = snrMerged
+        // σ del kernel con la SNR esperada al final (SpatialBayer, MAPA 5.7).
+        let snrMerged = sqrt(Float(plan.frameCount)) * report.snrBase
         report.kernelSigma = interpolate(tuning.mergeKernelSigmaBySNR, at: snrMerged)
+        params.sigmaSpatial = report.kernelSigma
+        refTex = tex
+        aligner = al
+        accum = acc
+        mp = params
+        mergedCount = 1
+    }
 
-        // 4. Alinear y acumular cada frame (de a uno, para no tener todos en memoria).
-        var mergedCount = 1
-        for (i, frame) in frames.enumerated() where i != sel.index {
-            progress("Alineando y fusionando \(mergedCount + 1)/\(frames.count)…")
-            try autoreleasepool {
-                let altTex = try decoder.decode(frame.dng)
-                guard altTex.width == width, altTex.height == height else { return }
-                guard let cb = metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
-                let altPyr = try aligner.buildPyramid(from: altTex, commandBuffer: cb)
-                let aligned = try aligner.align(reference: refPyr, alternate: altPyr, commandBuffer: cb)
+    private func merge(_ frame: CapturedFrame) throws {
+        guard let refTex, let refPyr, let aligner, let accum, let mp else { return }
+        progress("Fusionando \(mergedCount + 1)/\(plan.frameCount)…")
+        try autoreleasepool {
+            let altTex = try decodeClean(frame)
+            guard altTex.width == refTex.width, altTex.height == refTex.height else { return }
+            guard let cb = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
+            let altPyr = try aligner.buildPyramid(from: altTex, commandBuffer: cb)
+            let aligned = try aligner.align(reference: refPyr, alternate: altPyr, commandBuffer: cb)
 
-                // Peso por frame (GCam): min(50, (var_base / var_i)^exp). Con exposición
-                // igual en toda la ráfaga da 1; queda por si se usan exposiciones distintas.
-                let gi = max(frame.analogGain, 1)
-                let varBase = tuning.noise.kr2 * g * g + tuning.noise.kr
-                let varFrame = tuning.noise.kr2 * gi * gi + tuning.noise.kr
-                let fw = min(tuning.maxFrameWeight, varBase / max(varFrame, 1e-12))
-
-                var p = mp
-                p.gridW = UInt32(aligned.gridW)
-                p.gridH = UInt32(aligned.gridH)
-                p.frameWeight = fw
-                p.sigmaSpatial = report.kernelSigma
-                guard let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
-                enc.setTexture(refTex, index: 0)
-                enc.setTexture(altTex, index: 1)
-                enc.setBuffer(accum, offset: 0, index: 0)
-                enc.setBuffer(aligned.offsets, offset: 0, index: 1)
-                enc.setBytes(&p, length: MemoryLayout<MergeParams>.stride, index: 2)
-                metal.dispatch(enc, "merge_accumulate", width: width, height: height)
-                enc.endEncoding()
-                cb.commit()
-                cb.waitUntilCompleted()
-                mergedCount += 1
-            }
+            // Peso por frame (GCam): min(50, var_base / var_i).
+            let gi = max(frame.analogGain, 1)
+            let varBase = tuning.noise.kr2 * baseGain * baseGain + tuning.noise.kr
+            let varFrame = tuning.noise.kr2 * gi * gi + tuning.noise.kr
+            var params = mp
+            params.gridW = UInt32(aligned.gridW)
+            params.gridH = UInt32(aligned.gridH)
+            params.frameWeight = min(tuning.maxFrameWeight, varBase / max(varFrame, 1e-12))
+            guard let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
+            enc.setTexture(refTex, index: 0)
+            enc.setTexture(altTex, index: 1)
+            enc.setBuffer(accum, offset: 0, index: 0)
+            enc.setBuffer(aligned.offsets, offset: 0, index: 1)
+            enc.setBytes(&params, length: MemoryLayout<MergeParams>.stride, index: 2)
+            p.metal.dispatch(enc, "merge_accumulate", width: refTex.width, height: refTex.height)
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            mergedCount += 1
         }
+    }
 
-        // 5. Normalizar, denoise, tone mapping, sharpen.
-        progress("Terminando (denoise, tono, nitidez)…")
-        // Dos texturas que se van alternando, para no gastar ~100 MB por etapa a 12 MP.
-        let merged = try metal.makeTexture(.rgba16Float, width: width, height: height)
-        let denoised = try metal.makeTexture(.rgba16Float, width: width, height: height)
-        let toned = merged
-        let sharpened = denoised
+    func finish() throws -> (heic: Data, report: PipelineReport) {
+        if refTex == nil {
+            guard !pending.isEmpty else { throw CameraError.noFrames }
+            try chooseBaseAndFlush()
+        }
+        guard let refTex, let accum, var mp else { throw CameraError.noFrames }
+        let width = refTex.width, height = refTex.height
+        self.refTex = nil
+        refPyr = nil
+        report.frames = mergedCount
+        let snrMerged = sqrt(Float(mergedCount)) * report.snrBase
+        report.snrMerged = snrMerged
+
+        progress("Terminando (denoise, tono local, nitidez)…")
+        let a = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
+        let b = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
 
         let nEff = Float(mergedCount)
-        var dn = DenoiseParams(shot: shot / nEff,
-                               read: read / nEff,
+        var dn = DenoiseParams(shot: mp.shot / nEff,
+                               read: mp.read / nEff,
                                lumaStrength: interpolate(tuning.lumaDenoiseStrengthBySNR, at: snrMerged),
                                coarseStrength: interpolate(tuning.lumaCoarseStrengthBySNR, at: snrMerged),
                                revert: interpolate(tuning.lumaRevertFactorBySNR, at: snrMerged),
                                chromaMultiplier: tuning.chromaDenoiseMultiplier)
 
-        // Si la ráfaga quedó corta y hay mucho ruido, GCam oscurece en vez de mostrar ruido (MAPA 5.4).
         report.partialBurstEV = partialBurstCompensationEV(snrOneFrame: report.snrBase,
-                                                           expectedFrames: tuning.burstCount,
+                                                           expectedFrames: plan.frameCount,
                                                            actualFrames: mergedCount,
                                                            target: tuning.targetMergedSNR)
-        let restore = burst.plan.restoreGain * pow(2, report.partialBurstEV)
+        let restore = plan.restoreGain * pow(2, report.partialBurstEV)
         report.restoreGain = restore
-        var tone = ToneParams(gain: restore,
-                              whitePoint: max(restore, 1.5),
-                              shadowLift: 0.6,
-                              saturation: 1.08)
 
         let sh = sharpenParams(snr: snrMerged)
         var sp = SharpenParams(strength: 1 + (sh.strength - 1) * tuning.sharpenGlobalScale,
                                threshold: sh.threshold)
 
-        guard let cb = metal.queue.makeCommandBuffer(),
+        guard let cb = p.metal.queue.makeCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
         enc.setBuffer(accum, offset: 0, index: 0)
-        enc.setTexture(merged, index: 0)
+        enc.setTexture(a, index: 0)
         enc.setBytes(&mp, length: MemoryLayout<MergeParams>.stride, index: 1)
-        metal.dispatch(enc, "merge_normalize", width: width, height: height)
+        p.metal.dispatch(enc, "merge_normalize", width: width, height: height)
 
-        enc.setTexture(merged, index: 0)
-        enc.setTexture(denoised, index: 1)
+        enc.setTexture(a, index: 0)
+        enc.setTexture(b, index: 1)
         enc.setBytes(&dn, length: MemoryLayout<DenoiseParams>.stride, index: 0)
-        metal.dispatch(enc, "denoise", width: width, height: height)
-
-        enc.setTexture(denoised, index: 0)
-        enc.setTexture(toned, index: 1)
-        enc.setBytes(&tone, length: MemoryLayout<ToneParams>.stride, index: 0)
-        metal.dispatch(enc, "tonemap", width: width, height: height)
-
-        enc.setTexture(toned, index: 0)
-        enc.setTexture(sharpened, index: 1)
-        enc.setBytes(&sp, length: MemoryLayout<SharpenParams>.stride, index: 0)
-        metal.dispatch(enc, "sharpen", width: width, height: height)
+        p.metal.dispatch(enc, "denoise", width: width, height: height)
         enc.endEncoding()
+
+        // Tono local (exposure fusion): b (lineal) → a (sRGB).
+        try p.toneMapper.apply(source: b, destination: a, gain: restore,
+                               style: tuning.toneStyle(for: plan.kind), commandBuffer: cb)
+
+        guard let enc2 = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
+        enc2.setTexture(a, index: 0)
+        enc2.setTexture(b, index: 1)
+        enc2.setBytes(&sp, length: MemoryLayout<SharpenParams>.stride, index: 0)
+        p.metal.dispatch(enc2, "sharpen", width: width, height: height)
+        enc2.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
 
-        // 6. HEIC en sRGB. La textura ya tiene la curva sRGB aplicada; CIImage la toma
-        // como sRGB y la ida y vuelta CI → Metal → CI conserva la orientación.
+        var final = b
+        if portraitMode {
+            progress("Retrato: segmentando y desenfocando…")
+            let r = try p.portrait.process(source: b, destination: a, tuning: tuning)
+            report.faces = r.faces
+            final = a
+        }
+
         progress("Codificando HEIC…")
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let out = CIImage(mtlTexture: sharpened, options: [.colorSpace: srgb]),
-              let heic = decoder.ciContext.heifRepresentation(of: out, format: .RGBA8, colorSpace: srgb,
-                                                              options: [:]) else {
+        guard let out = CIImage(mtlTexture: final, options: [.colorSpace: srgb]),
+              let heic = p.decoder.ciContext.heifRepresentation(of: out, format: .RGBA8, colorSpace: srgb,
+                                                                options: [:]) else {
             throw PipelineError.output
         }
         report.seconds = Date().timeIntervalSince(start)
         return (heic, report)
     }
 
-    /// Fuerza y umbral de la banda fina del sharpen de GCam, interpolados por SNR.
     private func sharpenParams(snr: Float) -> (strength: Float, threshold: Float) {
         let strength = interpolate(tuning.sharpenBySNR.map { ($0.0, $0.1) }, at: snr)
         let threshold = interpolate(tuning.sharpenBySNR.map { ($0.0, $0.2) }, at: snr)
