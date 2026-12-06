@@ -159,6 +159,10 @@ struct Tuning {
     /// Saturación de sombras y luces de la config (ColorSatAdj de GCam,
     /// absoluta). nil = la del estilo.
     var satShadowsGCam: Float?
+    /// La config trae su propia curva de tono: la base es la de HDR+ (sombras
+    /// abiertas, contraste global bajo) en vez del look de iCam, para que los dos
+    /// contrastes no se sumen.
+    var neutralBase = false
     var satHighlightsGCam: Float?
     /// Botón AWB de LMC (ShotParams.recompute_wb_on_base_frame): el balance de
     /// blancos se vuelve a medir sobre la foto fusionada.
@@ -214,6 +218,16 @@ struct Tuning {
 
     private func baseToneStyle(for kind: ShotKind) -> ToneStyle {
         let s = hdrStrength
+        if neutralBase {
+            switch kind {
+            case .normal, .longExposure, .highRes:
+                return ToneStyle(ev: (-1.5 * s, 0, 1.3 * s), sigma: 0.2, saturation: 1.05, blackLevel: 0, contrast: 0.12)
+            case .night:
+                return ToneStyle(ev: (-1.0 * s, 0, 1.5 * s), sigma: 0.2, saturation: 1.0, blackLevel: 0.01, contrast: 0.10)
+            case .astro:
+                return ToneStyle(ev: (-1.0 * s, 0, 0.8 * s), sigma: 0.22, saturation: 1.0, blackLevel: 0.03, contrast: 0.20)
+            }
+        }
         switch kind {
         case .normal, .longExposure, .highRes: return ToneStyle(ev: (-1.5 * s, 0, 0.8 * s), sigma: 0.2, saturation: 1.10,
                                        blackLevel: 0.01, contrast: 0.40)
@@ -237,7 +251,7 @@ extension Tuning {
     /// ajustaron con una foto de GCam (saturación media ≈0.42, mucho contraste en
     /// medios tonos, sombras profundas).
     func lookStyle(for kind: ShotKind) -> LookStyle {
-        let k = lookSaturation, c = lookClarity
+        let k = lookSaturation, c = lookClarity * (neutralBase ? 0.5 : 1)
         func sat(_ v: Float) -> Float { 1 + (v - 1) * k }
         // La config manda sobre el estilo de foto; noche y astro se escalan igual.
         let sh = satShadowsGCam.map { $0 / 1.32 } ?? 1, hi = satHighlightsGCam.map { $0 / 1.18 } ?? 1

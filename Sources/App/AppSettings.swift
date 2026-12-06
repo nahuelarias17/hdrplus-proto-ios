@@ -129,6 +129,7 @@ struct ProcessingPrefs: Codable, Equatable {
         t.portraitFrameCount = framesPortrait
         t.astroMaxFrames = astroMaxFrames
         t.maxHandheldExposureMs = maxPhotoMs
+        t.maxExposureMs = max(t.maxExposureMs, maxPhotoMs)
         t.nightHandheldMaxMs = maxNightMs
         t.evPhoto = evPhoto
         t.evNight = evNight

@@ -222,7 +222,11 @@ extension GCamXMLConfig {
     /// Exposición, tope de exposición, cuadros y AWB de MGC 6.1.
     func applyMGC61Prefs(to t: inout Tuning) {
         // Pasos del AE de Android (1/6 EV en los Xiaomi con Helio G90T).
-        if let v = number("pref_exposure_key") { t.evPhoto = min(max(v / 6, -2), 2) }
+        // En MGC la misma compensación vale para foto y retrato (solo Noche tiene la suya).
+        if let v = number("pref_exposure_key") {
+            t.evPhoto = min(max(v / 6, -2), 2)
+            t.evPortrait = t.evPhoto
+        }
         if let v = number("ns_pref_exposure_key") { t.evNight = min(max(v / 6, -2), 2) }
         // exp_key: ms × 10; solo cuenta con pref_exposure_max_time_key prendido.
         if (number("pref_exposure_max_time_key") ?? 1) != 0, let v = number("exp_key"), v > 0 {

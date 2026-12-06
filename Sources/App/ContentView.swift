@@ -350,6 +350,37 @@ final class AppModel: ObservableObject {
     }
 
     /// Guarda la config propia como XML (queda en la lista) y la devuelve para compartir.
+    /// Vuelve el procesado a los valores de fábrica y, si hay una config
+    /// elegida, la vuelve a aplicar limpia (sin lo que quedó de antes).
+    func resetProcessing() {
+        tuning = Tuning()
+        exposureBias = 0
+        var s = settings
+        var b = s.buttons
+        b.on = LMCButtons().on
+        b.frames = 0
+        s.buttons = b
+        settings = s
+        if let name = settings.xmlConfig {
+            settings.xmlConfig = nil
+            selectXML(name)
+        }
+        message = "Procesado restablecido"
+    }
+
+    /// Todo de fábrica: opciones de la app, procesado, botones, video, audio,
+    /// marca de agua y sin config elegida. Los archivos importados (configs,
+    /// LUTs, logo) quedan en la lista para volver a elegirlos.
+    func resetAll() {
+        settings = AppSettings()
+        tuning = Tuning()
+        exposureBias = 0
+        manualFocusOn = false
+        reloadXML()
+        applyButtonEffects()
+        message = "Todo restablecido de fábrica"
+    }
+
     func exportConfig(name: String) -> URL? {
         let url = ConfigExporter.save(name: name, settings: settings, tuning: tuning)
         refreshPack()
@@ -1362,6 +1393,7 @@ struct SettingsView: View {
     @State private var importTarget = ImportTarget.pack
     @State private var xmlResult = ""
     @State private var importResult = ""
+    @State private var confirmReset = false
 
     var body: some View {
         NavigationView {
@@ -1472,10 +1504,22 @@ struct SettingsView: View {
                         noiseField("c (lectura · ISO²)", \.c)
                         noiseField("d (lectura, fijo)", \.d)
                     }
+                    Button("Restablecer procesado", role: .destructive) { model.resetProcessing() }
                 } header: {
                     Text("Procesado avanzado")
                 } footer: {
-                    Text("Antibanding: ajusta los tiempos de la ráfaga al parpadeo de las luces de la red (50 Hz en Argentina) para que no queden franjas. Modelo de ruido: más escala = más reducción de ruido. El manual usa los mismos valores que LMC (opción 118, en unidades de Android): escribilos o cargá una config que los traiga.")
+                    Text("Antibanding: ajusta los tiempos de la ráfaga al parpadeo de las luces de la red (50 Hz en Argentina) para que no queden franjas. Modelo de ruido: más escala = más reducción de ruido. Restablecer procesado: vuelve cuadros, exposición, saturación, contraste, nitidez y botones a los de fábrica y vuelve a aplicar la config elegida limpia. El manual usa los mismos valores que LMC (opción 118, en unidades de Android): escribilos o cargá una config que los traiga.")
+                }
+                Section {
+                    Button("Restaurar todo de fábrica", role: .destructive) { confirmReset = true }
+                        .confirmationDialog("¿Restaurar todo de fábrica?", isPresented: $confirmReset, titleVisibility: .visible) {
+                            Button("Restaurar todo", role: .destructive) { model.resetAll() }
+                            Button("Cancelar", role: .cancel) {}
+                        } message: {
+                            Text("Vuelven a fábrica todas las opciones, el procesado, los botones, el video, el audio y la marca de agua, y se deja de usar la config elegida. Las configs, LUTs y el logo importados no se borran.")
+                        }
+                } header: {
+                    Text("Fábrica")
                 }
                 Section("Larga exposición") {
                     VStack(alignment: .leading) {

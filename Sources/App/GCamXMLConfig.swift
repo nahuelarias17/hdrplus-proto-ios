@@ -127,7 +127,11 @@ struct GCamXMLConfig {
         if let g = look.gains { t.channelGains *= g }
         if let s = look.hueSat { t.hueSat = zip(t.hueSat, s).map { $0 * $1 } }
         if let s = look.hueShift { t.hueShift = zip(t.hueShift, s).map { $0 + $1 } }
-        if let c = look.curve { t.toneCurve = c }
+        if let c = look.curve {
+            t.toneCurve = c
+            // La curva del modder va sobre el HDR+ de Google, no sobre el look de iCam.
+            t.neutralBase = true
+        }
         if let l = look.lut { t.lutName = l }
         if let v = look.lutIntensity { t.lutIntensity = v }
         if let v = look.vibrance { t.vibranceBoost += v }
