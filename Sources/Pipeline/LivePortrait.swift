@@ -17,12 +17,19 @@ final class LivePortrait {
     private var busy = false
     private var blur: Float = 0.012
     private var minBlur: Float = 0.6
+    private var zoom: CGFloat = 1
     private var pool: CVPixelBufferPool?
     private var poolSize = CGSize.zero
     private var lastObjectMask = Date.distantPast
 
     func update(blur: Float, minBlur: Float) {
         lock.lock(); self.blur = blur; self.minBlur = minBlur; lock.unlock()
+    }
+
+    /// Zoom digital del visor: se recorta acá, a resolución completa del sensor,
+    /// en vez de agrandar la vista (que se veía pixelada a 5×).
+    func update(zoom: CGFloat) {
+        lock.lock(); self.zoom = max(zoom, 1); lock.unlock()
     }
 
     func clear() {
@@ -36,7 +43,7 @@ final class LivePortrait {
         lock.lock()
         let launch = !busy
         if launch { busy = true }
-        let m = mask, r = blur, mb = minBlur
+        let m = mask, r = blur, mb = minBlur, z = zoom
         lock.unlock()
         if launch {
             visionQueue.async { [self] in
@@ -48,15 +55,21 @@ final class LivePortrait {
             }
         }
 
-        // Se trabaja a la mitad: el visor no necesita más y así va fluido.
+        // Recorte del zoom sobre el cuadro completo y salida de ~1200 px de ancho:
+        // el visor no necesita más y así va fluido.
         let full = CIImage(cvPixelBuffer: pb)
-        let s: CGFloat = 0.5
-        let img = full.transformed(by: CGAffineTransform(scaleX: s, y: s))
-        let size = CGSize(width: img.extent.width.rounded(.down), height: img.extent.height.rounded(.down))
+        let fe = full.extent
+        let crop = CGRect(x: fe.midX - fe.width / z / 2, y: fe.midY - fe.height / z / 2,
+                          width: fe.width / z, height: fe.height / z)
+        let s = min(1200 / crop.width, 1)
+        let toOut = CGAffineTransform(translationX: -crop.minX, y: -crop.minY).concatenating(CGAffineTransform(scaleX: s, y: s))
+        let img = full.cropped(to: crop).transformed(by: toOut)
+        let size = CGSize(width: (crop.width * s).rounded(.down), height: (crop.height * s).rounded(.down))
         var output = img
         if let m {
             let e = m.extent
-            let fitted = m.transformed(by: CGAffineTransform(scaleX: size.width / e.width, y: size.height / e.height))
+            let fitted = m.transformed(by: CGAffineTransform(scaleX: fe.width / e.width, y: fe.height / e.height))
+                .cropped(to: crop).transformed(by: toOut)
             // Cantidad de desenfoque: el fondo entero (1) y el sujeto nada; con un
             // piso para que el borde no quede duro.
             let bg = fitted.applyingFilter("CIColorMatrix", parameters: [

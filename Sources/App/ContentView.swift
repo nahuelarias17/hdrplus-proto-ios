@@ -156,7 +156,7 @@ final class AppModel: ObservableObject {
         }
         if settings.useFront != old.useFront {
             camera.setFront(settings.useFront, mode: mode, video: settings.video)
-            zoom = 1
+            zoom = 1; livePortrait.update(zoom: 1)
         } else if settings.video != old.video, mode.pipeline != .raw {
             camera.setMode(mode, video: settings.video)
         }
@@ -164,7 +164,7 @@ final class AppModel: ObservableObject {
 
     private func modeChanged() {
         message = ""
-        zoom = 1
+        zoom = 1; livePortrait.update(zoom: 1)
         torch = false
         manualFocusOn = false
         if mode.pipeline == .movie || mode == .nightVideo || mode == .magicZoom {
@@ -264,6 +264,7 @@ final class AppModel: ObservableObject {
     func pinched(_ scale: CGFloat, ended: Bool) {
         let z = min(max(pinchBase * scale, camera.minZoom(for: mode)), 10)
         zoom = z
+        livePortrait.update(zoom: camera.residualZoom(z, mode: mode))
         camera.setZoomFactor(z)
         if ended { pinchBase = z }
     }
@@ -274,6 +275,7 @@ final class AppModel: ObservableObject {
     }
 
     func setZoom(_ z: CGFloat) {
+        livePortrait.update(zoom: camera.residualZoom(z, mode: mode))
         zoom = z
         pinchBase = z
         camera.setZoomFactor(z)
@@ -645,7 +647,6 @@ struct ContentView: View {
                 .clipped()
             if model.livePortraitOn && model.mode == .portrait {
                 DollyPreviewView(sink: model.livePortrait.sink, flip: false, upright: true)
-                    .scaleEffect(model.previewScale)
                     .ignoresSafeArea()
                     .clipped()
                     .allowsHitTesting(false)
