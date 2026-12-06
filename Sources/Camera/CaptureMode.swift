@@ -17,12 +17,13 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     case macro = "Macro"                  // iig.MACRO_FOCUS
     case nightVideo = "Video nocturno"    // iig.VIDEO_NIGHT_SIGHT
     case cinematicPan = "Paneo cinemático" // iig.CINEMATIC
+    case magicZoom = "Zoom mágico"        // dolly zoom (Magic Zoom de Xiaomi)
 
     var id: String { rawValue }
 
     static let carousel: [CaptureMode] = [.night, .portrait, .photo, .video]
     static let more: [CaptureMode] = [.panorama, .photosphere, .slowMotion, .timelapse, .longExposure,
-                                      .highRes, .macro, .nightVideo, .cinematicPan]
+                                      .highRes, .macro, .nightVideo, .cinematicPan, .magicZoom]
 
     enum Pipeline { case raw, movie, frames, stitch }
 
@@ -30,7 +31,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         switch self {
         case .night, .portrait, .photo, .longExposure, .highRes, .macro: return .raw
         case .video, .slowMotion, .cinematicPan: return .movie
-        case .timelapse, .nightVideo: return .frames
+        case .timelapse, .nightVideo, .magicZoom: return .frames
         case .panorama, .photosphere: return .stitch
         }
     }
@@ -52,6 +53,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .macro: return "camera.macro"
         case .nightVideo: return "moon.stars"
         case .cinematicPan: return "video.badge.waveform"
+        case .magicZoom: return "arrow.up.left.and.arrow.down.right"
         }
     }
 
@@ -66,6 +68,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .macro: return "Enfoque cercano con la ultra gran angular."
         case .nightVideo: return "Video con poca luz: exposición larga y denoise temporal."
         case .cinematicPan: return "Paneos muy suaves y a mitad de velocidad."
+        case .magicZoom: return "Efecto vértigo: la persona queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
         default: return ""
         }
     }

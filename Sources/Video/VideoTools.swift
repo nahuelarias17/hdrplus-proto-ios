@@ -114,7 +114,14 @@ struct NightVideoParams {
 /// Video nocturno (VIDEO_NIGHT_SIGHT) y timelapse: reciben los frames de la
 /// cámara y escriben el archivo. El nocturno pasa cada frame por `night_video`.
 final class FrameModeRecorder {
-    enum Kind { case timelapse(Int), night }
+    enum Kind { case timelapse(Int), night, passthrough }
+
+    private var withAudio: Bool {
+        switch kind {
+        case .night, .passthrough: return true
+        case .timelapse: return false
+        }
+    }
 
     private let kind: Kind
     private let metal: MetalContext
@@ -142,9 +149,7 @@ final class FrameModeRecorder {
         guard !stopping, let pb = CMSampleBufferGetImageBuffer(sample) else { return }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         if recorder == nil {
-            var audio = false
-            if case .night = kind { audio = true }
-            recorder = try? FrameRecorder(width: w, height: h, hevc: hevc, withAudio: audio)
+            recorder = try? FrameRecorder(width: w, height: h, hevc: hevc, withAudio: withAudio)
         }
         guard let recorder else { return }
         frameIndex += 1
@@ -152,6 +157,9 @@ final class FrameModeRecorder {
         case .timelapse(let speed):
             guard (frameIndex - 1) % max(speed, 1) == 0 else { return }
             recorder.append(pb, at: CMTime(value: CMTimeValue(written), timescale: 30))
+            written += 1
+        case .passthrough:
+            recorder.append(pb, at: CMSampleBufferGetPresentationTimeStamp(sample))
             written += 1
         case .night:
             let t = CMSampleBufferGetPresentationTimeStamp(sample)
@@ -164,7 +172,7 @@ final class FrameModeRecorder {
 
     func handleAudio(_ sample: CMSampleBuffer) {
         lock.lock(); defer { lock.unlock() }
-        if case .night = kind, !stopping { recorder?.appendAudio(sample) }
+        if withAudio, !stopping { recorder?.appendAudio(sample) }
     }
 
     var framesWritten: Int { lock.lock(); defer { lock.unlock() }; return written }

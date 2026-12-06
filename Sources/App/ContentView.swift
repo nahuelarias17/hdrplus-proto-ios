@@ -109,7 +109,7 @@ final class AppModel: ObservableObject {
         zoom = 1
         torch = false
         manualFocusOn = false
-        if mode.pipeline == .movie || mode == .nightVideo {
+        if mode.pipeline == .movie || mode == .nightVideo || mode == .magicZoom {
             let v = settings.video, m = mode
             CameraController.requestMicrophone { [weak self] in
                 Task { @MainActor in self?.camera.setMode(m, video: v) }
@@ -406,10 +406,27 @@ final class AppModel: ObservableObject {
             return
         }
         guard let pipeline else { return }
-        let kind: FrameModeRecorder.Kind = mode == .timelapse ? .timelapse(settings.video.timelapseSpeed.rawValue) : .night
+        let kind: FrameModeRecorder.Kind
+        switch mode {
+        case .timelapse: kind = .timelapse(settings.video.timelapseSpeed.rawValue)
+        case .magicZoom: kind = .passthrough
+        default: kind = .night
+        }
         let rec = FrameModeRecorder(kind: kind, metal: pipeline.metal, tuning: tuning, hevc: settings.video.hevc)
         frameRecorder = rec
-        camera.frameHandler = { rec.handle($0) }
+        if mode == .magicZoom {
+            let cam = camera
+            let tracker = MagicZoomTracker(startZoom: zoom, maxZoom: camera.maxZoomFactor, setZoom: { z in
+                cam.setZoomFactor(z)
+                Task { @MainActor [weak self] in self?.zoom = z }
+            }, onStatus: { text in
+                Task { @MainActor [weak self] in self?.message = text }
+            })
+            message = "Zoom mágico: buscando a la persona…"
+            camera.frameHandler = { tracker.handle($0); rec.handle($0) }
+        } else {
+            camera.frameHandler = { rec.handle($0) }
+        }
         camera.audioHandler = { rec.handleAudio($0) }
         camera.setRecordingFlag(true)
     }

@@ -273,20 +273,25 @@ final class CameraController: NSObject, ObservableObject {
         case .nightVideo:
             vs.fps = 30
             vs.resolution = .hd1080
+        case .magicZoom:
+            vs.fps = 30
+            vs.resolution = .hd1080
+            if vs.stabilization == .off { vs.stabilization = .standard }
         default:
             vs.fps = 30
             vs.resolution = .hd1080
             vs.stabilization = .off
         }
         session.beginConfiguration()
-        detachAll(keepAudio: m == .nightVideo)
+        let withAudio = m == .nightVideo || m == .magicZoom
+        detachAll(keepAudio: withAudio)
         use(m.pipeline == .stitch ? wide : mainCamera)
-        if m == .nightVideo { attachAudio() }
+        if withAudio { attachAudio() }
         videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         videoDataOutput.alwaysDiscardsLateVideoFrames = m != .timelapse
         videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
         if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
-        if m == .nightVideo {
+        if withAudio {
             audioDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
             if session.canAddOutput(audioDataOutput) { session.addOutput(audioDataOutput) }
         }
@@ -394,6 +399,11 @@ final class CameraController: NSObject, ObservableObject {
             }
             dev.unlockForConfiguration()
         }
+    }
+
+    /// Zoom máximo útil del sensor activo (tope de calidad: 6×).
+    var maxZoomFactor: CGFloat {
+        min(device?.activeFormat.videoMaxZoomFactor ?? 1, 6)
     }
 
     func setZoomFactor(_ z: CGFloat) {
