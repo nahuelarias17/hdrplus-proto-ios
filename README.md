@@ -57,6 +57,19 @@ No funciona en el simulador, porque no tiene cámara.
 
 **Minutos de Actions:** en un repo **privado**, el plan gratuito da 2000 minutos al mes, pero los de macOS cuentan ×10. Quedan unos 200 minutos reales, y cada build tarda unos 5–10. En un repo **público** no se cobran minutos.
 
+## Modos (v2)
+
+Los modos siguen el orden del carrusel de GCam:
+
+| Modo | Qué hace |
+|---|---|
+| **Noche** | Night Sight a mano: 15 frames de hasta 250 ms. Si el teléfono está apoyado (el giroscopio no detecta movimiento), cambia solo a **Astro**: frames del máximo que permite el sensor (~1 s en iPhone), durante 1, 2 o 4 min. Además limpia los píxeles calientes. |
+| **Retrato** | Ráfaga HDR+ de 6 frames. Después segmenta a la persona con Vision, realza la cara y desenfoca el fondo con bokeh de disco. |
+| **Foto** | HDR+ con tono local (exposure fusion de 3 exposiciones sintéticas). |
+| **Video** | Estabilización Estándar, Cinemática, Activa, Bloqueada o Apagada; 1080p o 4K; 24, 30 o 60 fps; HEVC. |
+
+Los frames se fusionan a medida que llegan, así una toma astro de cientos de frames no se queda sin memoria.
+
 ## Qué hace cada parte
 
 | Archivo | Etapa | De dónde salen los parámetros |
@@ -68,14 +81,18 @@ No funciona en el simulador, porque no tiene cámara.
 | `Pipeline/Aligner.swift` + `align_tiles` | Pirámide de 4 niveles, tiles de 16, búsqueda ±4: L2 en los niveles gruesos y L1 en el fino | Paper HDR+; tile 16 de GCam |
 | `merge_accumulate` | Merge por píxel: rechazo por diferencia medida en unidades de ruido, más un kernel gaussiano isotrópico | σ por SNR fusionada `{14.5→0.60, 29.5→0.42, 44→0.35}`, `SNR_merged = √N·SNR_base`, peso por frame con tope 50 (MAPA 5.7) |
 | `denoise` | Bilateral luma (2 escalas) + croma, con el rango atado al modelo de ruido | Fuerzas y `revert_factor` de `luma_denoise_default` por SNR (MAPA 5.3/5.6) |
-| `tonemap` | Ganancia para volver a la exposición del visor, Reinhard extendido, sombras y sRGB | Compensación de ráfaga corta (MAPA 5.4) |
+| `LocalToneMapper` + `fusion_*` | Tono local: 3 exposiciones sintéticas fusionadas con pirámides laplacianas | `hdr_raw.cc` de GCam (MAPA 5.11) |
+| `hot_pixels` | Píxeles calientes en Noche y Astro | Regla del shader de GCam (MAPA 5.10) |
+| `PortraitProcessor` + `portrait_finish` | Máscara de persona, realce de caras y bokeh | PortraitBrightening de GCam |
+| `MotionMonitor` | Detección de trípode por giroscopio | `tripod_speed_rad_per_sec` (MAPA 5.10) |
 | `sharpen` | Unsharp sobre luma con la curva por tramos de GCam (sin halos en bordes fuertes) | Tabla de sharpen `default` por SNR (MAPA 5.2/5.6) |
 
 ## Limitaciones conocidas (es un prototipo)
 
 - **El merge es después del demosaico**, sobre RGB lineal de `CIRAWFilter`, no sobre el Bayer como en GCam. Es más simple, pero pierde algo de resolución y super-resolución.
 - **El modelo de ruido es el de un sensor Pixel** (modelo "C" de GCam). Hay que calibrar el del iPhone: fotos RAW de un gris uniforme a varios ISO, y ajustar `k_s`, `o_s`, `k_r2` y `k_r` en `Tuning.swift`. Mientras tanto, el denoise y el rechazo del merge pueden quedar flojos o pasados según el ISO.
-- **El tone mapping es global** (Reinhard). El aspecto típico de HDR+ viene de un tone mapping local (exposure fusion); es el próximo paso grande.
+- **Astro no tiene todavía el segmentador de cielo**: el modelo TFLite de GCam va en el pack local, y oscurecer y limpiar el cielo es el paso siguiente.
+- **Retrato sin profundidad:** solo desenfoca cuando detecta una persona.
 - **No hay ZSL:** la ráfaga empieza al disparar, así que la latencia de captura es mayor que en un Pixel.
 - **Memoria:** a 12 MP usa entre ~500 y 600 MB durante el proceso. Con 48 MP no entra; dejar la cámara en 12 MP.
 - **No se compiló todavía:** se escribió en Windows, sin Xcode. Al primer build pueden aparecer errores menores de API o tipos.
