@@ -132,6 +132,8 @@ struct GCamXMLConfig {
         if let v = look.lutIntensity { t.lutIntensity = v }
         if let v = look.vibrance { t.vibranceBoost += v }
         if let v = look.vignette { t.vignette = v }
+        if let v = look.satShadows { t.satShadowsGCam = v }
+        if let v = look.satHighlights { t.satHighlightsGCam = v }
         return look.count
     }
 
@@ -178,7 +180,7 @@ struct GCamXMLConfig {
 
     /// Opciones que se aplican a la app (no al procesado de cada foto).
     static func isAppKey(_ k: String) -> Bool {
-        if prefKeys.contains(k) || k.hasPrefix("icam_") || k.hasPrefix("pref_show_button_")
+        if prefKeys.contains(k) || mgc61Keys.contains(k) || k.hasPrefix("icam_") || k.hasPrefix("pref_show_button_")
             || k.hasPrefix("pref_noise_modeler_manual_") { return true }
         if LMCButton.allCases.contains(where: { $0.prefKey == k }) { return true }
         return [
@@ -214,6 +216,7 @@ struct GCamXMLConfig {
             s.aspect = a == 2 ? .wide : (a == 3 ? .square : .full)
         }
         applyProcessingPrefs(to: &t)
+        applyMGC61Prefs(to: &t)
         applyOutputPrefs(to: &s, tuning: &t)
     }
 
@@ -281,11 +284,14 @@ struct XMLLook {
     var vibrance: Float?
     /// Viñeta 0…1 (modo Leica).
     var vignette: Float?
+    /// Saturación de sombras y luces de GCam (ColorSatAdj), absoluta.
+    var satShadows: Float?
+    var satHighlights: Float?
 
     var count: Int {
         let scalars: [Float?] = [saturation, sharpen, lumaDenoise, chromaDenoise, spatialDenoise, mergeRobustness,
                                  contrast, clarity, shadows, highlights, blackOffset, whiteScale, dehaze, exposureGain,
-                                 lutIntensity, vibrance, vignette]
+                                 lutIntensity, vibrance, vignette, satShadows, satHighlights]
         return scalars.compactMap { $0 }.count + (gains != nil ? 1 : 0) + (hueSat != nil ? 1 : 0)
             + (hueShift != nil ? 1 : 0) + (curve != nil ? 1 : 0) + (lut != nil ? 1 : 0)
     }
@@ -464,6 +470,7 @@ struct XMLBuilder {
     enum Field: Hashable {
         case saturation, sharpen, luma, chroma, spatial, merge, contrast, clarity
         case shadows, highlights, white, exposure, black, dehaze, vibrance, vignette, lutIntensity
+        case satShadows, satHighlights
         case gain(Int), hueSat(Int), hueShift(Int)
 
         var label: String {
@@ -485,6 +492,8 @@ struct XMLBuilder {
             case .vibrance: return "Vibrance"
             case .vignette: return "Viñeta"
             case .lutIntensity: return "Intensidad de LUT"
+            case .satShadows: return "Saturación de sombras"
+            case .satHighlights: return "Saturación de luces"
             case .gain: return "Balance R/G/B"
             case .hueSat: return "Saturación por color"
             case .hueShift: return "Tono por color"
@@ -615,6 +624,8 @@ struct XMLBuilder {
                 case .vibrance: look.vibrance = min(max(v, -1), 1)
                 case .vignette: look.vignette = min(max(v, 0), 0.8)
                 case .lutIntensity: look.lutIntensity = min(max(v, 0), 1)
+                case .satShadows: look.satShadows = min(max(v, 0), 2.5)
+                case .satHighlights: look.satHighlights = min(max(v, 0), 2.5)
                 case .gain(let c):
                     var g = look.gains ?? SIMD3<Float>(1, 1, 1)
                     g[c] = min(max(v, 0.5), 2)
@@ -703,6 +714,7 @@ enum XMLAdapters {
         case .classic: break
         }
         generic(v, &b, &used)
+        mgc61(v, &b, &used)
         classic(v, &b, &used)
         // Lo que queda: opciones de la app.
         for (k, val) in v where !used.contains(k) {
@@ -1183,10 +1195,6 @@ enum XMLAdapters {
             if let x = raw("whites") { b.add(lens, .white, 1 + x * 0.004) }
             if let x = raw("pdarks") { b.add(lens, .shadows, 0.75 + x / 1000) }
             if let x = raw("pwhites") { b.add(lens, .highlights, 0.75 + x / 1000) }
-        }
-        for lens in [GCamXMLConfig.Lens.main, .wide, .tele, .mp48, .front] {
-            if let x = take("shadow\(lens.toneSuffix)_key"), x > 0 { b.add(lens, .shadows, x / 16) }
-            if let x = take("highlight\(lens.toneSuffix)_key"), x > 0 { b.add(lens, .highlights, x / 10) }
         }
     }
 }

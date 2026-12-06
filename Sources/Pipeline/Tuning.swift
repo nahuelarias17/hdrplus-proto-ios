@@ -156,6 +156,10 @@ struct Tuning {
     var vibranceBoost: Float = 0
     /// Viñeta 0…1 (modo Leica).
     var vignette: Float = 0
+    /// Saturación de sombras y luces de la config (ColorSatAdj de GCam,
+    /// absoluta). nil = la del estilo.
+    var satShadowsGCam: Float?
+    var satHighlightsGCam: Float?
     /// Botón AWB de LMC (ShotParams.recompute_wb_on_base_frame): el balance de
     /// blancos se vuelve a medir sobre la foto fusionada.
     var recomputeWB = false
@@ -235,13 +239,15 @@ extension Tuning {
     func lookStyle(for kind: ShotKind) -> LookStyle {
         let k = lookSaturation, c = lookClarity
         func sat(_ v: Float) -> Float { 1 + (v - 1) * k }
+        // La config manda sobre el estilo de foto; noche y astro se escalan igual.
+        let sh = satShadowsGCam.map { $0 / 1.32 } ?? 1, hi = satHighlightsGCam.map { $0 / 1.18 } ?? 1
         switch kind {
         case .normal, .longExposure, .highRes:
-            return LookStyle(satShadows: sat(1.32), satHighlights: sat(1.18), vibrance: 0.55, clarity: 0.40 * c)
+            return LookStyle(satShadows: sat(1.32 * sh), satHighlights: sat(1.18 * hi), vibrance: 0.55, clarity: 0.40 * c)
         case .night:
-            return LookStyle(satShadows: sat(1.15), satHighlights: sat(1.15), vibrance: 0.5, clarity: 0.25 * c)
+            return LookStyle(satShadows: sat(1.15 * sh), satHighlights: sat(1.15 * hi), vibrance: 0.5, clarity: 0.25 * c)
         case .astro:
-            return LookStyle(satShadows: sat(1.05), satHighlights: sat(1.15), vibrance: 0.4, clarity: 0.15 * c)
+            return LookStyle(satShadows: sat(1.05 * sh), satHighlights: sat(1.15 * hi), vibrance: 0.4, clarity: 0.15 * c)
         }
     }
 }
