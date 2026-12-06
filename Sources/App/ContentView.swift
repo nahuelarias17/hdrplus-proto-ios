@@ -254,9 +254,13 @@ final class AppModel: ObservableObject {
     func tapped(devicePoint: CGPoint, viewPoint: CGPoint) {
         // Solo dentro del visor: la barra de arriba (configuración, chips) y los
         // controles de abajo (zoom, modos, disparador) no enfocan.
-        let h = UIScreen.main.bounds.height
-        guard viewPoint.y > 110, viewPoint.y < h - 280 else { return }
-        focusPoint = viewPoint
+        // El visor está agrandado desde el centro por el zoom digital: el toque
+        // llega en coordenadas de la vista sin escalar; el aro va donde está el dedo.
+        let b = UIScreen.main.bounds
+        let s = previewScale
+        let screen = CGPoint(x: b.midX + (viewPoint.x - b.midX) * s, y: b.midY + (viewPoint.y - b.midY) * s)
+        guard screen.y > 110, screen.y < b.height - 280 else { return }
+        focusPoint = screen
         scheduleFocusHide()
         exposureBias = 0
         manualFocusOn = false
