@@ -44,6 +44,10 @@ final class CameraController: NSObject, ObservableObject {
     /// Botón HDRnet de LMC: HDR en vivo del visor.
     private var previewHDR = false
     private var lastFollow = CGPoint(x: -1, y: -1)
+    /// Silenciar el obturador (iOS 18, donde la ley lo permite).
+    var muteShutter = false
+    /// Zoom de audio activo en el video actual.
+    private var audioZoomOn = false
 
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
@@ -196,6 +200,94 @@ final class CameraController: NSObject, ObservableObject {
         case .frames, .stitch: configureFrames(newMode, video)
         }
         applyPreviewHDR()
+    }
+
+    // MARK: - Obturador silencioso
+
+    private func applyShutterSound(_ s: AVCapturePhotoSettings) {
+        if #available(iOS 18.0, *), photoOutput.isShutterSoundSuppressionSupported {
+            s.isShutterSoundSuppressionEnabled = muteShutter
+        }
+    }
+
+    /// Si este iPhone (y su región) deja silenciar el obturador.
+    var canMuteShutter: Bool {
+        if #available(iOS 18.0, *) { return photoOutput.isShutterSoundSuppressionSupported }
+        return false
+    }
+
+    // MARK: - Audio del video (micrófono, estéreo, zoom de audio)
+
+    private func configureAudio(_ vs: VideoSettings) {
+        var manual = vs.mic != .auto || vs.audioMode == .directional
+        var stereoDone = false
+        if #available(iOS 18.0, *), let a = audioInput {
+            let want: AVCaptureMultichannelAudioMode = vs.audioMode == .stereo ? .stereo : .none
+            if a.isMultichannelAudioModeSupported(want) {
+                a.multichannelAudioMode = want
+                stereoDone = want == .stereo
+            }
+            if a.isWindNoiseRemovalSupported { a.isWindNoiseRemovalEnabled = vs.windReduction }
+        }
+        if vs.audioMode == .stereo && !stereoDone { manual = true }
+        audioZoomOn = vs.audioMode == .directional
+        session.automaticallyConfiguresApplicationAudioSession = !manual
+        guard manual else { return }
+        let s = AVAudioSession.sharedInstance()
+        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+        if vs.mic == .external { options.insert(.allowBluetooth) }   // micrófonos Bluetooth (HFP)
+        do {
+            try s.setCategory(.playAndRecord, mode: .videoRecording, options: options)
+            try s.setActive(true)
+        } catch {
+            session.automaticallyConfiguresApplicationAudioSession = true
+            return
+        }
+        let inputs = s.availableInputs ?? []
+        let builtIn = inputs.first { $0.portType == .builtInMic }
+        let externalTypes: [AVAudioSession.Port] = [.usbAudio, .headsetMic, .bluetoothHFP, .lineIn, .carAudio]
+        let external = inputs.first { externalTypes.contains($0.portType) }
+        switch vs.mic {
+        case .builtIn:
+            try? s.setPreferredInput(builtIn)
+        case .external:
+            if let external {
+                try? s.setPreferredInput(external)
+                publishAudio("Micrófono: \(external.portName)")
+            } else {
+                try? s.setPreferredInput(builtIn)
+                publishAudio("No hay micrófono externo conectado: se usa el del iPhone")
+            }
+        case .auto:
+            try? s.setPreferredInput(nil)
+        }
+        // Estéreo o direccional: fuente y patrón polar de los micrófonos del iPhone.
+        guard vs.audioMode != .standard, !stereoDone, let mic = builtIn,
+              s.currentRoute.inputs.contains(where: { $0.portType == .builtInMic }) else { return }
+        let pattern: AVAudioSession.PolarPattern = vs.audioMode == .stereo ? .stereo : .cardioid
+        let side: AVAudioSession.Orientation = useFront ? .front : .back
+        let sources = mic.dataSources ?? []
+        let source = sources.first { $0.orientation == side && ($0.supportedPolarPatterns ?? []).contains(pattern) }
+            ?? sources.first { ($0.supportedPolarPatterns ?? []).contains(pattern) }
+        if let source {
+            try? source.setPreferredPolarPattern(pattern)
+            try? mic.setPreferredDataSource(source)
+        }
+        if pattern == .stereo { try? s.setPreferredInputOrientation(.portrait) }
+        if pattern == .cardioid { setAudioZoom(1) }
+    }
+
+    private func publishAudio(_ text: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.status = text }
+    }
+
+    /// Zoom de audio: la ganancia del micrófono sigue al zoom (1× → 4×).
+    func setAudioZoom(_ z: CGFloat) {
+        guard audioZoomOn else { return }
+        let s = AVAudioSession.sharedInstance()
+        guard s.isInputGainSettable else { return }
+        let g = Float(min(max(0.45 + 0.2 * log2(max(z, 1)), 0.45), 1))
+        try? s.setInputGain(g)
     }
 
     // MARK: - Botones rápidos (TF, HDRnet)
@@ -404,12 +496,31 @@ final class CameraController: NSObject, ObservableObject {
         detachAll(keepAudio: true)
         use(mainCamera)
         attachAudio()
+        configureAudio(vs)
         if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
         session.sessionPreset = .inputPriority
         let chosen = applyVideoFormat(vs, connection: { self.movieOutput.connection(with: .video) })
-        if let c = movieOutput.connection(with: .video), vs.hevc,
-           movieOutput.availableVideoCodecTypes.contains(.hevc) {
-            movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: c)
+        if let c = movieOutput.connection(with: .video) {
+            // Códec y bitrate elegido (LMC pref_bitrate_key).
+            let codec: AVVideoCodecType = vs.hevc && movieOutput.availableVideoCodecTypes.contains(.hevc) ? .hevc : .h264
+            var out: [String: Any] = [AVVideoCodecKey: codec]
+            if vs.bitrate > 0 {
+                out[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: vs.bitrate * 1_000_000]
+            }
+            var err: NSError?
+            if !HPTryObjC({ self.movieOutput.setOutputSettings(out, for: c) }, &err) {
+                _ = HPTryObjC({ self.movieOutput.setOutputSettings([AVVideoCodecKey: codec], for: c) }, &err)
+            }
+        }
+        if let a = movieOutput.connection(with: .audio) {
+            // Estéreo: AAC de 2 canales a 48 kHz y 256 kbps.
+            let keys = movieOutput.supportedOutputSettingsKeys(for: a)
+            if vs.audioMode == .stereo, keys.contains(AVNumberOfChannelsKey) {
+                let audio: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 2,
+                                            AVSampleRateKey: 48_000, AVEncoderBitRateKey: 256_000]
+                var err: NSError?
+                _ = HPTryObjC({ self.movieOutput.setOutputSettings(audio, for: a) }, &err)
+            }
         }
         session.commitConfiguration()
         if let dev = device { setZoom(dev, vs.stabilization.zoom) }
@@ -443,7 +554,7 @@ final class CameraController: NSObject, ObservableObject {
         let withAudio = m == .nightVideo || m == .magicZoom
         detachAll(keepAudio: withAudio)
         use(m.pipeline == .stitch ? wide : mainCamera)
-        if withAudio { attachAudio() }
+        if withAudio { attachAudio(); configureAudio(vs) }
         if m == .magicZoom, let dev = device {
             if pickVideoFormat(dev, vs) == nil { vs.resolution = .hd1080 }
             if pickVideoFormat(dev, vs) == nil { vs.fps = 30; vs.resolution = .uhd4k }
@@ -483,6 +594,18 @@ final class CameraController: NSObject, ObservableObject {
     private func applyVideoFormat(_ vs: VideoSettings,
                                   connection: () -> AVCaptureConnection?) -> AVCaptureVideoStabilizationMode {
         guard let dev = device else { return .off }
+        // Como los fps por lente de LMC (pref_4k_60fps, pref_60_fps_*): si esta
+        // lente no da la resolución a esos fps, primero se bajan los fps y después
+        // la resolución.
+        var vs = vs
+        if pickVideoFormat(dev, vs) == nil {
+            let wanted = vs
+            for f in [60, 30, 24] where f < wanted.fps {
+                vs.fps = f
+                if pickVideoFormat(dev, vs) != nil { break }
+            }
+            if pickVideoFormat(dev, vs) == nil { vs = wanted; vs.resolution = .hd1080 }
+        }
         if let format = pickVideoFormat(dev, vs), (try? dev.lockForConfiguration()) != nil {
             dev.activeFormat = format
             let fps = Int32(vs.fps)
@@ -736,6 +859,7 @@ final class CameraController: NSObject, ObservableObject {
     /// Llama a capturePhoto atrapando las excepciones de AVFoundation.
     private func safeCapture(_ s: AVCapturePhotoSettings, _ d: AVCapturePhotoCaptureDelegate,
                              onError: (Error) -> Void) {
+        applyShutterSound(s)
         var err: NSError?
         if !HPTryObjC({ self.photoOutput.capturePhoto(with: s, delegate: d) }, &err) {
             onError(err ?? CameraError.notReady)
@@ -784,6 +908,7 @@ final class CameraController: NSObject, ObservableObject {
                 completion(photo?.fileDataRepresentation())
             }
             self.singleDelegate = d
+            self.applyShutterSound(s)
             self.photoOutput.capturePhoto(with: s, delegate: d)
         }
     }

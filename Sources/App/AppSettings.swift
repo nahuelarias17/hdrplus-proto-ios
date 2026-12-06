@@ -40,6 +40,12 @@ struct AppSettings: Codable, Equatable {
     var look: LookPrefs?
     /// Botones rápidos estilo LMC (opcional para no perder lo guardado antes).
     var lmc: LMCButtons?
+    /// Obturador silencioso (opcional para no perder lo guardado antes).
+    var muteShutter: Bool?
+    var shutterMuted: Bool {
+        get { muteShutter ?? false }
+        set { muteShutter = newValue }
+    }
     var buttons: LMCButtons {
         get { lmc ?? LMCButtons() }
         set { lmc = newValue }

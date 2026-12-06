@@ -145,6 +145,7 @@ final class AppModel: ObservableObject {
         }
         if settings.saveLocation { location.start() }
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
+        camera.muteShutter = settings.shutterMuted
         camera.start(mode: mode, video: settings.video)
         applyButtonEffects()
         updateLivePortrait()
@@ -157,6 +158,7 @@ final class AppModel: ObservableObject {
 
     private func settingsChanged(from old: AppSettings) {
         settings.save()
+        camera.muteShutter = settings.shutterMuted
         if settings.saveLocation != old.saveLocation {
             if settings.saveLocation { location.start() } else { location.stop() }
         }
@@ -416,6 +418,7 @@ final class AppModel: ObservableObject {
         zoom = z
         livePortrait.update(zoom: camera.residualZoom(z, mode: mode))
         camera.setZoomFactor(z)
+        camera.setAudioZoom(z)
         if ended { pinchBase = z }
     }
 
@@ -430,6 +433,7 @@ final class AppModel: ObservableObject {
         zoom = z
         pinchBase = z
         camera.setZoomFactor(z)
+        camera.setAudioZoom(z)
         if isOn(.exp) && xmlLens != lensBefore { exposureBias = autoEV }
     }
 
@@ -611,6 +615,7 @@ final class AppModel: ObservableObject {
         let m = recordingMode
         let fps = settings.video.slowMotionFps
         let loc = settings.saveLocation ? location.last : nil
+        let aspect = settings.video.aspect, hevc = settings.video.hevc
         camera.toggleRecording { [weak self] result in
             switch result {
             case .failure(let e):
@@ -618,16 +623,31 @@ final class AppModel: ObservableObject {
             case .success(let url):
                 let factor: Double? = m == .slowMotion ? Double(fps) / 30 : (m == .cinematicPan ? 2 : nil)
                 guard let factor else {
-                    Self.saveVideo(url, location: loc, model: self)
+                    Self.finishVideo(url, aspect: aspect, hevc: hevc, location: loc, model: self)
                     return
                 }
                 Task { @MainActor in self?.message = "Procesando a \(m == .slowMotion ? "\(fps / 30)×" : "½") velocidad…" }
                 VideoRetimer.slowDown(url, factor: factor) { r in
                     switch r {
-                    case .success(let out): Self.saveVideo(out, location: loc, model: self)
+                    case .success(let out): Self.finishVideo(out, aspect: aspect, hevc: hevc, location: loc, model: self)
                     case .failure(let e): Task { @MainActor in self?.message = e.localizedDescription }
                     }
                 }
+            }
+        }
+    }
+
+    /// Recorta al formato elegido (si no es 16:9) y guarda. Si el recorte falla
+    /// se guarda el original, para no perder la toma.
+    nonisolated private static func finishVideo(_ url: URL, aspect: VideoAspect, hevc: Bool,
+                                                location: CLLocation?, model: AppModel?) {
+        guard let ratio = aspect.ratio else { saveVideo(url, location: location, model: model); return }
+        Task { @MainActor in model?.message = "Pasando a \(aspect.rawValue)…" }
+        VideoCropper.crop(url, ratio: ratio, hevc: hevc) { r in
+            switch r {
+            case .success(let out): saveVideo(out, location: location, model: model)
+            case .failure:
+                saveVideo(url, location: location, model: model)
             }
         }
     }
@@ -658,12 +678,13 @@ final class AppModel: ObservableObject {
             }
             message = "Guardando…"
             let loc = settings.saveLocation ? location.last : nil
+            let aspect = settings.video.aspect, hevc = settings.video.hevc
             rec.stop { [weak self] url in
                 guard let url else {
                     Task { @MainActor in self?.message = "No se grabó ningún cuadro" }
                     return
                 }
-                Self.saveVideo(url, location: loc, model: self)
+                Self.finishVideo(url, aspect: aspect, hevc: hevc, location: loc, model: self)
             }
             return
         }
@@ -702,7 +723,8 @@ final class AppModel: ObservableObject {
         default:
             kind = .night
         }
-        let rec = FrameModeRecorder(kind: kind, metal: pipeline.metal, tuning: tuning, hevc: settings.video.hevc)
+        let rec = FrameModeRecorder(kind: kind, metal: pipeline.metal, tuning: tuning, hevc: settings.video.hevc,
+                                    bitrate: settings.video.bitrate, stereo: settings.video.audioMode == .stereo)
         if case .magicZoom(_, let flip) = kind {
             let sink = dollySink
             rec.onOutput = { pb, t in sink.show(pb, at: t) }
@@ -1320,6 +1342,12 @@ struct SettingsView: View {
                     Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
                     Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
+                    Toggle("Obturador silencioso", isOn: $model.settings.shutterMuted)
+                        .disabled(!model.camera.canMuteShutter)
+                    if !model.camera.canMuteShutter {
+                        Text("Este iPhone o su región no permiten silenciar el obturador (hace falta iOS 18; en Japón y Corea es obligatorio).")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
                 }
                 Section {
                     ForEach(LMCButton.allCases) { b in
@@ -1397,6 +1425,16 @@ struct SettingsView: View {
                         Text("24").tag(24); Text("30").tag(30); Text("60").tag(60)
                     }
                     Toggle("HEVC (H.265)", isOn: $model.settings.video.hevc)
+                    Picker("Bitrate", selection: $model.settings.video.bitrate) {
+                        ForEach(VideoSettings.bitrateSteps, id: \.self) { Text($0 == 0 ? "Automático" : "\($0) Mbps").tag($0) }
+                    }
+                    Picker("Formato", selection: $model.settings.video.aspect) {
+                        ForEach(VideoAspect.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    if model.settings.video.aspect != .native {
+                        Text("Se graba en 16:9 y al guardar se recorta al centro.")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
                     Picker("Cámara lenta", selection: $model.settings.video.slowMotionFps) {
                         Text("120 fps (¼)").tag(120); Text("240 fps (⅛)").tag(240)
                     }
@@ -1407,6 +1445,22 @@ struct SettingsView: View {
                     slider("Video nocturno: ganancia", $model.tuning.nightVideoGain, 1...4, "×%.1f")
                 } header: {
                     Text("Video")
+                }
+                Section {
+                    Picker("Micrófono", selection: $model.settings.video.mic) {
+                        ForEach(MicInput.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Picker("Sonido", selection: $model.settings.video.audioMode) {
+                        ForEach(AudioMode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Text(model.settings.video.audioMode.detail).font(.caption).foregroundColor(.secondary)
+                    if #available(iOS 18.0, *) {
+                        Toggle("Reducir ruido de viento", isOn: $model.settings.video.windReduction)
+                    }
+                } header: {
+                    Text("Audio del video")
+                } footer: {
+                    Text("Externo: USB-C, auriculares con micrófono o Bluetooth. Si no hay ninguno conectado se usa el del iPhone. Con un micrófono externo el sonido es el que da ese micrófono.")
                 }
                 Section {
                     Text(model.packSummary).font(.caption)

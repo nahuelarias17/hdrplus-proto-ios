@@ -40,6 +40,52 @@ enum VideoRetimer {
     }
 }
 
+/// Formato del video (16:9 → 4:3, 1:1 o 2,39:1): recorte centrado al guardar,
+/// respetando la orientación de la toma.
+enum VideoCropper {
+    static func crop(_ url: URL, ratio: CGFloat, hevc: Bool, completion: @escaping (Result<URL, Error>) -> Void) {
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .video).first else { completion(.success(url)); return }
+        let t = track.preferredTransform
+        let shown = CGRect(origin: .zero, size: track.naturalSize).applying(t)
+        let w = abs(shown.width), h = abs(shown.height)
+        let long = max(w, h), short = min(w, h)
+        var newLong = long, newShort = short
+        if long / short > ratio { newLong = short * ratio } else { newShort = long / ratio }
+        func even(_ v: CGFloat) -> CGFloat { CGFloat(Int(v) / 2 * 2) }
+        let cw = even(w >= h ? newLong : newShort), ch = even(w >= h ? newShort : newLong)
+        let x = (w - cw) / 2, y = (h - ch) / 2
+        let comp = AVMutableVideoComposition()
+        comp.renderSize = CGSize(width: cw, height: ch)
+        let fps = max(track.nominalFrameRate.rounded(), 1)
+        comp.frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        let ins = AVMutableVideoCompositionInstruction()
+        ins.timeRange = CMTimeRange(start: .zero, duration: asset.duration)
+        let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+        layer.setTransform(t.concatenating(CGAffineTransform(translationX: -shown.minX - x, y: -shown.minY - y)),
+                           at: .zero)
+        ins.layerInstructions = [layer]
+        comp.instructions = [ins]
+        let out = url.deletingLastPathComponent().appendingPathComponent("formato-\(UUID().uuidString).mov")
+        guard let export = AVAssetExportSession(asset: asset, presetName: hevc ? AVAssetExportPresetHEVCHighestQuality
+                                                : AVAssetExportPresetHighestQuality) else {
+            completion(.failure(CameraError.recording("no se pudo recortar")))
+            return
+        }
+        export.outputURL = out
+        export.outputFileType = .mov
+        export.videoComposition = comp
+        export.exportAsynchronously {
+            if export.status == .completed {
+                try? FileManager.default.removeItem(at: url)
+                completion(.success(out))
+            } else {
+                completion(.failure(export.error ?? CameraError.recording("recorte fallido")))
+            }
+        }
+    }
+}
+
 /// Escritor de video cuadro a cuadro (timelapse y video nocturno).
 final class FrameRecorder {
     let url: URL
@@ -50,14 +96,16 @@ final class FrameRecorder {
     private var started = false
     private var startTime = CMTime.zero
 
-    init(width: Int, height: Int, hevc: Bool, withAudio: Bool) throws {
+    init(width: Int, height: Int, hevc: Bool, withAudio: Bool, bitrate: Int = 0, stereo: Bool = false) throws {
         url = FileManager.default.temporaryDirectory.appendingPathComponent("frames-\(UUID().uuidString).mov")
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        var video: [String: Any] = [
             AVVideoCodecKey: hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-        ])
+        ]
+        if bitrate > 0 { video[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: bitrate * 1_000_000] }
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: video)
         input.expectsMediaDataInRealTime = true
         adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -68,8 +116,8 @@ final class FrameRecorder {
         writer.add(input)
         if withAudio {
             let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 1,
-                AVSampleRateKey: 44_100, AVEncoderBitRateKey: 96_000,
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: stereo ? 2 : 1,
+                AVSampleRateKey: stereo ? 48_000 : 44_100, AVEncoderBitRateKey: stereo ? 256_000 : 96_000,
             ])
             a.expectsMediaDataInRealTime = true
             if writer.canAdd(a) { writer.add(a); audio = a } else { audio = nil }
@@ -146,6 +194,8 @@ final class FrameModeRecorder {
     private let metal: MetalContext
     private let tuning: Tuning
     private let hevc: Bool
+    private let bitrate: Int
+    private let stereo: Bool
     private var recorder: FrameRecorder?
     private var cache: CVMetalTextureCache?
     private var history: [MTLTexture] = []
@@ -154,11 +204,13 @@ final class FrameModeRecorder {
     private let lock = NSLock()
     private var stopping = false
 
-    init(kind: Kind, metal: MetalContext, tuning: Tuning, hevc: Bool) {
+    init(kind: Kind, metal: MetalContext, tuning: Tuning, hevc: Bool, bitrate: Int = 0, stereo: Bool = false) {
         self.kind = kind
         self.metal = metal
         self.tuning = tuning
         self.hevc = hevc
+        self.bitrate = bitrate
+        self.stereo = stereo
         CVMetalTextureCacheCreate(nil, nil, metal.device, nil, &cache)
     }
 
@@ -170,7 +222,8 @@ final class FrameModeRecorder {
         var outW = w, outH = h
         if case .magicZoom = kind, max(w, h) > 2000 { outW = w / 2; outH = h / 2 }   // 4K → 1080p
         if recorder == nil {
-            recorder = try? FrameRecorder(width: outW, height: outH, hevc: hevc, withAudio: withAudio)
+            recorder = try? FrameRecorder(width: outW, height: outH, hevc: hevc, withAudio: withAudio,
+                                          bitrate: bitrate, stereo: stereo)
         }
         guard let recorder else { return }
         frameIndex += 1

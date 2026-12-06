@@ -134,6 +134,76 @@ struct VideoSettings: Equatable, Codable {
     var hevc = true
     var slowMotionFps: Int = 240
     var timelapseSpeed: TimelapseSpeed = .x10
+    /// Mbps (0 = el de iOS). La tabla es la de LMC 8.4 (IsoTime.getBitrate).
+    var bitrate = 0
+    var aspect: VideoAspect = .native
+    var audioMode: AudioMode = .standard
+    var mic: MicInput = .auto
+    /// Reducción de ruido de viento (iOS 18).
+    var windReduction = true
+
+    static let bitrateSteps = [0, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 120]
+}
+
+extension VideoSettings {
+    /// Tolerante: lo guardado por versiones anteriores sigue cargando.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        resolution = (try? c.decodeIfPresent(VideoResolution.self, forKey: .resolution)) ?? resolution
+        fps = (try? c.decodeIfPresent(Int.self, forKey: .fps)) ?? fps
+        stabilization = (try? c.decodeIfPresent(VideoStabilization.self, forKey: .stabilization)) ?? stabilization
+        hevc = (try? c.decodeIfPresent(Bool.self, forKey: .hevc)) ?? hevc
+        slowMotionFps = (try? c.decodeIfPresent(Int.self, forKey: .slowMotionFps)) ?? slowMotionFps
+        timelapseSpeed = (try? c.decodeIfPresent(TimelapseSpeed.self, forKey: .timelapseSpeed)) ?? timelapseSpeed
+        bitrate = (try? c.decodeIfPresent(Int.self, forKey: .bitrate)) ?? bitrate
+        aspect = (try? c.decodeIfPresent(VideoAspect.self, forKey: .aspect)) ?? aspect
+        audioMode = (try? c.decodeIfPresent(AudioMode.self, forKey: .audioMode)) ?? audioMode
+        mic = (try? c.decodeIfPresent(MicInput.self, forKey: .mic)) ?? mic
+        windReduction = (try? c.decodeIfPresent(Bool.self, forKey: .windReduction)) ?? windReduction
+    }
+}
+
+/// Formato del video (pref_video_aspect_ratio de LMC): recorte al guardar.
+enum VideoAspect: String, CaseIterable, Identifiable, Codable {
+    case native = "16:9"
+    case fourThree = "4:3"
+    case square = "1:1"
+    case cinema = "2,39:1 (cine)"
+    var id: String { rawValue }
+    /// Lado largo / lado corto (nil = sin recorte).
+    var ratio: CGFloat? {
+        switch self {
+        case .native: return nil
+        case .fourThree: return 4.0 / 3.0
+        case .square: return 1
+        case .cinema: return 2.39
+        }
+    }
+}
+
+/// Sonido del video: estándar, estéreo (pref_imax_audio_enabled) o zoom de audio
+/// (pref_audio_zoom_key): micrófono direccional hacia la cámara activa que gana
+/// sensibilidad al acercar.
+enum AudioMode: String, CaseIterable, Identifiable, Codable {
+    case standard = "Estándar"
+    case stereo = "Estéreo"
+    case directional = "Zoom de audio"
+    var id: String { rawValue }
+    var detail: String {
+        switch self {
+        case .standard: return "Mono, como lo configura iOS."
+        case .stereo: return "Dos canales con los micrófonos del iPhone (AAC 48 kHz)."
+        case .directional: return "Micrófono cardioide apuntando a donde mira la cámara; al hacer zoom sube la ganancia y el sonido se acerca."
+        }
+    }
+}
+
+enum MicInput: String, CaseIterable, Identifiable, Codable {
+    case auto = "Automático"
+    case builtIn = "Del iPhone"
+    case external = "Externo (USB, cable o Bluetooth)"
+    var id: String { rawValue }
 }
 
 /// Duración total de la toma astro (GCam: hasta 4 min en trípode).
