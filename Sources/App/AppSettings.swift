@@ -34,6 +34,16 @@ struct AppSettings: Codable, Equatable {
     var video = VideoSettings()
     /// Config XML de GCam activa (nombre del archivo en Documents/xml_configs).
     var xmlConfig: String?
+    /// Ajustes de imagen elegidos por el usuario (se guardan entre sesiones).
+    var look: LookPrefs?
+
+    struct LookPrefs: Codable, Equatable {
+        var portraitBlur: Float
+        var portraitMinBlur: Float
+        var saturation: Float
+        var clarity: Float
+        var sharpen: Float
+    }
 
     private static let key = "app.settings.v1"
 

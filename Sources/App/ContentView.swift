@@ -17,7 +17,13 @@ final class AppModel: ObservableObject {
     @Published var lastImage: UIImage?
     @Published var report = ""
     @Published var tuning = Tuning() {
-        didSet { motion.threshold = tuning.tripodSpeedRadPerSec }
+        didSet {
+            motion.threshold = tuning.tripodSpeedRadPerSec
+            let look = AppSettings.LookPrefs(portraitBlur: tuning.portraitBlur, portraitMinBlur: tuning.portraitMinBlur,
+                                             saturation: tuning.lookSaturation, clarity: tuning.lookClarity,
+                                             sharpen: tuning.sharpenGlobalScale)
+            if settings.look != look { settings.look = look }
+        }
     }
     @Published var settings = AppSettings.load() {
         didSet { settingsChanged(from: oldValue) }
@@ -82,6 +88,15 @@ final class AppModel: ObservableObject {
         motion.$roll.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.roll = $0 }.store(in: &subscriptions)
         motion.threshold = tuning.tripodSpeedRadPerSec
+        if let l = settings.look {
+            var t = tuning
+            t.portraitBlur = l.portraitBlur
+            t.portraitMinBlur = l.portraitMinBlur
+            t.lookSaturation = l.saturation
+            t.lookClarity = l.clarity
+            t.sharpenGlobalScale = l.sharpen
+            tuning = t
+        }
         motion.start()
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         if let name = settings.xmlConfig { xmlConfig = GCamXMLStore.load(name) }
@@ -535,6 +550,7 @@ struct ContentView: View {
     @StateObject private var model = AppModel()
     @State private var showSettings = false
     @State private var showMore = false
+    @State private var showLook = false
 
     private var previewAspect: CGFloat { model.mode.pipeline == .raw ? 3.0 / 4.0 : 9.0 / 16.0 }
 
@@ -585,6 +601,7 @@ struct ContentView: View {
                 topBar
                 Spacer()
                 sideControls
+                if showLook && model.mode.isPhoto && !model.isRecording { lookPanel }
                 messages
                 zoomBar
                 modePicker
@@ -637,6 +654,13 @@ struct ContentView: View {
                     Button { cycleAspect() } label: { Text(model.settings.aspect.rawValue).chip() }
                 }
                 Button { cycleGrid() } label: { Image(systemName: "grid").chip(highlight: model.settings.grid != .none) }
+                if model.mode.isPhoto {
+                    Button { withAnimation(.easeOut(duration: 0.2)) { showLook.toggle() } } label: {
+                        Label(model.mode == .portrait ? String(format: "f/%.1f", fNumber) : "Ajustes",
+                              systemImage: model.mode == .portrait ? "camera.aperture" : "slider.horizontal.3")
+                            .chip(highlight: showLook)
+                    }
+                }
                 if model.mode == .video || model.mode == .slowMotion || model.mode == .cinematicPan {
                     Menu {
                         Picker("Estabilización", selection: $model.settings.video.stabilization) {
@@ -664,6 +688,52 @@ struct ContentView: View {
         }
         .padding(.horizontal)
         .padding(.top, 8)
+    }
+
+    // MARK: - Ajustes rápidos de imagen (como el panel de GCam)
+
+    /// Desenfoque mostrado como apertura: más chico = más desenfoque (f/1.4 ≈ el de GCam).
+    private var fNumber: Float { 0.0168 / max(model.tuning.portraitBlur, 0.001) }
+
+    private var lookPanel: some View {
+        VStack(spacing: 6) {
+            if model.mode == .portrait {
+                quickSlider("Desenfoque", Binding(get: { fNumber },
+                                                  set: { model.tuning.portraitBlur = 0.0168 / $0 }),
+                            0.6...8, "f/%.1f", reversed: true)
+                quickSlider("Fondo mínimo", $model.tuning.portraitMinBlur, 0...1, "%.0f%%", scale: 100)
+            }
+            quickSlider("Saturación", $model.tuning.lookSaturation, 0...2, "×%.2f")
+            quickSlider("Contraste local", $model.tuning.lookClarity, 0...2.5, "×%.2f")
+            quickSlider("Nitidez", $model.tuning.sharpenGlobalScale, 0...1.5, "×%.2f")
+            Button("Restablecer") {
+                let d = Tuning()
+                model.tuning.portraitBlur = d.portraitBlur
+                model.tuning.portraitMinBlur = d.portraitMinBlur
+                model.tuning.lookSaturation = d.lookSaturation
+                model.tuning.lookClarity = d.lookClarity
+                model.tuning.sharpenGlobalScale = d.sharpenGlobalScale
+            }
+            .font(.caption).foregroundColor(.yellow)
+        }
+        .padding(10)
+        .background(Color.black.opacity(0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal)
+        .transition(.opacity)
+    }
+
+    private func quickSlider(_ title: String, _ value: Binding<Float>, _ range: ClosedRange<Float>,
+                             _ format: String, scale: Float = 1, reversed: Bool = false) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.caption).foregroundColor(.white).frame(width: 104, alignment: .leading)
+            Slider(value: reversed ? Binding(get: { range.upperBound + range.lowerBound - value.wrappedValue },
+                                             set: { value.wrappedValue = range.upperBound + range.lowerBound - $0 })
+                                   : value, in: range)
+                .tint(.yellow)
+            Text(String(format: format, value.wrappedValue * scale))
+                .font(.caption.monospacedDigit()).foregroundColor(.white).frame(width: 52, alignment: .trailing)
+        }
     }
 
     private func cycleTimer() {
@@ -921,8 +991,9 @@ private extension View {
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
-    @State private var importing = false
-    @State private var importingXML = false
+    private enum ImportTarget { case pack, xml }
+    @State private var showImporter = false
+    @State private var importTarget = ImportTarget.pack
     @State private var xmlResult = ""
     @State private var importResult = ""
 
@@ -1011,7 +1082,7 @@ struct SettingsView: View {
                 }
                 Section {
                     Text(model.packSummary).font(.caption)
-                    Button("Importar archivos del pack…") { importing = true }
+                    Button("Importar archivos del pack…") { importTarget = .pack; showImporter = true }
                     if !importResult.isEmpty { Text(importResult).font(.caption).foregroundColor(.secondary) }
                     Text("También podés copiar la carpeta gcam_pack desde la PC con iTunes → Compartir archivos.")
                         .font(.caption2).foregroundColor(.secondary)
@@ -1031,7 +1102,7 @@ struct SettingsView: View {
                             Text(log).font(.caption2).foregroundColor(.secondary).lineLimit(8)
                         }
                     }
-                    Button("Importar XML…") { importingXML = true }
+                    Button("Importar XML…") { importTarget = .xml; showImporter = true }
                     if !xmlResult.isEmpty { Text(xmlResult).font(.caption).foregroundColor(.secondary) }
                     Text("Los XML de GCam (trCam, MGC, LibPatcher). Las opciones de la app se aplican al elegirlo; saturación, nitidez, denoise, contraste, sombras y luces se aplican en cada foto según la lente (principal, ultra gran angular, 48 MP, frontal).")
                         .font(.caption2).foregroundColor(.secondary)
@@ -1046,20 +1117,22 @@ struct SettingsView: View {
             }
             .navigationTitle("Configuración")
             .onAppear { model.refreshPack() }
-            .fileImporter(isPresented: Binding(get: { importing || importingXML },
-                                               set: { if !$0 { importing = false; importingXML = false } }),
+            .fileImporter(isPresented: $showImporter,
                           allowedContentTypes: [.item], allowsMultipleSelection: true) { r in
+                // El destino se fija al tocar el botón (antes, el cierre de la hoja lo
+                // borraba primero y el XML terminaba en el pack). Los .xml van siempre a configs.
                 if case .success(let urls) = r {
-                    if importingXML {
-                        xmlResult = model.importXML(urls)
-                    } else {
-                        let n = GCamPack.importFiles(urls)
+                    let xmls = urls.filter { $0.pathExtension.lowercased() == "xml" }
+                    let others = urls.filter { $0.pathExtension.lowercased() != "xml" }
+                    if importTarget == .xml || !xmls.isEmpty {
+                        xmlResult = model.importXML(importTarget == .xml ? urls : xmls)
+                    }
+                    if importTarget == .pack, !others.isEmpty {
+                        let n = GCamPack.importFiles(others)
                         importResult = "\(n) archivo(s) importado(s)"
                         model.refreshPack()
                     }
                 }
-                importing = false
-                importingXML = false
             }
         }
     }
