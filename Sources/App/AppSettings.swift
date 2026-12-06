@@ -34,6 +34,8 @@ struct AppSettings: Codable, Equatable {
     var video = VideoSettings()
     /// Config XML de GCam activa (nombre del archivo en Documents/xml_configs).
     var xmlConfig: String?
+    /// Perfil elegido dentro de la config (AGC p0/p1…, LMC normal/HSL/LDR).
+    var xmlProfile: Int?
     /// Ajustes de imagen elegidos por el usuario (se guardan entre sesiones).
     var look: LookPrefs?
 

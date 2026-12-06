@@ -347,6 +347,7 @@ struct LookParams {
     float4 hueSatB;       // azul, magenta
     float4 hueShiftA;     // tono por color en grados
     float4 hueShiftB;
+    float4 extra;         // x = viñeta 0…1, y = vibrance −1…1
 };
 
 static float3 rgb2hsv(float3 c) {
@@ -392,11 +393,24 @@ kernel void look(texture2d<half, access::read> src [[texture(0)]],
         int i0 = int(floor(hsv.x)) % 6, i1 = (i0 + 1) % 6;
         float t = hsv.x - floor(hsv.x);
         float sm = mix(sats[i0], sats[i1], t), sh = mix(shifts[i0], shifts[i1], t);
-        if (abs(sm - 1.0f) > 1e-3f || abs(sh) > 1e-3f) {
+        // Vibrance (como CIVibrance): sube más lo poco saturado y casi no toca
+        // lo que ya está saturado, así no se queman los colores fuertes.
+        float vib = p.extra.y;
+        if (abs(sm - 1.0f) > 1e-3f || abs(sh) > 1e-3f || abs(vib) > 1e-3f) {
             hsv.x += sh / 60.0f;
-            hsv.y = clamp(hsv.y * sm, 0.0f, 1.0f);
+            float s2 = hsv.y * sm;
+            s2 *= 1.0f + vib * (1.0f - s2);
+            hsv.y = clamp(s2, 0.0f, 1.0f);
             c = hsv2rgb(hsv);
         }
+    }
+    // Viñeta (modo Leica): caída suave desde el centro, respetando el formato.
+    if (p.extra.x > 1e-3f) {
+        float2 d = (float2(gid) + 0.5f) / float2(w, h) - 0.5f;
+        d.x *= float(w) / float(max(w, h));
+        d.y *= float(h) / float(max(w, h));
+        float r = length(d) * 1.41421f;
+        c *= 1.0f - p.extra.x * smoothstep(0.35f, 1.05f, r);
     }
     float y = dot(c, kLumaF);
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);

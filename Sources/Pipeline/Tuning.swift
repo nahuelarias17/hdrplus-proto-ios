@@ -150,6 +150,12 @@ struct Tuning {
     var toneCurve: [Float]?
     /// LUT (.png de AGC o .cube) a aplicar al final.
     var lutName: String?
+    /// 0…1: mezcla de la LUT con la foto.
+    var lutIntensity: Float = 1
+    /// Vibrance extra (−1…1): empuja los colores poco saturados.
+    var vibranceBoost: Float = 0
+    /// Viñeta 0…1 (modo Leica).
+    var vignette: Float = 0
 
     // MARK: - Larga exposición / Macro
     /// Duración de la ráfaga que se promedia (GCam Long Exposure: ~3 s).

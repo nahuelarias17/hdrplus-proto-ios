@@ -139,7 +139,7 @@ final class AppModel: ObservableObject {
         }
         motion.start()
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-        if let name = settings.xmlConfig { xmlConfig = GCamXMLStore.load(name) }
+        if let name = settings.xmlConfig { xmlConfig = GCamXMLStore.load(name, profile: settings.xmlProfile) }
         if settings.saveLocation { location.start() }
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
         camera.start(mode: mode, video: settings.video)
@@ -190,8 +190,9 @@ final class AppModel: ObservableObject {
     /// Elige un XML (o ninguno). Las opciones de la app (pref_*) se aplican ya;
     /// las del procesado (lib_*) en cada disparo, según la lente.
     func selectXML(_ name: String?) {
+        if name != settings.xmlConfig { settings.xmlProfile = nil }
         settings.xmlConfig = name
-        xmlConfig = name.flatMap(GCamXMLStore.load)
+        xmlConfig = name.flatMap { GCamXMLStore.load($0, profile: settings.xmlProfile) }
         if let cfg = xmlConfig {
             var s = settings, t = tuning, ev = exposureBias
             cfg.applyPrefs(to: &s, tuning: &t, exposure: &ev)
@@ -199,6 +200,12 @@ final class AppModel: ObservableObject {
             tuning = t
             exposureBias = ev
         }
+    }
+
+    /// Elige un perfil de estilo dentro de la config activa.
+    func selectXMLProfile(_ id: Int) {
+        settings.xmlProfile = id
+        if let name = settings.xmlConfig { xmlConfig = GCamXMLStore.load(name, profile: id) }
     }
 
     func importXML(_ urls: [URL]) -> String {
@@ -1234,6 +1241,13 @@ struct SettingsView: View {
                     }
                     if let cfg = model.xmlConfig {
                         if let nick = cfg.nickname { Text("Config: \(nick)").font(.caption) }
+                        if !cfg.styleProfiles.isEmpty {
+                            Picker("Perfil", selection: Binding(
+                                get: { cfg.selectedProfile },
+                                set: { model.selectXMLProfile($0) })) {
+                                ForEach(cfg.styleProfiles) { Text($0.title).tag($0.id) }
+                            }
+                        }
                         Text(cfg.report.summary).font(.caption)
                         DisclosureGroup("Qué se aplicó") {
                             ForEach(cfg.report.lines, id: \.self) { Text($0).font(.caption2) }

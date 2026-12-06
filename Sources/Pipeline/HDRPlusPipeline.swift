@@ -45,6 +45,7 @@ struct LookParams {
     var hueSatB = SIMD4<Float>(1, 1, 1, 1)
     var hueShiftA = SIMD4<Float>(0, 0, 0, 0)
     var hueShiftB = SIMD4<Float>(0, 0, 0, 0)
+    var extra = SIMD4<Float>(0, 0, 0, 0)
 }
 
 struct ZoomParams { var zoom: Float }
@@ -372,6 +373,7 @@ final class BurstSession {
         lp.hueSatB = SIMD4(hs[4], hs[5], 1, 1)
         lp.hueShiftA = SIMD4(hh[0], hh[1], hh[2], hh[3])
         lp.hueShiftB = SIMD4(hh[4], hh[5], 0, 0)
+        lp.extra = SIMD4(min(max(tuning.vignette, 0), 0.8), min(max(tuning.vibranceBoost, -1), 1), 0, 0)
         var curve = tuning.toneCurve ?? (0...32).map { Float($0) / 32 }
         guard let enc2 = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
         enc2.setTexture(a, index: 0)
@@ -423,7 +425,14 @@ final class BurstSession {
         out = output.apply(to: out)
         if let lut = tuning.lutName, let cube = LUTCache.shared.filter(named: lut) {
             cube.setValue(out, forKey: kCIInputImageKey)
-            if let o = cube.outputImage {
+            if var o = cube.outputImage {
+                let k = min(max(tuning.lutIntensity, 0), 1)
+                if k < 0.999 {
+                    // Intensidad: mezcla entre la foto y la LUT.
+                    o = out.applyingFilter("CIDissolveTransition", parameters: [
+                        kCIInputTargetImageKey: o, kCIInputTimeKey: k,
+                    ]).cropped(to: out.extent)
+                }
                 out = o
                 report.extra = [report.extra, "LUT \(lut)"].filter { !$0.isEmpty }.joined(separator: " · ")
             }

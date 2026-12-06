@@ -57,22 +57,30 @@ struct GCamXMLConfig {
     let modder: Modder
     let profiles: [Lens: XMLLook]
     let report: XMLImportReport
+    /// Perfiles que trae el archivo (AGC: p0, p1…; LMC: normal, HSL, LDR).
+    /// Vacío si hay uno solo.
+    let styleProfiles: [XMLStyleProfile]
+    let selectedProfile: Int
 
     // MARK: - Carga
 
-    init(name: String, fileExtension: String = "xml", values: [String: String]) {
+    init(name: String, fileExtension: String = "xml", values: [String: String], profile: Int? = nil) {
         self.name = name
         self.fileExtension = fileExtension
         self.values = values
         let modder = XMLAdapters.detect(values, fileExtension: fileExtension)
         self.modder = modder
-        var b = XMLBuilder(modder: modder, total: values.count)
+        let found = XMLAdapters.styleProfiles(modder, values)
+        styleProfiles = found.count > 1 ? found : []
+        let chosen = profile.flatMap { p in found.contains { $0.id == p } ? p : nil } ?? found.first?.id ?? 0
+        selectedProfile = chosen
+        var b = XMLBuilder(modder: modder, total: values.count, profile: chosen)
         XMLAdapters.run(modder, values, &b)
         profiles = b.finish()
         report = b.report
     }
 
-    init?(url: URL) {
+    init?(url: URL, profile: Int? = nil) {
         guard let data = try? Data(contentsOf: url) else { return nil }
         let parser = PrefsParser()
         let xml = XMLParser(data: data)
@@ -81,7 +89,7 @@ struct GCamXMLConfig {
         _ = xml.parse()
         guard !parser.values.isEmpty else { return nil }
         self.init(name: url.deletingPathExtension().lastPathComponent,
-                  fileExtension: url.pathExtension.lowercased(), values: parser.values)
+                  fileExtension: url.pathExtension.lowercased(), values: parser.values, profile: profile)
     }
 
     var nickname: String? {
@@ -118,6 +126,9 @@ struct GCamXMLConfig {
         if let s = look.hueShift { t.hueShift = zip(t.hueShift, s).map { $0 + $1 } }
         if let c = look.curve { t.toneCurve = c }
         if let l = look.lut { t.lutName = l }
+        if let v = look.lutIntensity { t.lutIntensity = v }
+        if let v = look.vibrance { t.vibranceBoost += v }
+        if let v = look.vignette { t.vignette = v }
         return look.count
     }
 
@@ -184,13 +195,83 @@ struct XMLLook {
     /// 33 puntos, de sRGB a sRGB.
     var curve: [Float]?
     var lut: String?
+    /// 0…1: mezcla de la LUT con la imagen.
+    var lutIntensity: Float?
+    /// Vibrance: −1…1, empuja los colores poco saturados (como CIVibrance).
+    var vibrance: Float?
+    /// Viñeta 0…1 (modo Leica).
+    var vignette: Float?
 
     var count: Int {
         let scalars: [Float?] = [saturation, sharpen, lumaDenoise, chromaDenoise, spatialDenoise, mergeRobustness,
-                                 contrast, clarity, shadows, highlights, blackOffset, whiteScale, dehaze, exposureGain]
+                                 contrast, clarity, shadows, highlights, blackOffset, whiteScale, dehaze, exposureGain,
+                                 lutIntensity, vibrance, vignette]
         return scalars.compactMap { $0 }.count + (gains != nil ? 1 : 0) + (hueSat != nil ? 1 : 0)
             + (hueShift != nil ? 1 : 0) + (curve != nil ? 1 : 0) + (lut != nil ? 1 : 0)
     }
+}
+
+/// Un estilo dentro del archivo, para elegir en la interfaz.
+struct XMLStyleProfile: Identifiable, Hashable {
+    let id: Int
+    let title: String
+}
+
+/// Normalización de rangos. Cada modder usa su escala: multiplicadores 0–2,
+/// porcentajes 0–100 (o 0–200), milésimas (1000 = ×1) o desplazamientos con
+/// signo. Todo se lleva a la escala de este pipeline con topes, para no quemar
+/// ni sobresaturar.
+enum XMLNorm {
+    /// Multiplicador con neutro 1.
+    static func factor(_ x: Float) -> Float? {
+        guard x.isFinite, x > 0 else { return nil }
+        if x <= 4 { return x }            // 0–2 / 0–4: ya es ×
+        if x <= 400 { return x / 100 }    // porcentaje: 100 = ×1
+        if x <= 4000 { return x / 1000 }  // milésimas: 1000 = ×1
+        return nil
+    }
+
+    /// Desplazamiento con neutro 0, llevado a −1…1.
+    static func offset(_ x: Float) -> Float? {
+        guard x.isFinite else { return nil }
+        if abs(x) <= 1 { return x }
+        if abs(x) <= 100 { return x / 100 }
+        if abs(x) <= 1000 { return x / 1000 }
+        return nil
+    }
+
+    /// Valor 0…1 desde 0–1 o 0–100.
+    static func unit(_ x: Float) -> Float? {
+        guard x.isFinite, x >= 0 else { return nil }
+        return x <= 1 ? x : (x <= 100 ? x / 100 : nil)
+    }
+
+    /// Suaviza un multiplicador: las librerías de GCam empujan con
+    /// coeficientes internos mucho más fuertes que un control lineal (las
+    /// configs "vivid" llevan la saturación de la librería a ×2,25–×3). Se toma
+    /// una potencia < 1 y un tope simétrico.
+    static func soft(_ f: Float, _ k: Float = 0.5, limit: Float = 2) -> Float {
+        min(max(pow(max(f, 1e-3), k), 1 / limit), limit)
+    }
+
+    /// Lleva una curva de n puntos (x = i/(n−1)) a 33 puntos.
+    static func resample(_ p: [Float], to n: Int = 33) -> [Float] {
+        guard p.count >= 2 else { return (0..<n).map { Float($0) / Float(n - 1) } }
+        return (0..<n).map { j in
+            let f = Float(j) / Float(n - 1) * Float(p.count - 1)
+            let i = min(Int(f), p.count - 2)
+            return p[i] + (p[i + 1] - p[i]) * (f - Float(i))
+        }
+    }
+
+    /// Gamma de la librería de GCam (33 puntos), sacada de los valores
+    /// originales que BSG escribe en los nombres de las claves gamma0…gamma32.
+    static let gcamGamma: [Float] = [
+        0, 0.00396, 0.01841, 0.04384, 0.07348, 0.10486, 0.13715, 0.17029, 0.20467, 0.2404, 0.27755,
+        0.31608, 0.3554, 0.39441, 0.43256, 0.46918, 0.50511, 0.54063, 0.57559, 0.61008, 0.64407,
+        0.67738, 0.71007, 0.74216, 0.77364, 0.80453, 0.83482, 0.86442, 0.89315, 0.92052, 0.94721,
+        0.97373, 1,
+    ]
 }
 
 /// Qué se aplicó y qué no, con el motivo.
@@ -199,6 +280,7 @@ struct XMLImportReport {
     var total = 0
     var applied: [String: Int] = [:]
     var unchanged = 0
+    var otherProfile = 0
     var skipped: [String: Int] = [:]
     var lenses: [String] = []
     var notes: [String] = []
@@ -208,6 +290,7 @@ struct XMLImportReport {
 
     var summary: String {
         "\(modder.rawValue) · \(total) claves: \(appliedCount) aplicadas, \(unchanged) sin cambios, \(skippedCount) omitidas"
+            + (otherProfile > 0 ? ", \(otherProfile) de otros perfiles" : "")
     }
 
     /// Detalle para mostrar en Configuración.
@@ -297,7 +380,7 @@ enum XMLValue {
 struct XMLBuilder {
     enum Field: Hashable {
         case saturation, sharpen, luma, chroma, spatial, merge, contrast, clarity
-        case shadows, highlights, white, exposure, black, dehaze
+        case shadows, highlights, white, exposure, black, dehaze, vibrance, vignette, lutIntensity
         case gain(Int), hueSat(Int), hueShift(Int)
 
         var label: String {
@@ -316,6 +399,9 @@ struct XMLBuilder {
             case .exposure: return "Exposición"
             case .black: return "Negros"
             case .dehaze: return "Dehaze"
+            case .vibrance: return "Vibrance"
+            case .vignette: return "Viñeta"
+            case .lutIntensity: return "Intensidad de LUT"
             case .gain: return "Balance R/G/B"
             case .hueSat: return "Saturación por color"
             case .hueShift: return "Tono por color"
@@ -324,7 +410,7 @@ struct XMLBuilder {
 
         var additive: Bool {
             switch self {
-            case .black, .dehaze, .hueShift: return true
+            case .black, .dehaze, .hueShift, .vibrance, .vignette, .lutIntensity: return true
             default: return false
             }
         }
@@ -336,9 +422,43 @@ struct XMLBuilder {
     private var gamma: [GCamXMLConfig.Lens: Float] = [:]
     private var lut: String?
     private var lensNames: [GCamXMLConfig.Lens: [String]] = [:]
+    /// Curvas enteras (33 puntos, sRGB → sRGB) que se encadenan después de la gamma.
+    private var layers: [GCamXMLConfig.Lens: [[Float]]] = [:]
+    /// Perfil elegido (AGC p0, p1…; LMC 0 normal, 1 HSL, 2 LDR).
+    let profile: Int
 
-    init(modder: GCamXMLConfig.Modder, total: Int) {
+    init(modder: GCamXMLConfig.Modder, total: Int, profile: Int = 0) {
         report = XMLImportReport(modder: modder, total: total)
+        self.profile = profile
+    }
+
+    /// Curva de tono absoluta (x = i/(n−1)), de las que el modder dibuja a mano.
+    mutating func toneCurve(_ lens: GCamXMLConfig.Lens, _ points: [Float], label: String = "Curva de tono") {
+        let c = XMLNorm.resample(points)
+        guard zip(c, c.dropFirst()).allSatisfy({ $0 <= $1 + 1e-3 }), (c.last ?? 0) > 0.4,
+              c.enumerated().contains(where: { abs($0.element - Float($0.offset) / 32) > 0.003 }) else {
+            skip("Curva incompleta, plana o desactivada"); return
+        }
+        layers[lens, default: []].append(c.map { min(max($0, 0), 1) })
+        report.applied[label, default: 0] += points.count
+    }
+
+    /// Gamma propia que reemplaza la de la librería: se aplica la diferencia
+    /// contra la gamma original de GCam.
+    mutating func gammaCurve(_ lens: GCamXMLConfig.Lens, _ points: [Float]) {
+        let v = XMLNorm.resample(points), o = XMLNorm.gcamGamma
+        guard zip(v, v.dropFirst()).allSatisfy({ $0 <= $1 + 1e-3 }), (v.last ?? 0) > 0.4 else {
+            skip("Curva incompleta, plana o desactivada"); return
+        }
+        let delta: [Float] = (0...32).map { j in
+            let u = Float(j) / 32
+            var k = 0
+            while k < 31 && o[k + 1] < u { k += 1 }
+            let t = min(max((u - o[k]) / max(o[k + 1] - o[k], 1e-6), 0), 1)
+            return min(max(v[k] + (v[k + 1] - v[k]) * t, 0), 1)
+        }
+        layers[lens, default: []].append(delta)
+        report.applied["Curva de gamma", default: 0] += points.count
     }
 
     mutating func add(_ lens: GCamXMLConfig.Lens, _ f: Field, _ v: Float) {
@@ -373,6 +493,7 @@ struct XMLBuilder {
     }
 
     mutating func unchanged() { report.unchanged += 1 }
+    mutating func otherProfile() { report.otherProfile += 1 }
     mutating func skip(_ why: String) { report.skipped[why, default: 0] += 1 }
     mutating func note(_ s: String) { report.notes.append(s) }
     mutating func lensName(_ lens: GCamXMLConfig.Lens, _ id: String) {
@@ -408,6 +529,9 @@ struct XMLBuilder {
                 case .exposure: look.exposureGain = min(max(v, 0.5), 2)
                 case .black: look.blackOffset = min(max(v, -0.05), 0.08)
                 case .dehaze: look.dehaze = min(max(v, 0), 1)
+                case .vibrance: look.vibrance = min(max(v, -1), 1)
+                case .vignette: look.vignette = min(max(v, 0), 0.8)
+                case .lutIntensity: look.lutIntensity = min(max(v, 0), 1)
                 case .gain(let c):
                     var g = look.gains ?? SIMD3<Float>(1, 1, 1)
                     g[c] = min(max(v, 0.5), 2)
@@ -422,11 +546,22 @@ struct XMLBuilder {
                     look.hueShift = s
                 }
             }
-            if let c = makeCurve(curves[lens] ?? [:], gamma: gamma[lens]) { look.curve = c }
+            var curve = makeCurve(curves[lens] ?? [:], gamma: gamma[lens])
+            for layer in layers[lens] ?? [] {
+                let base = curve ?? (0...32).map { Float($0) / 32 }
+                curve = base.map { curve33(layer, $0) }
+            }
+            if let curve { look.curve = curve }
             if let lut { look.lut = lut }
             if look.count > 0 { out[lens] = look }
         }
         return out
+    }
+
+    private func curve33(_ c: [Float], _ x: Float) -> Float {
+        let f = min(max(x, 0), 1) * 32
+        let i = min(Int(f), 31)
+        return c[i] + (c[i + 1] - c[i]) * (f - Float(i))
     }
 
     /// Curva delta: la de la librería ya está "dentro" de la imagen (sRGB), así
@@ -484,6 +619,7 @@ enum XMLAdapters {
         case .agc: agc(v, &b, &used)
         case .classic: break
         }
+        generic(v, &b, &used)
         classic(v, &b, &used)
         // Lo que queda: opciones de la app.
         for (k, val) in v where !used.contains(k) {
@@ -627,20 +763,39 @@ enum XMLAdapters {
 
     // MARK: LMC 8.4
 
-    private static let lmcKey = try! NSRegularExpression(pattern: "^lib_(.+?)(_pro|_ldr)?_key(?:_(\\w+))?$")
+    private static let lmcKey = try! NSRegularExpression(pattern: "^lib_(.+?)(_pro|_ldr|_hsl)?_key(?:_(\\w+))?$")
+    private static let lmcPref = try! NSRegularExpression(
+        pattern: "^pref_(satCCT(?:_[RGBYCM])?|[RGBYCM]_hue|global_hue)(?:_(main|front|tele|\\d+))?_key(?:_(\\w+))?$")
+    private static let lmcCCT = try! NSRegularExpression(pattern: "^CCT_WB_(Offset|intensity)(?:_(\\w+?))?_key(?:_(\\w+))?$")
+    private static let lmcUser = try! NSRegularExpression(pattern: "^lib_user_(curve|gamma)_(?:(hsl|ldr)_)?(\\d+)$")
 
     static func lmc(_ v: [String: String], _ b: inout XMLBuilder, _ used: inout Set<String>) {
         struct Entry { let key: String; let base: String; let variant: String?; let slot: String; let value: String }
-        var entries: [Entry] = []
+        // Perfil: 0 normal, 1 HSL, 2 LDR. Las claves de la variante elegida
+        // reemplazan a las normales; las de otras variantes no se usan.
+        let wanted: String? = b.profile == 1 ? "_hsl" : (b.profile == 2 ? "_ldr" : nil)
+        var effective: [String: Entry] = [:]
+        var overrides: [Entry] = []
         var ids = Set<String>()
         for (k, val) in v {
             let r = NSRange(k.startIndex..., in: k)
             guard let m = lmcKey.firstMatch(in: k, range: r) else { continue }
             func g(_ i: Int) -> String? { Range(m.range(at: i), in: k).map { String(k[$0]) } }
-            guard let base = g(1) else { continue }
+            guard let base = g(1), !base.hasPrefix("user_") else { continue }
             let slot = g(3) ?? "main"
-            entries.append(Entry(key: k, base: base, variant: g(2), slot: slot, value: val))
+            let e = Entry(key: k, base: base, variant: g(2), slot: slot, value: val)
             if Int(slot) != nil { ids.insert(slot) }
+            switch e.variant {
+            case nil, "_pro": effective["\(base)|\(slot)|\(e.variant ?? "")"] = e
+            case wanted: overrides.append(e)
+            default:
+                used.insert(k)
+                b.otherProfile()
+            }
+        }
+        for e in overrides {
+            if let old = effective["\(e.base)|\(e.slot)|"] { used.insert(old.key); b.otherProfile() }
+            effective["\(e.base)|\(e.slot)|"] = Entry(key: e.key, base: e.base, variant: nil, slot: e.slot, value: e.value)
         }
         var map = lensMap(ids: ids, main: nil, front: nil, b: &b)
         map["main"] = .main
@@ -652,11 +807,10 @@ enum XMLAdapters {
         // Referencias de la librería (las mismas constantes que BSG lleva en el nombre).
         let contrastRef: [String: Float] = ["contrast_1": 0.06, "contrast_2": 0.4545]
 
-        for e in entries {
+        for e in effective.values {
             used.insert(e.key)
             let raw = e.value.trimmingCharacters(in: .whitespaces)
             if raw.isEmpty || raw == "0" { b.unchanged(); continue }
-            if e.variant == "_ldr" { b.skip("Modo LDR de LMC (sin equivalente)"); continue }
             guard var lens = map[e.slot] else { b.skip("Lente sin identificar"); continue }
             if e.variant == "_pro" { lens = .mp48 }
             let isPlainNumber = Float(raw) != nil && !raw.contains(where: { $0.isLetter })
@@ -664,10 +818,16 @@ enum XMLAdapters {
             guard let x else { b.skip("Valor ilegible"); continue }
             let base = e.base
             switch true {
+            case base == "saturation":
+                // movz de un double, neutro 1.0 (las "vivid" lo llevan a 2,25–3).
+                abs(x - 1) < 0.002 ? b.unchanged() : b.add(lens, .saturation, XMLNorm.soft(x, 0.5, limit: 1.8))
             case base == "red": b.ratio(lens, .gain(0), x, 1)
             case base == "green": b.ratio(lens, .gain(1), x, 1)
             case base == "blue": b.ratio(lens, .gain(2), x, 1)
             case contrastRef[base] != nil: b.ratio(lens, .contrast, x, contrastRef[base]!)
+            case base == "contrastblack":
+                abs(x - 1) < 0.002 ? b.unchanged() : b.add(lens, .black, (x - 1) * 0.03)
+            case base == "shadowtuning": b.ratio(lens, .shadows, x, 0.25, power: 0.5)
             case base.range(of: "^luma(dh|dl|dm)sabre_l\\d$", options: .regularExpression) != nil:
                 b.ratio(lens, .luma, x, 1, power: 0.5)
             case base.hasSuffix("_darks") && !base.hasSuffix("_pdarks"): b.add(lens, .black, x * 0.0015)
@@ -679,21 +839,84 @@ enum XMLAdapters {
                 b.skip(isPlainNumber ? "Opción de LMC sin equivalente" : "Parche de instrucción de la librería (sin equivalente)")
             }
         }
+
+        // Saturación y tono por color y por lente: pref_satCCT_R_key_2, pref_G_hue_main_key…
+        let colorIndex: [String: Int] = ["R": 0, "Y": 1, "G": 2, "C": 3, "B": 4, "M": 5]
+        for (k, val) in v {
+            let r = NSRange(k.startIndex..., in: k)
+            if let m = lmcPref.firstMatch(in: k, range: r) {
+                func g(_ i: Int) -> String? { Range(m.range(at: i), in: k).map { String(k[$0]) } }
+                used.insert(k)
+                guard let what = g(1), let x = XMLValue.number(val) else { b.unchanged(); continue }
+                guard let lens = map[g(2) ?? g(3) ?? "main"] else { b.skip("Lente sin identificar"); continue }
+                if what == "satCCT" {
+                    abs(x - 1) < 0.002 ? b.unchanged() : b.add(lens, .saturation, XMLNorm.soft(x, 1, limit: 1.8))
+                } else if what.hasPrefix("satCCT_"), let i = colorIndex[String(what.suffix(1))] {
+                    abs(x - 1) < 0.002 ? b.unchanged() : b.add(lens, .hueSat(i), min(max(x, 0), 2))
+                } else if what == "global_hue" {
+                    if abs(x) < 0.01 { b.unchanged() } else { for i in 0..<6 { b.add(lens, .hueShift(i), hueDegrees(x)) } }
+                } else if let i = colorIndex[String(what.prefix(1))] {
+                    abs(x) < 0.01 ? b.unchanged() : b.add(lens, .hueShift(i), hueDegrees(x))
+                }
+            } else if let m = lmcCCT.firstMatch(in: k, range: r) {
+                func g(_ i: Int) -> String? { Range(m.range(at: i), in: k).map { String(k[$0]) } }
+                used.insert(k)
+                guard let x = XMLValue.number(val), abs(x - 1) > 0.002 else { b.unchanged(); continue }
+                guard g(1) == "Offset", let lens = map[g(2) ?? g(3) ?? "main"] else {
+                    b.skip("Calibración del sensor original (AWB, ruido, matriz)"); continue
+                }
+                // Corrimiento de temperatura (1 = neutro): > 1 más cálido.
+                let t = min(max(x - 1, -1), 1)
+                b.add(lens, .gain(0), 1 + 0.15 * t)
+                b.add(lens, .gain(2), 1 - 0.15 * t)
+            }
+        }
+
+        // Curvas dibujadas a mano: lib_user_curve_N (16 puntos) y lib_user_gamma_N (32).
+        var user: [String: [Int: Float]] = [:]
+        for (k, val) in v {
+            let r = NSRange(k.startIndex..., in: k)
+            guard let m = lmcUser.firstMatch(in: k, range: r) else { continue }
+            func g(_ i: Int) -> String? { Range(m.range(at: i), in: k).map { String(k[$0]) } }
+            used.insert(k)
+            guard let kind = g(1), let idx = g(3).flatMap({ Int($0) }), let x = XMLValue.number(val) else { continue }
+            user["\(kind)|\(g(2).map { "_" + $0 } ?? "")", default: [:]][idx] = x
+        }
+        func points(_ kind: String) -> [Float]? {
+            let pick = user["\(kind)|\(wanted ?? "")"] ?? user["\(kind)|"]
+            guard let p = pick, let n = p.keys.max(), n >= 3 else { return nil }
+            let a = (0...n).compactMap { p[$0] }
+            return a.count == n + 1 ? a : nil
+        }
+        let total = user.values.reduce(0) { $0 + $1.count }
+        let modeOn = { (key: String) in (XMLValue.number(v[key]) ?? 0) >= 0 }
+        var appliedPts = 0
+        if let p = points("gamma") {
+            if modeOn("pref_gamma_curve_mode_key") { b.gammaCurve(.main, p); appliedPts += p.count }
+        }
+        if let p = points("curve") {
+            if modeOn("pref_tone_curve_mode_key") { b.toneCurve(.main, p); appliedPts += p.count }
+        }
+        for _ in 0..<max(total - appliedPts, 0) { b.skip("Curva desactivada por el modo o de otro perfil") }
+        for k in ["pref_gamma_curve_mode_key", "pref_tone_curve_mode_key"] where v[k] != nil {
+            used.insert(k)
+            b.unchanged()
+        }
     }
 
     // MARK: AGC (BigKaka)
 
-    private static let agcKey = try! NSRegularExpression(pattern: "^(?:lib_)?(.+?)_key(?:_p(\\d+)_(\\d+))?$")
+    private static let agcKey = try! NSRegularExpression(pattern: "^(?:lib_)?(.+?)_key(?:_p(-?\\d+)(?:_(\\d+))?)?$")
 
     static func agc(_ v: [String: String], _ b: inout XMLBuilder, _ used: inout Set<String>) {
         // LUT: AGC la guarda en una clave sin nombre con el archivo .png.
-        if let lut = v[""], lut.lowercased().hasSuffix(".png") {
+        if let lut = v[""], lut.lowercased().hasSuffix(".png") || lut.lowercased().hasSuffix(".cube") {
             b.setLUT(lut)
             used.insert("")
         }
         // Índice de lente de los perfiles: 0 principal, 1 ultra gran angular, 2 tele.
         let lensIndex: [String: GCamXMLConfig.Lens] = ["0": .main, "1": .wide, "2": .tele, "3": .front]
-        for (i, l) in lensIndex.sorted(by: { $0.key < $1.key }) { b.lensName(l, "perfil \(i)") }
+        for (i, l) in lensIndex.sorted(by: { $0.key < $1.key }) { b.lensName(l, "lente \(i)") }
         let colorIndex: [String: Int] = ["r": 0, "y": 1, "g": 2, "c": 3, "b": 4, "m": 5]
 
         for (k, val) in v where k.hasPrefix("lib_") || k.hasPrefix("pref_awb") || k.hasPrefix("pref_satcct") {
@@ -702,12 +925,32 @@ enum XMLAdapters {
             func g(_ i: Int) -> String? { Range(m.range(at: i), in: k).map { String(k[$0]) } }
             guard let base = g(1) else { continue }
             used.insert(k)
+            // Perfiles: solo el elegido.
+            if let p = g(2).flatMap({ Int($0) }), p != b.profile { b.otherProfile(); continue }
             if isSensorCalibration(k) { b.skip("Calibración del sensor original (AWB, ruido, matriz)"); continue }
+            if base == "profile_title" || base == "patch_profile" { b.unchanged(); continue }
             if val.hasPrefix("Off") || val.isEmpty { b.unchanged(); continue }
+            if base == "lut" {
+                let l = val.lowercased()
+                if l.hasSuffix(".png") || l.hasSuffix(".cube") { b.setLUT(val) } else { b.unchanged() }
+                continue
+            }
             let lenses: [GCamXMLConfig.Lens] = g(3).map { [lensIndex[$0] ?? .main] } ?? [.main, .wide, .tele, .front]
             guard let x = XMLValue.number(val) else { b.skip("Opción de AGC sin equivalente"); continue }
             for lens in lenses {
                 switch true {
+                case base == "lut_intensity":
+                    if abs(x - 1) < 0.002 { b.unchanged() } else if let u = XMLNorm.unit(x) { b.add(lens, .lutIntensity, u) }
+                case base.hasPrefix("gpu_vignette"):
+                    if x <= 0 { b.unchanged() } else { b.add(lens, .vignette, XMLNorm.unit(x) ?? 0.4) }
+                case base == "vibrance" || base == "vib":
+                    abs(x - 1) < 0.002 ? b.unchanged() : b.add(lens, .vibrance, x <= 2 ? x - 1 : (XMLNorm.offset(x) ?? 0))
+                case base == "shadows" || base == "shadow_tuning":
+                    if let f = XMLNorm.factor(x) { b.ratio(lens, .shadows, f, 1, power: 0.5) }
+                case base == "highlight" || base == "highlights":
+                    if let f = XMLNorm.factor(x) { b.ratio(lens, .highlights, f, 1, power: 0.5) }
+                case base.hasPrefix("contrast_black"):
+                    abs(x - 1) < 0.002 ? b.unchanged() : b.add(lens, .black, (x - 1) * 0.03)
                 case base.hasPrefix("sharpness") || base.hasPrefix("sabre_sharp_") && !base.contains("radius")
                     || base.hasPrefix("sharp_gain"):
                     b.ratio(lens, .sharpen, x, 1)
@@ -715,8 +958,9 @@ enum XMLAdapters {
                     b.ratio(lens, .luma, x, 1)
                 case base.hasPrefix("chroma"): b.ratio(lens, .chroma, x, 1)
                 case base.hasPrefix("spatial"): b.ratio(lens, .spatial, x, 1)
-                case base.hasPrefix("saturation") || base == "pref_satcct" || base == "satcct": b.ratio(lens, .saturation, x, 1)
-                case base.hasPrefix("contrast") && !base.contains("black"): b.ratio(lens, .contrast, x, 1)
+                case base.hasPrefix("saturation") || base == "pref_satcct" || base == "satcct":
+                    abs(x - 1) < 0.002 ? b.unchanged() : b.add(lens, .saturation, XMLNorm.soft(x, 0.7, limit: 1.8))
+                case base.hasPrefix("contrast"): b.ratio(lens, .contrast, x, 1, power: 0.7)
                 case base.hasPrefix("dehazed_expo") || base == "exposure": b.ratio(lens, .exposure, x, 1)
                 case base == "pref_red_coeff" || base == "pref_awb_rg_coeff": b.ratio(lens, .gain(0), x, 1)
                 case base == "pref_green_coeff": b.ratio(lens, .gain(1), x, 1)
@@ -732,6 +976,88 @@ enum XMLAdapters {
                     b.skip("Opción de AGC sin equivalente")
                 }
             }
+        }
+    }
+
+    // MARK: Genérico (Shamim SGCAM y claves pref_* de estilo)
+
+    private static let genericKey = try! NSRegularExpression(
+        pattern: "^pref_(saturation|sat|vib|vibrance|contrast|shadow|shadows|highlight|highlights|leica|leica_mode|vignette|vignetting)(?:_key)?(?:_(main|front|tele|wide|\\d+))?$",
+        options: [.caseInsensitive])
+
+    /// Claves de estilo que usan Shamim y otras versiones como opciones de la
+    /// app (no de la librería). Los rangos varían; se normalizan con XMLNorm.
+    static func generic(_ v: [String: String], _ b: inout XMLBuilder, _ used: inout Set<String>) {
+        let all: [GCamXMLConfig.Lens] = [.main, .wide, .tele, .mp48, .front]
+        let slotLens: [String: GCamXMLConfig.Lens] = ["main": .main, "front": .front, "tele": .tele, "wide": .wide]
+        for (k, val) in v where !used.contains(k) {
+            let r = NSRange(k.startIndex..., in: k)
+            guard let m = genericKey.firstMatch(in: k, range: r) else { continue }
+            func g(_ i: Int) -> String? { Range(m.range(at: i), in: k).map { String(k[$0]) } }
+            guard let what = g(1)?.lowercased() else { continue }
+            used.insert(k)
+            let lenses = g(2).map { [slotLens[$0.lowercased()] ?? .main] } ?? all
+            let t = val.lowercased()
+            let x: Float? = t == "true" || t == "on" ? 1 : (t == "false" || t == "off" ? 0 : XMLValue.number(val))
+            guard let x else { b.skip("Opción de la app de Android sin equivalente"); continue }
+            for lens in lenses {
+                switch what {
+                case "saturation", "sat":
+                    guard let f = XMLNorm.factor(x), abs(f - 1) > 0.002 else { b.unchanged(); continue }
+                    b.add(lens, .saturation, XMLNorm.soft(f, 0.7, limit: 1.8))
+                case "vib", "vibrance":
+                    let o: Float? = x > 0 && x <= 2 ? x - 1 : XMLNorm.offset(x)
+                    guard let o, abs(o) > 0.002 else { b.unchanged(); continue }
+                    b.add(lens, .vibrance, o)
+                case "contrast":
+                    guard let f = XMLNorm.factor(x), abs(f - 1) > 0.002 else { b.unchanged(); continue }
+                    b.add(lens, .contrast, XMLNorm.soft(f, 0.7, limit: 1.6))
+                case "shadow", "shadows", "highlight", "highlights":
+                    let f: Float? = x < 0 ? XMLNorm.offset(x).map { 1 + $0 } : XMLNorm.factor(x)
+                    guard let f, abs(f - 1) > 0.002 else { b.unchanged(); continue }
+                    b.add(lens, what.hasPrefix("shadow") ? .shadows : .highlights, XMLNorm.soft(f, 0.7, limit: 1.6))
+                case "vignette", "vignetting":
+                    guard let u = XMLNorm.unit(x), u > 0 else { b.unchanged(); continue }
+                    b.add(lens, .vignette, u)
+                default:
+                    // Modo Leica: viñeta suave, un poco más de contraste y negros más profundos.
+                    guard x > 0 else { b.unchanged(); continue }
+                    b.add(lens, .vignette, 0.35)
+                    b.add(lens, .contrast, 1.08)
+                    b.add(lens, .black, 0.008)
+                }
+            }
+        }
+    }
+
+    // MARK: Perfiles de estilo
+
+    static func styleProfiles(_ m: GCamXMLConfig.Modder, _ v: [String: String]) -> [XMLStyleProfile] {
+        switch m {
+        case .agc:
+            let re = try! NSRegularExpression(pattern: "_p(-?\\d+)(?:_\\d+)?$")
+            var ids = Set<Int>()
+            for k in v.keys {
+                let r = NSRange(k.startIndex..., in: k)
+                if let mm = re.firstMatch(in: k, range: r), let rg = Range(mm.range(at: 1), in: k), let i = Int(k[rg]) {
+                    ids.insert(i)
+                }
+            }
+            return ids.sorted { ($0 < 0 ? 1000 - $0 : $0) < ($1 < 0 ? 1000 - $1 : $1) }.map { i in
+                let title = v.first { $0.key.hasPrefix("lib_profile_title_key_p\(i)") && !$0.value.isEmpty }?.value
+                return XMLStyleProfile(id: i, title: title.map { "\($0) (p\(i))" } ?? "Perfil p\(i)")
+            }
+        case .lmc:
+            func has(_ variant: String) -> Bool {
+                v.contains { ($0.key.contains("\(variant)_key") || $0.key.contains("_user_curve\(variant)_")
+                    || $0.key.contains("_user_gamma\(variant)_")) && !$0.value.isEmpty && $0.value != "0" }
+            }
+            var out = [XMLStyleProfile(id: 0, title: "Normal")]
+            if has("_hsl") { out.append(XMLStyleProfile(id: 1, title: "HSL")) }
+            if has("_ldr") { out.append(XMLStyleProfile(id: 2, title: "LDR (noche)")) }
+            return out
+        default:
+            return []
         }
     }
 
@@ -805,10 +1131,10 @@ enum GCamXMLStore {
         return names.sorted()
     }
 
-    static func load(_ name: String) -> GCamXMLConfig? {
+    static func load(_ name: String, profile: Int? = nil) -> GCamXMLConfig? {
         for dir in [folder, GCamPack.documents] {
             for ext in ["xml", "agc"] {
-                if let cfg = GCamXMLConfig(url: dir.appendingPathComponent(name + "." + ext)) { return cfg }
+                if let cfg = GCamXMLConfig(url: dir.appendingPathComponent(name + "." + ext), profile: profile) { return cfg }
             }
         }
         return nil
