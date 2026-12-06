@@ -395,6 +395,7 @@ final class AppModel: ObservableObject {
             camera.audioHandler = nil
             frameRecorder = nil
             camera.setRecordingFlag(false)
+            if mode == .magicZoom { camera.setDollyLock(false) }
             message = "Guardando…"
             let loc = settings.saveLocation ? location.last : nil
             rec.stop { [weak self] url in
@@ -427,8 +428,16 @@ final class AppModel: ObservableObject {
                 }
             }, onStatus: { text in
                 Task { @MainActor [weak self] in self?.message = text }
+            }, onState: { state in
+                // NORMAL_END de Xiaomi: al llegar al zoom máximo la grabación se corta sola.
+                guard state == .normalEnd else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.frameRecorder != nil, self.mode == .magicZoom else { return }
+                    self.toggleFrames()
+                }
             })
-            message = "Zoom mágico: buscando la cara…"
+            camera.setDollyLock(true)
+            message = "Zoom mágico: buscando a la persona…"
             kind = .magicZoom(tracker, flip: o == .landscapeRight)
         default:
             kind = .night

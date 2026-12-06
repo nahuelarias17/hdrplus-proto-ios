@@ -404,6 +404,29 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    /// Zoom mágico: como DollyZoomModule de Xiaomi, exposición y balance de
+    /// blancos quedan fijos mientras se graba (si no, al alejarse cambian la luz
+    /// y el color del fondo y se nota como parpadeo). El foco sigue en continuo,
+    /// pero suave, porque la persona cambia de distancia.
+    func setDollyLock(_ on: Bool) {
+        sessionQueue.async {
+            guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            defer { dev.unlockForConfiguration() }
+            if on {
+                if dev.isExposureModeSupported(.locked) { dev.exposureMode = .locked }
+                if dev.isWhiteBalanceModeSupported(.locked) { dev.whiteBalanceMode = .locked }
+                if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
+                if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+            } else {
+                if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+                if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    dev.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = false }
+            }
+        }
+    }
+
     /// Enfoque manual: 0 = lo más cerca, 1 = infinito. nil vuelve al autofoco.
     func setManualFocus(_ lens: Float?) {
         sessionQueue.async {

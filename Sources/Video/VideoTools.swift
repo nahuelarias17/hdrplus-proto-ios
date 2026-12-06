@@ -117,6 +117,7 @@ struct DollyParams {
     var zoom: Float
     var flip: UInt32
     var band: Float
+    var center: SIMD2<Float>
 }
 
 final class FrameModeRecorder {
@@ -173,8 +174,8 @@ final class FrameModeRecorder {
             let t = CMSampleBufferGetPresentationTimeStamp(sample)
             let dt = lastPTS.map { CGFloat(CMTimeGetSeconds(CMTimeSubtract(t, $0))) } ?? 1.0 / 60
             lastPTS = t
-            let z = tracker.nextZoom(for: pb, dt: dt)
-            if let out = renderDolly(pb, zoom: Float(z), flip: flip, width: outW, height: outH,
+            let cut = tracker.nextCut(for: pb, dt: dt)
+            if let out = renderDolly(pb, cut: cut, flip: flip, width: outW, height: outH,
                                      pool: recorder.adaptor.pixelBufferPool) {
                 recorder.append(out, at: t)
                 written += 1
@@ -205,7 +206,7 @@ final class FrameModeRecorder {
     }
 
     /// Zoom mágico: YUV 4:2:0 de la cámara → recorte con zoom continuo → BGRA de salida.
-    private func renderDolly(_ pb: CVPixelBuffer, zoom: Float, flip: Bool, width: Int, height: Int,
+    private func renderDolly(_ pb: CVPixelBuffer, cut: DollyCut, flip: Bool, width: Int, height: Int,
                              pool: CVPixelBufferPool?) -> CVPixelBuffer? {
         guard let pool, let cache, CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
         let yw = CVPixelBufferGetWidthOfPlane(pb, 0), yh = CVPixelBufferGetHeightOfPlane(pb, 0)
@@ -218,7 +219,8 @@ final class FrameModeRecorder {
         guard let luma = yTex.flatMap(CVMetalTextureGetTexture), let chroma = cTex.flatMap(CVMetalTextureGetTexture),
               let outPB, let dst = texture(outPB, w: width, h: height),
               let cb = metal.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
-        var p = DollyParams(zoom: max(zoom, 1), flip: flip ? 1 : 0, band: cinemaBand)
+        var p = DollyParams(zoom: Float(max(cut.zoom, 1)), flip: flip ? 1 : 0, band: cinemaBand,
+                            center: SIMD2(Float(cut.center.x), Float(cut.center.y)))
         enc.setTexture(luma, index: 0)
         enc.setTexture(chroma, index: 1)
         enc.setTexture(dst, index: 2)

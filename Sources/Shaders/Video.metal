@@ -129,6 +129,7 @@ struct DollyParams {
     float zoom;
     uint flip;     // 1 = girar 180° (teléfono horizontal hacia el otro lado)
     float band;    // alto visible (franjas de cine 2.39:1); 1 = sin franjas
+    float2 center; // centro del recorte en la imagen orientada (0…1, y hacia abajo)
 };
 
 kernel void dolly_yuv(texture2d<float, access::sample> lumaTex [[texture(0)]],
@@ -143,8 +144,8 @@ kernel void dolly_yuv(texture2d<float, access::sample> lumaTex [[texture(0)]],
         dst.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
         return;
     }
-    if (p.flip != 0) uv = 1.0f - uv;
-    float2 c = 0.5f + (uv - 0.5f) / p.zoom;
+    float2 c = p.center + (uv - 0.5f) / p.zoom;
+    if (p.flip != 0) c = 1.0f - c;
     float2 step = (1.0f / float2(w, h)) / p.zoom;
     float Y = 0.0f;
     float2 C = 0.0f;
