@@ -37,7 +37,12 @@ final class AppModel: ObservableObject {
     @Published var countdown: Int?
     @Published var stitchCount = 0
     @Published var focusPoint: CGPoint?
-    @Published var exposureBias: Float = 0 { didSet { camera.setExposureBias(exposureBias) } }
+    @Published var exposureBias: Float = 0 {
+        didSet {
+            camera.setExposureBias(exposureBias)
+            if focusPoint != nil { scheduleFocusHide() }
+        }
+    }
     @Published var manualFocus: Float = 0.5
     @Published var manualFocusOn = false
     @Published var zoom: CGFloat = 1
@@ -49,7 +54,7 @@ final class AppModel: ObservableObject {
     @Published var xmlConfigs: [String] = GCamXMLStore.list()
     @Published private(set) var xmlConfig: GCamXMLConfig?
     @Published var mode: CaptureMode = .photo {
-        didSet { if mode != oldValue { modeChanged() } }
+        didSet { if mode != oldValue { focusPoint = nil; modeChanged() } }
     }
 
     let camera = CameraController()
@@ -178,8 +183,28 @@ final class AppModel: ObservableObject {
 
     // MARK: - Gestos y controles
 
+    private var focusHide: DispatchWorkItem?
+
+    /// El aro de enfoque y el control de exposición se ocultan solos (como en GCam).
+    func scheduleFocusHide() {
+        focusHide?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.focusPoint = nil }
+        focusHide = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
+    }
+
+    func hideFocus() {
+        focusHide?.cancel()
+        focusPoint = nil
+    }
+
     func tapped(devicePoint: CGPoint, viewPoint: CGPoint) {
+        // Solo dentro del visor: la barra de arriba (configuración, chips) y los
+        // controles de abajo (zoom, modos, disparador) no enfocan.
+        let h = UIScreen.main.bounds.height
+        guard viewPoint.y > 110, viewPoint.y < h - 280 else { return }
         focusPoint = viewPoint
+        scheduleFocusHide()
         exposureBias = 0
         manualFocusOn = false
         camera.focus(at: devicePoint)
@@ -681,7 +706,7 @@ struct ContentView: View {
                 }
             }
             Spacer()
-            Button { showSettings = true } label: {
+            Button { model.hideFocus(); showSettings = true } label: {
                 Image(systemName: "gearshape").foregroundColor(.white).font(.title3)
             }
             .disabled(model.busy || model.isRecording)
