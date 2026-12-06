@@ -716,14 +716,46 @@ final class AppModel: ObservableObject {
             busy = false
             return
         }
-        PhotoSaver.saveImage(data, rawDNG: raw, location: settings.saveLocation ? location.last : nil) { saved in
+        let loc = settings.saveLocation ? location.last : nil
+        PhotoSaver.saveImage(data, rawDNG: raw, location: loc) { saved in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.lastImage = image
                 self.report = summary
                 switch saved {
-                case .success: self.message = "Guardada en Fotos"
-                case .failure(let e): self.message = e.localizedDescription
+                case .success:
+                    self.message = "Guardada en Fotos"
+                    self.busy = false
+                case .failure(let e):
+                    self.retrySave(data, image: image, error: e, location: loc)
+                }
+            }
+        }
+    }
+
+    /// Si Fotos rechaza el HEIC (PHPhotosErrorDomain 3300 = recurso inválido),
+    /// la foto no se pierde: se guarda como JPEG sin el RAW, y el HEIC
+    /// rechazado queda en Archivos → iCam → rechazadas para revisarlo.
+    private func retrySave(_ data: Data, image: UIImage?, error: Error, location loc: CLLocation?) {
+        let e = error as NSError
+        let dir = GCamPack.documents.appendingPathComponent("rechazadas")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        try? data.write(to: dir.appendingPathComponent("rechazada_\(f.string(from: Date())).heic"))
+        guard let jpeg = image?.jpegData(compressionQuality: 0.95) else {
+            message = "\(e.localizedDescription) (\(e.domain) \(e.code), \(data.count / 1024) KB)"
+            busy = false
+            return
+        }
+        PhotoSaver.saveImage(jpeg, location: loc, ext: "JPG") { saved in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch saved {
+                case .success:
+                    self.message = "Guardada como JPEG (Fotos rechazó el HEIC: error \(e.code), \(data.count / 1024) KB)"
+                case .failure(let e2):
+                    self.message = "No se pudo guardar: \(e2.localizedDescription) · HEIC en Archivos → iCam → rechazadas"
                 }
                 self.busy = false
             }

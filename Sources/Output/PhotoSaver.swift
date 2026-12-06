@@ -19,12 +19,12 @@ enum PhotoSaver {
 
     /// Guarda la foto; con `rawDNG` agrega también el RAW del frame base (opción
     /// "Guardar RAW + JPEG" de GCam) como recurso alternativo del mismo asset.
-    static func saveImage(_ data: Data, rawDNG: Data? = nil, location: CLLocation? = nil,
+    static func saveImage(_ data: Data, rawDNG: Data? = nil, location: CLLocation? = nil, ext: String = "HEIC",
                           completion: @escaping (Result<Void, Error>) -> Void) {
         save(completion: completion) { request in
             request.location = location
             let photo = PHAssetResourceCreationOptions()
-            photo.originalFilename = fileName(photoPrefix, "HEIC")
+            photo.originalFilename = fileName(photoPrefix, ext)
             request.addResource(with: .photo, data: data, options: photo)
             if let rawDNG {
                 let o = PHAssetResourceCreationOptions()
