@@ -50,6 +50,12 @@ struct AppSettings: Codable, Equatable {
     var processing: ProcessingPrefs?
     /// Obturador silencioso (opcional para no perder lo guardado antes).
     var muteShutter: Bool?
+    /// Noche automática en Foto y Retrato (opcional para no perder lo guardado).
+    var autoNight: Bool?
+    var nightAuto: Bool {
+        get { autoNight ?? true }
+        set { autoNight = newValue }
+    }
     var shutterMuted: Bool {
         get { muteShutter ?? false }
         set { muteShutter = newValue }

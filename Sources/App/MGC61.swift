@@ -244,7 +244,11 @@ extension GCamXMLConfig {
             guard let f = [lo, hi].compactMap({ $0 }).max(), f > 0 else { return nil }
             return f
         }
-        if let f = frames("") { t.burstCount = min(max(f, 2), 30) }
+        // En MGC los mismos cuadros valen también para Retrato.
+        if let f = frames("") {
+            t.burstCount = min(max(f, 2), 30)
+            t.portraitFrameCount = t.burstCount
+        }
         if let f = frames("ns_") { t.nightFrameCount = min(max(f, 4), 60) }
         if let v = number("pref_awb_enh_key") { t.recomputeWB = v != 0 }
     }

@@ -662,13 +662,16 @@ final class CameraController: NSObject, ObservableObject {
     // MARK: - Controles (toque para enfocar, exposición, enfoque manual, zoom, linterna)
 
     /// Punto en coordenadas de dispositivo (0..1), como lo da la vista previa.
-    func focus(at p: CGPoint) {
+    /// Como GCam: el toque mueve el punto de medición y la exposición sigue
+    /// ajustándose; con \`lock\` (toque largo) foco y exposición quedan fijos.
+    func focus(at p: CGPoint, lock: Bool = false) {
         sessionQueue.async {
             guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
             if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = p }
             if dev.isFocusModeSupported(.autoFocus) { dev.focusMode = .autoFocus }
             if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = p }
-            if dev.isExposureModeSupported(.autoExpose) { dev.exposureMode = .autoExpose }
+            let ae: AVCaptureDevice.ExposureMode = lock ? .autoExpose : .continuousAutoExposure
+            if dev.isExposureModeSupported(ae) { dev.exposureMode = ae }
             dev.isSubjectAreaChangeMonitoringEnabled = true
             dev.unlockForConfiguration()
         }
@@ -747,6 +750,8 @@ final class CameraController: NSObject, ObservableObject {
         mode == .magicZoom || (mode.isPhoto && rawFormat != 0)
     }
 
+    var hasTorch: Bool { device?.hasTorch ?? false }
+
     func setTorch(_ on: Bool) {
         sessionQueue.async {
             guard let dev = self.device, dev.hasTorch, (try? dev.lockForConfiguration()) != nil else { return }
@@ -790,6 +795,13 @@ final class CameraController: NSObject, ObservableObject {
 
     /// Exposición del visor guardada al tocar el obturador.
     private var frozenExposure: (duration: Double, iso: Float)?
+
+    /// Poca luz (para la noche automática): tiempo × ISO del visor alto, como
+    /// 1/30 s a ISO 1250 o más.
+    var isDark: Bool {
+        guard let dev = device else { return false }
+        return CMTimeGetSeconds(dev.exposureDuration) * Double(dev.iso) >= 40
+    }
 
     func freezeExposure() {
         guard let dev = device else { frozenExposure = nil; return }

@@ -7,6 +7,7 @@ import SwiftUI
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var onTap: (_ devicePoint: CGPoint, _ viewPoint: CGPoint) -> Void = { _, _ in }
+    var onLongPress: (_ devicePoint: CGPoint, _ viewPoint: CGPoint) -> Void = { _, _ in }
     var onPinch: (_ scale: CGFloat, _ ended: Bool) -> Void = { _, _ in }
     var onHardwareShutter: () -> Void = {}
     var volumeShutter = true
@@ -27,6 +28,12 @@ struct CameraPreview: UIViewRepresentable {
             parent.onTap(v.previewLayer.captureDevicePointConverted(fromLayerPoint: p), p)
         }
 
+        @objc func longPress(_ g: UILongPressGestureRecognizer) {
+            guard g.state == .began, let v = g.view as? PreviewView else { return }
+            let p = g.location(in: v)
+            parent.onLongPress(v.previewLayer.captureDevicePointConverted(fromLayerPoint: p), p)
+        }
+
         @objc func pinch(_ g: UIPinchGestureRecognizer) {
             parent.onPinch(g.scale, g.state == .ended || g.state == .cancelled)
         }
@@ -40,6 +47,7 @@ struct CameraPreview: UIViewRepresentable {
         view.previewLayer.videoGravity = .resizeAspect
         view.backgroundColor = .black
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap)))
+        view.addGestureRecognizer(UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.longPress)))
         view.addGestureRecognizer(UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinch)))
         if #available(iOS 17.2, *) {
             let coordinator = context.coordinator

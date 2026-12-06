@@ -110,8 +110,45 @@ final class AppModel: ObservableObject {
         case .night: return astroActive ? .astro : .night
         case .longExposure: return .longExposure
         case .highRes: return .highRes
+        case .photo, .portrait: return autoNightNow ? .night : .normal
         default: return .normal
         }
+    }
+
+    /// Noche automática (como la sugerencia de Night Sight de GCam): con poca
+    /// luz, Foto y Retrato usan la ráfaga de Noche. No con el flash prendido.
+    var autoNightNow: Bool {
+        settings.nightAuto && !useFlashNow && camera.isDark
+    }
+
+    /// Flash de Retrato: la linterna como luz continua durante la ráfaga
+    /// (las ráfagas RAW de iOS no disparan el flash).
+    enum FlashChoice: String { case off = "Sin flash", auto = "Flash auto", on = "Flash" }
+    @Published var portraitFlash = FlashChoice.off
+
+    var useFlashNow: Bool {
+        guard mode == .portrait, camera.hasTorch else { return false }
+        switch portraitFlash {
+        case .off: return false
+        case .on: return true
+        case .auto: return camera.isDark
+        }
+    }
+
+    func cycleFlash() {
+        switch portraitFlash {
+        case .off: portraitFlash = .auto
+        case .auto: portraitFlash = .on
+        case .on: portraitFlash = .off
+        }
+        message = portraitFlash.rawValue
+    }
+
+    private var flashing = false
+    private func endFlash() {
+        guard flashing else { return }
+        flashing = false
+        camera.setTorch(false)
     }
 
     // MARK: - Arranque y cambios
@@ -441,7 +478,7 @@ final class AppModel: ObservableObject {
         focusPoint = nil
     }
 
-    func tapped(devicePoint: CGPoint, viewPoint: CGPoint) {
+    func tapped(devicePoint: CGPoint, viewPoint: CGPoint, lock: Bool = false) {
         // Solo dentro del visor: la barra de arriba (configuración, chips) y los
         // controles de abajo (zoom, modos, disparador) no enfocan.
         // El visor está agrandado desde el centro por el zoom digital: el toque
@@ -454,7 +491,8 @@ final class AppModel: ObservableObject {
         scheduleFocusHide()
         exposureBias = autoEV
         manualFocusOn = false
-        camera.focus(at: devicePoint)
+        camera.focus(at: devicePoint, lock: lock)
+        if lock { message = "Foco y exposición fijos (tocá de nuevo para soltar)" }
         if settings.buttons.on.contains(.tf) && mode.isPhoto {
             trackBase = (devicePoint, screen)
             camera.tracker.start(devicePoint: devicePoint)
@@ -550,6 +588,18 @@ final class AppModel: ObservableObject {
             return
         }
         busy = true
+        if useFlashNow {
+            // La linterna se prende y se espera a que el AE se acomode a esa luz.
+            flashing = true
+            camera.setTorch(true)
+            message = "Flash…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.shootNow() }
+            return
+        }
+        shootNow()
+    }
+
+    private func shootNow() {
         // La exposición es la del visor al tocar el obturador: en Retrato la
         // foto de profundidad de iOS puede mover el AE justo antes de la ráfaga.
         camera.freezeExposure()
@@ -564,7 +614,7 @@ final class AppModel: ObservableObject {
     }
 
     private func startBurst(depth: CIImage?, matte: CIImage?) {
-        guard let pipeline else { busy = false; return }
+        guard let pipeline else { endFlash(); busy = false; return }
         var t = tuning
         if mode == .portrait { t.burstCount = t.portraitFrameCount }
         // Botones rápidos de LMC.
@@ -634,6 +684,7 @@ final class AppModel: ObservableObject {
                     : "Capturando \(n)/\(total)…"
             }
         }, completion: { [weak self] result in
+            Task { @MainActor in self?.endFlash() }
             queue.async {
                 if case .failure(let e) = result { state.error = e }
                 if let e = state.error {
@@ -890,6 +941,7 @@ struct ContentView: View {
             Color.black.ignoresSafeArea()
             CameraPreview(session: model.camera.session,
                           onTap: { d, v in model.tapped(devicePoint: d, viewPoint: v) },
+                          onLongPress: { d, v in model.tapped(devicePoint: d, viewPoint: v, lock: true) },
                           onPinch: { s, e in model.pinched(s, ended: e) },
                           onHardwareShutter: { model.shutter() },
                           volumeShutter: model.settings.volumeShutter)
@@ -1010,6 +1062,13 @@ struct ContentView: View {
                     .disabled(model.mode != .video)
                     Button { model.torch.toggle() } label: {
                         Image(systemName: model.torch ? "flashlight.on.fill" : "flashlight.off.fill").chip(highlight: model.torch)
+                    }
+                }
+                if model.mode == .portrait && model.camera.hasTorch {
+                    Button { model.cycleFlash() } label: {
+                        Image(systemName: model.portraitFlash == .off ? "bolt.slash.fill"
+                              : (model.portraitFlash == .auto ? "bolt.badge.a.fill" : "bolt.fill"))
+                            .chip(highlight: model.portraitFlash != .off)
                     }
                 }
                 if model.mode == .night {
@@ -1418,6 +1477,7 @@ struct SettingsView: View {
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
                     Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
                     Toggle("Obturador silencioso", isOn: $model.settings.shutterMuted)
+                    Toggle("Noche automática en Foto y Retrato", isOn: $model.settings.nightAuto)
                         .disabled(!model.camera.canMuteShutter)
                     if !model.camera.canMuteShutter {
                         Text("Este iPhone o su región no permiten silenciar el obturador (hace falta iOS 18; en Japón y Corea es obligatorio).")
@@ -1483,7 +1543,7 @@ struct SettingsView: View {
                     slider("Oscurecer cielo", $model.tuning.astroSkyDarken, 0...0.8, "%.2f")
                 }
                 Section("Retrato") {
-                    Stepper("Frames: \(model.tuning.portraitFrameCount)", value: $model.tuning.portraitFrameCount, in: 2...15)
+                    Stepper("Frames: \(model.tuning.portraitFrameCount)", value: $model.tuning.portraitFrameCount, in: 2...30)
                     slider("Exposición", $model.tuning.evPortrait, -2...2, "%+.1f EV")
                     qualityPicker("Calidad HEIC", $model.tuning.qualityPortrait)
                     slider("Desenfoque", $model.tuning.portraitBlur, 0...0.03, "%.3f")

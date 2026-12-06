@@ -177,7 +177,7 @@ extension GCamXMLConfig {
         if let v = number("icam_quality_night") { t.qualityNight = Int(v) }
         if let v = number("icam_quality_portrait") { t.qualityPortrait = Int(v) }
         if let v = number("icam_ev_astro") { t.evAstro = min(max(v, -2), 2) }
-        if let v = number("icam_frames_portrait") { t.portraitFrameCount = min(max(Int(v), 2), 15) }
+        if let v = number("icam_frames_portrait") { t.portraitFrameCount = min(max(Int(v), 2), 30) }
         if let v = number("icam_bitrate") { s.video.bitrate = Int(v) }
         if let v = values["icam_video_aspect"].flatMap(VideoAspect.init(rawValue:)) { s.video.aspect = v }
         if let v = values["icam_audio_mode"].flatMap(AudioMode.init(rawValue:)) { s.video.audioMode = v }
