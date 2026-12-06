@@ -76,9 +76,35 @@ final class AppModel: ObservableObject {
     private var pinchBase: CGFloat = 1
     private var recordingMode: CaptureMode = .video
 
+    /// Modo Noche: Astro automático (en trípode o apoyado, como GCam), o forzado.
+    enum AstroChoice: String { case auto = "Auto", on = "Astro", off = "Noche" }
+    @Published var astroChoice = AstroChoice.auto
+
+    /// Si el próximo disparo nocturno es Astro.
+    var astroActive: Bool {
+        switch astroChoice {
+        case .auto: return onTripod
+        case .on: return true
+        case .off: return false
+        }
+    }
+
+    func cycleAstro() {
+        switch astroChoice {
+        case .auto: astroChoice = .on
+        case .on: astroChoice = .off
+        case .off: astroChoice = .auto
+        }
+        switch astroChoice {
+        case .auto: message = "Astro automático: se activa al apoyar el teléfono o ponerlo en trípode"
+        case .on: message = "Astro activado: apoyá el teléfono, la toma dura (tuning.astroDuration.label)"
+        case .off: message = "Noche a mano (sin Astro)"
+        }
+    }
+
     var shotKind: ShotKind {
         switch mode {
-        case .night: return onTripod ? .astro : .night
+        case .night: return astroActive ? .astro : .night
         case .longExposure: return .longExposure
         case .highRes: return .highRes
         default: return .normal
@@ -728,9 +754,12 @@ struct ContentView: View {
                     }
                 }
                 if model.mode == .night {
-                    Label(model.onTripod ? "Astro · \(model.tuning.astroDuration.label)" : "Noche a mano",
-                          systemImage: model.onTripod ? "sparkles" : "moon.fill")
-                        .chip(highlight: model.onTripod)
+                    Button { model.cycleAstro() } label: {
+                        Label((model.astroActive ? "Astro · \(model.tuning.astroDuration.label)" : "Noche a mano")
+                              + (model.astroChoice == .auto ? " · auto" : ""),
+                              systemImage: model.astroActive ? "sparkles" : "moon.fill")
+                            .chip(highlight: model.astroActive)
+                    }
                 }
             }
             Spacer()
@@ -945,7 +974,7 @@ struct ContentView: View {
             case .raw:
                 if model.mode == .night {
                     Circle().fill(model.busy ? Color.gray : Color(white: 0.15)).frame(width: 64, height: 64)
-                    Image(systemName: model.onTripod ? "sparkles" : "moon.fill").foregroundColor(.yellow).font(.title2)
+                    Image(systemName: model.astroActive ? "sparkles" : "moon.fill").foregroundColor(.yellow).font(.title2)
                 } else {
                     Circle().fill(model.busy ? Color.gray : Color.white).frame(width: 64, height: 64)
                     if model.mode != .photo {

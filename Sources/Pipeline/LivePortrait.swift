@@ -59,7 +59,7 @@ final class LivePortrait {
             let fitted = m.transformed(by: CGAffineTransform(scaleX: size.width / e.width, y: size.height / e.height))
             // Cantidad de desenfoque: el fondo entero (1) y el sujeto nada; con un
             // piso para que el borde no quede duro.
-            let bg = fitted.applyingFilter("CIColorMatrix", [
+            let bg = fitted.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: -1, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: -1, y: 0, z: 0, w: 0),
                 "inputBVector": CIVector(x: -1, y: 0, z: 0, w: 0),
@@ -67,7 +67,7 @@ final class LivePortrait {
             ]).applyingGaussianBlur(sigma: 2).cropped(to: img.extent)
             let radius = CGFloat(r) * size.width * (0.5 + 0.5 * CGFloat(max(mb, 0.3)))
             output = img.clampedToExtent()
-                .applyingFilter("CIMaskedVariableBlur", ["inputMask": bg, "inputRadius": radius])
+                .applyingFilter("CIMaskedVariableBlur", parameters: ["inputMask": bg, "inputRadius": radius])
                 .cropped(to: img.extent)
         }
         guard let out = buffer(size) else { return }
