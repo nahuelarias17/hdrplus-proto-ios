@@ -35,6 +35,9 @@ final class AppModel: ObservableObject {
     @Published var manualFocus: Float = 0.5
     @Published var manualFocusOn = false
     @Published var zoom: CGFloat = 1
+    /// Zoom mágico grabando: se muestra el resultado real (no nil = activo; true = dado vuelta).
+    @Published var dollyFlip: Bool?
+    let dollySink = DollyPreviewSink()
     @Published var torch = false { didSet { camera.setTorch(torch) } }
     @Published var packSummary = GCamPack.summary
     @Published var xmlConfigs: [String] = GCamXMLStore.list()
@@ -175,7 +178,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Escala del visor cuando el zoom es digital (RAW).
-    var previewScale: CGFloat { camera.digitalZoom ? max(zoom, 1) : 1 }
+    var previewScale: CGFloat { dollyFlip == nil && camera.digitalZoom ? max(zoom, 1) : 1 }
 
     func setZoom(_ z: CGFloat) {
         zoom = z
@@ -395,7 +398,11 @@ final class AppModel: ObservableObject {
             camera.audioHandler = nil
             frameRecorder = nil
             camera.setRecordingFlag(false)
-            if mode == .magicZoom { camera.setDollyLock(false) }
+            if mode == .magicZoom {
+                camera.setDollyLock(false)
+                dollyFlip = nil
+                dollySink.clear()
+            }
             message = "Guardando…"
             let loc = settings.saveLocation ? location.last : nil
             rec.stop { [weak self] url in
@@ -443,6 +450,11 @@ final class AppModel: ObservableObject {
             kind = .night
         }
         let rec = FrameModeRecorder(kind: kind, metal: pipeline.metal, tuning: tuning, hevc: settings.video.hevc)
+        if case .magicZoom(_, let flip) = kind {
+            let sink = dollySink
+            rec.onOutput = { pb, t in sink.show(pb, at: t) }
+            dollyFlip = flip
+        }
         frameRecorder = rec
         camera.frameHandler = { rec.handle($0) }
         camera.audioHandler = { rec.handleAudio($0) }
@@ -537,6 +549,11 @@ struct ContentView: View {
                 .scaleEffect(model.previewScale)
                 .ignoresSafeArea()
                 .clipped()
+            if let flip = model.dollyFlip {
+                DollyPreviewView(sink: model.dollySink, flip: flip)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
 
             GeometryReader { geo in
                 let w = geo.size.width

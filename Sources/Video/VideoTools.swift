@@ -78,13 +78,20 @@ final class FrameRecorder {
         }
     }
 
+    /// Arranca la escritura. Hay que llamarlo antes de pedir buffers a
+    /// `adaptor.pixelBufferPool`: el pool es nil hasta startWriting().
+    @discardableResult
+    func begin(at time: CMTime) -> Bool {
+        if started { return true }
+        guard writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: time)
+        startTime = time
+        started = true
+        return true
+    }
+
     func append(_ buffer: CVPixelBuffer, at time: CMTime) {
-        if !started {
-            guard writer.startWriting() else { return }
-            writer.startSession(atSourceTime: time)
-            startTime = time
-            started = true
-        }
+        guard begin(at: time) else { return }
         if input.isReadyForMoreMediaData { adaptor.append(buffer, withPresentationTime: time) }
     }
 
@@ -130,6 +137,8 @@ final class FrameModeRecorder {
         }
     }
     private var lastPTS: CMTime?
+    /// Cada cuadro ya procesado (vista previa del Zoom mágico). Cola de video.
+    var onOutput: ((CVPixelBuffer, CMTime) -> Void)?
     /// Franjas de cine del Zoom mágico (2.39:1 dentro de 16:9), como Xiaomi.
     private let cinemaBand: Float = Float((16.0 / 9.0) / 2.39)
 
@@ -174,14 +183,17 @@ final class FrameModeRecorder {
             let t = CMSampleBufferGetPresentationTimeStamp(sample)
             let dt = lastPTS.map { CGFloat(CMTimeGetSeconds(CMTimeSubtract(t, $0))) } ?? 1.0 / 60
             lastPTS = t
+            guard recorder.begin(at: t) else { return }
             let cut = tracker.nextCut(for: pb, dt: dt)
             if let out = renderDolly(pb, cut: cut, flip: flip, width: outW, height: outH,
                                      pool: recorder.adaptor.pixelBufferPool) {
                 recorder.append(out, at: t)
+                onOutput?(out, t)
                 written += 1
             }
         case .night:
             let t = CMSampleBufferGetPresentationTimeStamp(sample)
+            guard recorder.begin(at: t) else { return }
             if let out = processNight(pb, width: w, height: h, pool: recorder.adaptor.pixelBufferPool) {
                 recorder.append(out, at: t)
                 written += 1
