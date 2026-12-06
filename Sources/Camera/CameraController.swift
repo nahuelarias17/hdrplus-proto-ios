@@ -397,7 +397,14 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func setZoomFactor(_ z: CGFloat) {
-        sessionQueue.async { if let dev = self.device { self.setZoom(dev, z) } }
+        // Con RAW Bayer iOS exige zoom 1 en el sensor: el zoom es digital (visor
+        // escalado y recorte en el pipeline).
+        sessionQueue.async { if let dev = self.device { self.setZoom(dev, self.digitalZoom ? 1 : z) } }
+    }
+
+    /// El zoom se hace en software: modos de foto con RAW Bayer.
+    var digitalZoom: Bool {
+        mode.isPhoto && rawFormat != 0
     }
 
     func setTorch(_ on: Bool) {

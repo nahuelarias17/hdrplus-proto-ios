@@ -135,6 +135,9 @@ final class AppModel: ObservableObject {
         if ended { pinchBase = z }
     }
 
+    /// Escala del visor cuando el zoom es digital (RAW).
+    var previewScale: CGFloat { camera.digitalZoom ? max(zoom, 1) : 1 }
+
     func setZoom(_ z: CGFloat) {
         zoom = z
         pinchBase = z
@@ -234,7 +237,9 @@ final class AppModel: ObservableObject {
         var output = OutputOptions(cropZoom: rawZoom * (mode == .macro ? max(camera.macroCrop, 1) : 1),
                                    aspect: settings.aspect.value,
                                    mirror: settings.useFront && settings.mirrorFront)
-        output.cropDoneInPipeline = true
+        // Recorte al final (después del retrato): profundidad y matte salen de una
+        // toma a 1×, con el mismo campo que el RAW.
+        output.cropDoneInPipeline = false
         let session = pipeline.makeSession(plan: plan, portraitMode: mode == .portrait, depth: depth, matte: matte,
                                            output: output) { text in
             Task { @MainActor [weak self] in self?.message = text }
@@ -455,7 +460,9 @@ struct ContentView: View {
                           onPinch: { s, e in model.pinched(s, ended: e) },
                           onHardwareShutter: { model.shutter() },
                           volumeShutter: model.settings.volumeShutter)
+                .scaleEffect(model.previewScale)
                 .ignoresSafeArea()
+                .clipped()
 
             GeometryReader { geo in
                 let w = geo.size.width
