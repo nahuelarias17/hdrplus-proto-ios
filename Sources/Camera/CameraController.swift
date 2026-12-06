@@ -406,6 +406,9 @@ final class CameraController: NSObject, ObservableObject {
         min(device?.activeFormat.videoMaxZoomFactor ?? 1, 6)
     }
 
+    /// Zoom real del sensor en este momento (durante un cambio, el valor intermedio).
+    var currentZoomFactor: CGFloat { device?.videoZoomFactor ?? 1 }
+
     func setZoomFactor(_ z: CGFloat) {
         // Con RAW Bayer iOS exige zoom 1 en el sensor: el zoom es digital (visor
         // escalado y recorte en el pipeline).

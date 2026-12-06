@@ -416,9 +416,15 @@ final class AppModel: ObservableObject {
         frameRecorder = rec
         if mode == .magicZoom {
             let cam = camera
-            let tracker = MagicZoomTracker(startZoom: zoom, maxZoom: camera.maxZoomFactor, setZoom: { z in
+            var shown: CGFloat = zoom
+            let tracker = MagicZoomTracker(startZoom: zoom, maxZoom: camera.maxZoomFactor,
+                                           currentZoom: { cam.currentZoomFactor }, setZoom: { z in
                 cam.setZoomFactor(z)
-                Task { @MainActor [weak self] in self?.zoom = z }
+                // El indicador de zoom se actualiza solo cuando cambia una décima.
+                if abs(z - shown) >= 0.1 {
+                    shown = z
+                    Task { @MainActor [weak self] in self?.zoom = z }
+                }
             }, onStatus: { text in
                 Task { @MainActor [weak self] in self?.message = text }
             })
