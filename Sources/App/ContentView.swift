@@ -97,7 +97,7 @@ final class AppModel: ObservableObject {
         }
         switch astroChoice {
         case .auto: message = "Astro automático: se activa al apoyar el teléfono o ponerlo en trípode"
-        case .on: message = "Astro activado: apoyá el teléfono, la toma dura (tuning.astroDuration.label)"
+        case .on: message = "Astro activado: apoyá el teléfono, la toma dura \(tuning.astroDuration.label)"
         case .off: message = "Noche a mano (sin Astro)"
         }
     }
@@ -212,7 +212,11 @@ final class AppModel: ObservableObject {
         if settings.useFront { return .front }
         if mode == .highRes { return .mp48 }
         if mode == .macro && camera.macroCrop > 1 { return .wide }
-        return .main
+        switch camera.lens(for: zoom, mode: mode) {
+        case .ultraWide: return .wide
+        case .tele: return .tele
+        case .wide: return .main
+        }
     }
 
     // MARK: - Gestos y controles
@@ -258,14 +262,16 @@ final class AppModel: ObservableObject {
     }
 
     func pinched(_ scale: CGFloat, ended: Bool) {
-        let z = min(max(pinchBase * scale, 1), 10)
+        let z = min(max(pinchBase * scale, camera.minZoom(for: mode)), 10)
         zoom = z
         camera.setZoomFactor(z)
         if ended { pinchBase = z }
     }
 
     /// Escala del visor cuando el zoom es digital (RAW).
-    var previewScale: CGFloat { dollyFlip == nil && camera.digitalZoom ? max(zoom, 1) : 1 }
+    var previewScale: CGFloat {
+        dollyFlip == nil && camera.digitalZoom ? camera.residualZoom(zoom, mode: mode) : 1
+    }
 
     func setZoom(_ z: CGFloat) {
         zoom = z
@@ -363,7 +369,7 @@ final class AppModel: ObservableObject {
         let state = ShotState()
         // El RAW llega siempre con el campo completo: el zoom del visor se aplica
         // en el pipeline. Los frames procesados (frontal) ya vienen con zoom.
-        let rawZoom: Float = camera.hasRaw ? Float(max(zoom, 1)) : 1
+        let rawZoom: Float = camera.hasRaw ? Float(camera.residualZoom(zoom, mode: mode)) : 1
         var output = OutputOptions(cropZoom: rawZoom * (mode == .macro ? max(camera.macroCrop, 1) : 1),
                                    aspect: settings.aspect.value,
                                    mirror: settings.useFront && settings.mirrorFront)
@@ -888,11 +894,15 @@ struct ContentView: View {
             .foregroundColor(.white.opacity(0.6))
     }
 
+    private static func zoomLabel(_ z: CGFloat) -> String {
+        z < 1 ? String(format: "%.1f", z) : String(format: "%.0f", z)
+    }
+
     private var zoomBar: some View {
         HStack(spacing: 10) {
-            ForEach([1.0, 2.0, 5.0], id: \.self) { z in
+            ForEach(model.camera.zoomPresets(for: model.mode), id: \.self) { z in
                 Button { model.setZoom(z) } label: {
-                    Text(abs(model.zoom - z) < 0.05 ? String(format: "%.0f×", z) : String(format: "%.0f", z))
+                    Text(Self.zoomLabel(z) + (abs(model.zoom - z) < 0.05 ? "×" : ""))
                         .font(.caption.bold())
                         .foregroundColor(abs(model.zoom - z) < 0.05 ? .yellow : .white)
                         .frame(width: 34, height: 34)

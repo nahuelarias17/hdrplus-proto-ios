@@ -49,7 +49,52 @@ final class CameraController: NSObject, ObservableObject {
     private var wide: AVCaptureDevice?
     private var dual: AVCaptureDevice?
     private var ultraWide: AVCaptureDevice?
+    private var telephoto: AVCaptureDevice?
     private var front: AVCaptureDevice?
+
+    /// Lente física activa, como en GCam: 0.5 = ultra gran angular, 1–2 =
+    /// principal (2 es recorte del sensor), tele con su aumento real (2, 3 o 5).
+    enum Lens { case ultraWide, wide, tele }
+    private(set) var lens: Lens = .wide
+    /// Aumento del tele respecto de la principal (0 = no hay tele).
+    private(set) var teleFactor: CGFloat = 0
+    private var lastVideo = VideoSettings()
+
+    /// Modos que cambian de lente con el zoom (el resto usa una lente fija).
+    func switchesLens(_ m: CaptureMode) -> Bool {
+        !useFront && [.photo, .night, .longExposure, .video].contains(m)
+    }
+
+    /// Lente para un zoom (en aumentos de la principal).
+    func lens(for z: CGFloat, mode m: CaptureMode) -> Lens {
+        guard switchesLens(m) else { return .wide }
+        if z < 0.95, ultraWide != nil { return .ultraWide }
+        if teleFactor > 0, z >= teleFactor - 0.01 { return .tele }
+        return .wide
+    }
+
+    /// Zoom que queda por hacer sobre la lente elegida (recorte del sensor o digital).
+    func residualZoom(_ z: CGFloat, mode m: CaptureMode) -> CGFloat {
+        switch lens(for: z, mode: m) {
+        case .ultraWide: return max(z / 0.5, 1)
+        case .tele: return max(z / teleFactor, 1)
+        case .wide: return max(z, 1)
+        }
+    }
+
+    /// Botones de zoom, como los de GCam.
+    func zoomPresets(for m: CaptureMode) -> [CGFloat] {
+        guard switchesLens(m) else { return [1, 2, 5] }
+        var p: [CGFloat] = []
+        if ultraWide != nil { p.append(0.5) }
+        p += [1, 2]
+        if teleFactor > 2.01 { p.append(teleFactor) }
+        if teleFactor > 0, teleFactor <= 2.01 { p.append(5) }
+        if teleFactor == 0 { p.append(5) }
+        return p
+    }
+
+    func minZoom(for m: CaptureMode) -> CGFloat { switchesLens(m) && ultraWide != nil ? 0.5 : 1 }
     /// Cámara frontal elegida por el usuario.
     private(set) var useFront = false
     /// Ráfaga con frames procesados (cámara sin RAW, p. ej. la frontal).
@@ -85,6 +130,18 @@ final class CameraController: NSObject, ObservableObject {
         dual = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
             ?? AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
         ultraWide = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
+        telephoto = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back)
+        if telephoto != nil {
+            // Aumento real del tele, de los puntos de cambio de la cámara virtual.
+            if let tri = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) {
+                let f = tri.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+                if f.count >= 2, f[0] > 0 { teleFactor = (f[1] / f[0]).rounded() }
+            } else if let d = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back),
+                      let f = d.virtualDeviceSwitchOverVideoZoomFactors.first {
+                teleFactor = CGFloat(f.doubleValue).rounded()
+            }
+            if teleFactor < 1.5 { teleFactor = 2 }
+        }
         front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
     }
 
@@ -112,9 +169,19 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     /// Cámara trasera principal o la frontal, según la elección.
-    private var mainCamera: AVCaptureDevice? { useFront ? (front ?? wide) : wide }
+    private var mainCamera: AVCaptureDevice? {
+        if useFront { return front ?? wide }
+        switch lens {
+        case .ultraWide: return ultraWide ?? wide
+        case .tele: return telephoto ?? wide
+        case .wide: return wide
+        }
+    }
 
     private func applyMode(_ newMode: CaptureMode, video: VideoSettings) {
+        // Al cambiar de modo se vuelve a la principal (el zoom vuelve a 1×).
+        if newMode != mode || !switchesLens(newMode) { lens = .wide }
+        lastVideo = video
         mode = newMode
         DispatchQueue.main.async { self.isReady = false }
         switch newMode.pipeline {
@@ -153,7 +220,7 @@ final class CameraController: NSObject, ObservableObject {
             } else {
                 use(wide)
             }
-        default: use(wide)
+        default: use(mainCamera)
         }
         processedBurst = false
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
@@ -475,7 +542,17 @@ final class CameraController: NSObject, ObservableObject {
     func setZoomFactor(_ z: CGFloat) {
         // Con RAW Bayer iOS exige zoom 1 en el sensor: el zoom es digital (visor
         // escalado y recorte en el pipeline).
-        sessionQueue.async { if let dev = self.device { self.setZoom(dev, self.digitalZoom ? 1 : z) } }
+        sessionQueue.async {
+            // Como GCam: cada rango de zoom usa su lente física.
+            let want = self.lens(for: z, mode: self.mode)
+            if want != self.lens {
+                self.lens = want
+                self.applyMode(self.mode, video: self.lastVideo)
+            }
+            if let dev = self.device {
+                self.setZoom(dev, self.digitalZoom ? 1 : self.residualZoom(z, mode: self.mode))
+            }
+        }
     }
 
     /// El zoom se hace en software: modos de foto con RAW Bayer.
