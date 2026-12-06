@@ -181,6 +181,8 @@ struct Tuning {
     /// Modelo de ruido: escala de la varianza (más = más denoise) y modelo manual de LMC.
     var noiseScale: Float = 1
     var manualNoise: ManualNoise?
+    /// Marca de agua de este disparo (nil = ninguna).
+    var watermark: WatermarkSpec?
 
     // MARK: - Larga exposición / Macro
     /// Duración de la ráfaga que se promedia (GCam Long Exposure: ~3 s).

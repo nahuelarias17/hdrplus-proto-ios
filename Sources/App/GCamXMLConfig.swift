@@ -176,6 +176,18 @@ struct GCamXMLConfig {
         "pref_qjpg_key", "pref_antibanding_key", "pref_noise_model_key",
     ]
 
+    /// Opciones que se aplican a la app (no al procesado de cada foto).
+    static func isAppKey(_ k: String) -> Bool {
+        if prefKeys.contains(k) || k.hasPrefix("icam_") || k.hasPrefix("pref_show_button_")
+            || k.hasPrefix("pref_noise_modeler_manual_") { return true }
+        if LMCButton.allCases.contains(where: { $0.prefKey == k }) { return true }
+        return [
+            "pref_prefix_key", "prefix_key", "pref_vid_prefix_key", "pref_vibro_key", "pref_vibro_button_key",
+            "pref_photo_watermark_key", "pref_watermark_type_key", "pref_watermark_title_key",
+            "pref_bitrate_key", "pref_config_nickname_key",
+        ].contains(k)
+    }
+
     func applyPrefs(to s: inout AppSettings, tuning t: inout Tuning, exposure: inout Float) {
         if let f = number("pref_frames_key"), f > 0 { t.burstCount = min(max(Int(f), 2), 15) }
         if let ev = number("pref_exposure_compensation_key") { exposure = min(max(ev, -2), 2) }
@@ -202,6 +214,7 @@ struct GCamXMLConfig {
             s.aspect = a == 2 ? .wide : (a == 3 ? .square : .full)
         }
         applyProcessingPrefs(to: &t)
+        applyOutputPrefs(to: &s, tuning: &t)
     }
 
     /// Cuadros, exposición, calidad, antibanding y modelo de ruido por modo
@@ -693,7 +706,7 @@ enum XMLAdapters {
         classic(v, &b, &used)
         // Lo que queda: opciones de la app.
         for (k, val) in v where !used.contains(k) {
-            if GCamXMLConfig.prefKeys.contains(k) {
+            if GCamXMLConfig.isAppKey(k) {
                 b.report.applied["Opciones de la app", default: 0] += 1
             } else if val.isEmpty {
                 b.unchanged()

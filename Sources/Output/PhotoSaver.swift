@@ -3,16 +3,33 @@ import Photos
 import UIKit
 
 enum PhotoSaver {
+    /// Prefijos del nombre de archivo (pref_prefix / pref_vid_prefix de AGC).
+    /// Vacío = el nombre que pone iOS.
+    nonisolated(unsafe) static var photoPrefix = ""
+    nonisolated(unsafe) static var videoPrefix = ""
+
+    /// prefijo + fecha y hora, como GCam (AGC_20261206_193512).
+    private static func fileName(_ prefix: String, _ ext: String) -> String? {
+        guard !prefix.isEmpty else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        return "\(prefix)\(f.string(from: Date())).\(ext)"
+    }
+
     /// Guarda la foto; con `rawDNG` agrega también el RAW del frame base (opción
     /// "Guardar RAW + JPEG" de GCam) como recurso alternativo del mismo asset.
     static func saveImage(_ data: Data, rawDNG: Data? = nil, location: CLLocation? = nil,
                           completion: @escaping (Result<Void, Error>) -> Void) {
         save(completion: completion) { request in
             request.location = location
-            request.addResource(with: .photo, data: data, options: nil)
+            let photo = PHAssetResourceCreationOptions()
+            photo.originalFilename = fileName(photoPrefix, "HEIC")
+            request.addResource(with: .photo, data: data, options: photo)
             if let rawDNG {
                 let o = PHAssetResourceCreationOptions()
                 o.uniformTypeIdentifier = "com.adobe.raw-image"
+                o.originalFilename = fileName(photoPrefix, "DNG")
                 request.addResource(with: .alternatePhoto, data: rawDNG, options: o)
             }
         }
@@ -31,6 +48,7 @@ enum PhotoSaver {
             request.location = location
             let options = PHAssetResourceCreationOptions()
             options.shouldMoveFile = false
+            options.originalFilename = fileName(videoPrefix, "MOV")
             request.addResource(with: .video, fileURL: url, options: options)
         }
     }

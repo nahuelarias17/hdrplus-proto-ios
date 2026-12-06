@@ -454,6 +454,10 @@ final class BurstSession {
                 report.extra = [report.extra, "LUT \(lut)"].filter { !$0.isEmpty }.joined(separator: " · ")
             }
         }
+        if let wm = tuning.watermark, wm.style != .none {
+            out = Watermark.apply(wm, to: out)
+            out = out.transformed(by: CGAffineTransform(translationX: -out.extent.minX, y: -out.extent.minY))
+        }
         // Calidad del modo (pref_quality_hdr / pref_quality_ns / pref_qjpg de LMC).
         var heifOptions: [CIImageRepresentationOption: Any] = [:]
         if tuning.heicQuality > 0 {

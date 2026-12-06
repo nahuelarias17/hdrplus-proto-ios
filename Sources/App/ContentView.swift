@@ -151,6 +151,8 @@ final class AppModel: ObservableObject {
         if settings.saveLocation { location.start() }
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
         camera.muteShutter = settings.shutterMuted
+        PhotoSaver.photoPrefix = settings.output.photoPrefix
+        PhotoSaver.videoPrefix = settings.output.videoPrefix
         camera.start(mode: mode, video: settings.video)
         applyButtonEffects()
         updateLivePortrait()
@@ -164,6 +166,8 @@ final class AppModel: ObservableObject {
     private func settingsChanged(from old: AppSettings) {
         settings.save()
         camera.muteShutter = settings.shutterMuted
+        PhotoSaver.photoPrefix = settings.output.photoPrefix
+        PhotoSaver.videoPrefix = settings.output.videoPrefix
         if settings.saveLocation != old.saveLocation {
             if settings.saveLocation { location.start() } else { location.stop() }
         }
@@ -274,6 +278,7 @@ final class AppModel: ObservableObject {
     }
 
     func toggle(_ b: LMCButton) {
+        if settings.output.hapticButtons { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
         var bs = settings.buttons
         switch b {
         case .af:
@@ -342,6 +347,13 @@ final class AppModel: ObservableObject {
             let w = UIScreen.main.bounds.width, h = w * 4 / 3
             focusPoint = CGPoint(x: base.screen.x - (p.y - base.dev.y) * w, y: base.screen.y + (p.x - base.dev.x) * h)
         }
+    }
+
+    /// Guarda la config propia como XML (queda en la lista) y la devuelve para compartir.
+    func exportConfig(name: String) -> URL? {
+        let url = ConfigExporter.save(name: name, settings: settings, tuning: tuning)
+        refreshPack()
+        return url
     }
 
     func importXML(_ urls: [URL]) -> String {
@@ -459,6 +471,7 @@ final class AppModel: ObservableObject {
     // MARK: - Disparador
 
     func shutter() {
+        if settings.output.hapticShutter { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
         if isRecording || busy && mode.pipeline == .stitch { trigger(); return }
         guard !busy else { return }
         let delay = mode.pipeline == .raw ? settings.timer : 0
@@ -543,6 +556,15 @@ final class AppModel: ObservableObject {
         // Modelo de ruido: el manual de LMC (en ISO de Android) y la escala.
         if let m = t.manualNoise { t.noise = m.model(baseISO: plan.iso / max(plan.analogGain, 1e-3)) }
         if abs(t.noiseScale - 1) > 0.01 { t.noise = t.noise.scaled(t.noiseScale) }
+        // Marca de agua (AGC): título, logo y datos de la toma.
+        let o = settings.output
+        if o.watermark != .none {
+            let d = plan.durationSeconds
+            let shutterText = d >= 1 ? String(format: "%.1f s", d) : "1/\(Int((1 / max(d, 1e-4)).rounded())) s"
+            let info = o.watermarkInfo ? "ISO \(Int(plan.iso.rounded())) · \(shutterText) · \(plan.frameCount) cuadros" : ""
+            t.watermark = WatermarkSpec(style: o.watermark, title: o.watermarkTitle.isEmpty ? "iCam" : o.watermarkTitle,
+                                        info: info, logo: o.watermarkLogo ? Watermark.loadLogo() : nil)
+        }
         pipeline.tuning = t
         let queue = processingQueue
         let state = ShotState()
@@ -1332,7 +1354,10 @@ private extension View {
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
-    private enum ImportTarget { case pack, xml }
+    private enum ImportTarget { case pack, xml, logo }
+    @State private var logoResult = ""
+    @State private var exportName = "Mi iCam"
+    @State private var exportURL: URL?
     @State private var showImporter = false
     @State private var importTarget = ImportTarget.pack
     @State private var xmlResult = ""
@@ -1552,6 +1577,41 @@ struct SettingsView: View {
                 } header: {
                     Text("Config XML de GCam")
                 }
+                Section {
+                    TextField("Nombre", text: $exportName)
+                    Button("Guardar mi config como XML") {
+                        exportURL = model.exportConfig(name: exportName)
+                    }
+                    if let url = exportURL {
+                        ShareLink(item: url) { Label("Compartir \(url.lastPathComponent)", systemImage: "square.and.arrow.up") }
+                    }
+                } header: {
+                    Text("Exportar config")
+                } footer: {
+                    Text("Guarda tus opciones con las claves de LMC y AGC (cuadros, exposición, calidad, antibanding, ruido, botones, archivos, marca de agua) y las propias de iCam. Queda en la lista de configs y la podés compartir o volver a importar.")
+                }
+                Section {
+                    TextField("Prefijo de fotos (vacío = el de iOS)", text: $model.settings.output.photoPrefix)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    TextField("Prefijo de videos (vacío = el de iOS)", text: $model.settings.output.videoPrefix)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    Toggle("Vibrar al disparar", isOn: $model.settings.output.hapticShutter)
+                    Toggle("Vibrar con los botones rápidos", isOn: $model.settings.output.hapticButtons)
+                    Picker("Marca de agua", selection: $model.settings.output.watermark) {
+                        ForEach(WatermarkStyle.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    if model.settings.output.watermark != .none {
+                        TextField("Título (vacío = iCam)", text: $model.settings.output.watermarkTitle)
+                        Toggle("Datos de la toma (ISO, tiempo, cuadros)", isOn: $model.settings.output.watermarkInfo)
+                        Toggle("Logo", isOn: $model.settings.output.watermarkLogo)
+                        Button("Elegir logo (PNG)…") { importTarget = .logo; showImporter = true }
+                        if !logoResult.isEmpty { Text(logoResult).font(.caption).foregroundColor(.secondary) }
+                    }
+                } header: {
+                    Text("Archivos y marca de agua")
+                } footer: {
+                    Text("El nombre queda como prefijo + fecha y hora (por ejemplo AGC_20261206_193512.HEIC). La marca de agua va en las fotos procesadas por iCam.")
+                }
                 Section("Avanzado") {
                     slider("Robustez del merge", $model.tuning.mergeRobustness, 0.5...20, "%.1f")
                     slider("Denoise de croma", $model.tuning.chromaDenoiseMultiplier, 0.5...4, "×%.1f")
@@ -1564,6 +1624,12 @@ struct SettingsView: View {
                           allowedContentTypes: [.item], allowsMultipleSelection: true) { r in
                 // El destino se fija al tocar el botón (antes, el cierre de la hoja lo
                 // borraba primero y el XML terminaba en el pack). Los .xml van siempre a configs.
+                if case .success(let urls) = r, importTarget == .logo, let u = urls.first {
+                    let ok = Watermark.importLogo(u)
+                    logoResult = ok ? "Logo cargado" : "No se pudo leer la imagen"
+                    if ok { model.settings.output.watermarkLogo = true }
+                    return
+                }
                 if case .success(let urls) = r {
                     let isConfig = { (u: URL) in ["xml", "agc"].contains(u.pathExtension.lowercased()) }
                     let xmls = urls.filter(isConfig)

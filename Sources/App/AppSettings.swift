@@ -40,6 +40,12 @@ struct AppSettings: Codable, Equatable {
     var look: LookPrefs?
     /// Botones rápidos estilo LMC (opcional para no perder lo guardado antes).
     var lmc: LMCButtons?
+    /// Prefijos, vibración y marca de agua.
+    var outputPrefs: OutputPrefs?
+    var output: OutputPrefs {
+        get { outputPrefs ?? OutputPrefs() }
+        set { outputPrefs = newValue }
+    }
     /// Cuadros, exposición, calidad, antibanding y ruido por modo.
     var processing: ProcessingPrefs?
     /// Obturador silencioso (opcional para no perder lo guardado antes).
