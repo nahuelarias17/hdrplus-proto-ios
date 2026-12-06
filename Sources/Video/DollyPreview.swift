@@ -47,19 +47,30 @@ final class DollyPreviewSink {
 struct DollyPreviewView: UIViewRepresentable {
     let sink: DollyPreviewSink
     let flip: Bool
+    /// true: el cuadro ya viene vertical (Retrato en vivo), sin girar.
+    var upright = false
 
     final class HostView: UIView {
         var sink: DollyPreviewSink?
         var flip = false
+        var upright = false
         override func layoutSubviews() {
             super.layoutSubviews()
             guard let l = sink?.layer else { return }
             if l.superlayer !== layer { layer.addSublayer(l) }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            l.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
             l.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            l.setAffineTransform(CGAffineTransform(rotationAngle: flip ? -.pi / 2 : .pi / 2))
+            if upright {
+                // Hasta que llega el primer cuadro se ve la cámara de abajo.
+                backgroundColor = .clear
+                l.backgroundColor = nil
+                l.bounds = CGRect(origin: .zero, size: bounds.size)
+                l.setAffineTransform(.identity)
+            } else {
+                l.bounds = CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
+                l.setAffineTransform(CGAffineTransform(rotationAngle: flip ? -.pi / 2 : .pi / 2))
+            }
             CATransaction.commit()
         }
     }
@@ -70,12 +81,14 @@ struct DollyPreviewView: UIViewRepresentable {
         v.isUserInteractionEnabled = false
         v.sink = sink
         v.flip = flip
+        v.upright = upright
         return v
     }
 
     func updateUIView(_ v: HostView, context: Context) {
         v.sink = sink
         v.flip = flip
+        v.upright = upright
         v.setNeedsLayout()
     }
 }

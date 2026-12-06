@@ -35,6 +35,8 @@ final class CameraController: NSObject, ObservableObject {
     /// Frames de video (modos timelapse, video nocturno, panorama, photo sphere).
     /// Se llama en `videoQueue`.
     var frameHandler: ((CMSampleBuffer) -> Void)?
+    /// Cuadros del visor en Retrato (vista previa del desenfoque en vivo).
+    var portraitPreviewHandler: ((CMSampleBuffer) -> Void)?
     var audioHandler: ((CMSampleBuffer) -> Void)?
 
     private let photoOutput = AVCapturePhotoOutput()
@@ -179,6 +181,26 @@ final class CameraController: NSObject, ObservableObject {
         photoOutput.isDepthDataDeliveryEnabled = m == .portrait && photoOutput.isDepthDataDeliverySupported
         photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isDepthDataDeliveryEnabled
             && photoOutput.isPortraitEffectsMatteDeliverySupported
+        if m == .portrait {
+            // Cuadros del visor para mostrar el desenfoque en vivo.
+            videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            videoDataOutput.alwaysDiscardsLateVideoFrames = true
+            videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
+            if session.canAddOutput(videoDataOutput) {
+                session.addOutput(videoDataOutput)
+                if let c = videoDataOutput.connection(with: .video) {
+                    if #available(iOS 17.0, *) {
+                        if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
+                    } else if c.isVideoOrientationSupported {
+                        c.videoOrientation = .portrait
+                    }
+                    if c.isVideoMirroringSupported {
+                        c.automaticallyAdjustsVideoMirroring = false
+                        c.isVideoMirrored = useFront
+                    }
+                }
+            }
+        }
         session.commitConfiguration()
 
         // Cámara virtual (doble): en Retrato se fija la lente principal. Si al hacer
@@ -702,7 +724,7 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapt
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         if output === videoDataOutput {
-            frameHandler?(sampleBuffer)
+            if let h = frameHandler { h(sampleBuffer) } else { portraitPreviewHandler?(sampleBuffer) }
         } else {
             audioHandler?(sampleBuffer)
         }

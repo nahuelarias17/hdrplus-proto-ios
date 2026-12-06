@@ -1,0 +1,130 @@
+import AVFoundation
+import CoreImage
+import Vision
+
+/// Vista previa de Retrato en vivo: el visor muestra el desenfoque con el valor
+/// actual del control, como la cámara del iPhone. Usa la segmentación de
+/// personas de Vision y, si no hay persona, la máscara de "levantar sujeto"
+/// (objetos). Es una aproximación rápida (desenfoque gaussiano con máscara); la
+/// foto final usa el bokeh completo de PortraitProcessor.
+final class LivePortrait {
+    let sink = DollyPreviewSink()
+
+    private let ci = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])
+    private let visionQueue = DispatchQueue(label: "liveportrait.vision", qos: .userInitiated)
+    private let lock = NSLock()
+    private var mask: CIImage?           // 1 = sujeto, en coordenadas del cuadro
+    private var busy = false
+    private var blur: Float = 0.012
+    private var minBlur: Float = 0.6
+    private var pool: CVPixelBufferPool?
+    private var poolSize = CGSize.zero
+    private var lastObjectMask = Date.distantPast
+
+    func update(blur: Float, minBlur: Float) {
+        lock.lock(); self.blur = blur; self.minBlur = minBlur; lock.unlock()
+    }
+
+    func clear() {
+        lock.lock(); mask = nil; lock.unlock()
+        sink.clear()
+    }
+
+    /// Cola de video.
+    func handle(_ sample: CMSampleBuffer) {
+        guard let pb = CMSampleBufferGetImageBuffer(sample) else { return }
+        lock.lock()
+        let launch = !busy
+        if launch { busy = true }
+        let m = mask, r = blur, mb = minBlur
+        lock.unlock()
+        if launch {
+            visionQueue.async { [self] in
+                let newMask = computeMask(pb)
+                lock.lock()
+                if let newMask { mask = newMask }
+                busy = false
+                lock.unlock()
+            }
+        }
+
+        // Se trabaja a la mitad: el visor no necesita más y así va fluido.
+        let full = CIImage(cvPixelBuffer: pb)
+        let s: CGFloat = 0.5
+        let img = full.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        let size = CGSize(width: img.extent.width.rounded(.down), height: img.extent.height.rounded(.down))
+        var output = img
+        if let m {
+            let e = m.extent
+            let fitted = m.transformed(by: CGAffineTransform(scaleX: size.width / e.width, y: size.height / e.height))
+            // Cantidad de desenfoque: el fondo entero (1) y el sujeto nada; con un
+            // piso para que el borde no quede duro.
+            let bg = fitted.applyingFilter("CIColorMatrix", [
+                "inputRVector": CIVector(x: -1, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: -1, y: 0, z: 0, w: 0),
+                "inputBVector": CIVector(x: -1, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: 1, y: 1, z: 1, w: 0),
+            ]).applyingGaussianBlur(sigma: 2).cropped(to: img.extent)
+            let radius = CGFloat(r) * size.width * (0.5 + 0.5 * CGFloat(max(mb, 0.3)))
+            output = img.clampedToExtent()
+                .applyingFilter("CIMaskedVariableBlur", ["inputMask": bg, "inputRadius": radius])
+                .cropped(to: img.extent)
+        }
+        guard let out = buffer(size) else { return }
+        ci.render(output, to: out, bounds: CGRect(origin: .zero, size: size), colorSpace: nil)
+        sink.show(out, at: CMSampleBufferGetPresentationTimeStamp(sample))
+    }
+
+    private func computeMask(_ pb: CVPixelBuffer) -> CIImage? {
+        let handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
+        let seg = VNGeneratePersonSegmentationRequest()
+        seg.qualityLevel = .balanced
+        seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        try? handler.perform([seg])
+        if let m = seg.results?.first?.pixelBuffer, coverage(m) > 0.01 {
+            return CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()])
+        }
+        // Objetos: la máscara de sujeto es más pesada; unas 4 veces por segundo.
+        guard #available(iOS 17.0, *), Date().timeIntervalSince(lastObjectMask) > 0.25 else { return nil }
+        lastObjectMask = Date()
+        let fg = VNGenerateForegroundInstanceMaskRequest()
+        try? handler.perform([fg])
+        if let obs = fg.results?.first,
+           let m = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
+            return CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()])
+        }
+        return nil
+    }
+
+    private func buffer(_ size: CGSize) -> CVPixelBuffer? {
+        if pool == nil || poolSize != size {
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: Int(size.width),
+                kCVPixelBufferHeightKey as String: Int(size.height),
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            ]
+            pool = nil
+            CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
+            poolSize = size
+        }
+        guard let pool else { return nil }
+        var pb: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb)
+        return pb
+    }
+
+    private func coverage(_ pb: CVPixelBuffer) -> Float {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return 0 }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        let row = CVPixelBufferGetBytesPerRow(pb)
+        let p = base.assumingMemoryBound(to: UInt8.self)
+        var n = 0
+        for y in stride(from: 0, to: h, by: 4) {
+            for x in stride(from: 0, to: w, by: 4) where p[y * row + x] > 127 { n += 1 }
+        }
+        return Float(n) / Float(max((w / 4) * (h / 4), 1))
+    }
+}

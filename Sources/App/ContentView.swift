@@ -23,6 +23,7 @@ final class AppModel: ObservableObject {
                                              saturation: tuning.lookSaturation, clarity: tuning.lookClarity,
                                              sharpen: tuning.sharpenGlobalScale)
             if settings.look != look { settings.look = look }
+            livePortrait.update(blur: tuning.portraitBlur, minBlur: tuning.portraitMinBlur)
         }
     }
     @Published var settings = AppSettings.load() {
@@ -49,12 +50,18 @@ final class AppModel: ObservableObject {
     /// Zoom mágico grabando: se muestra el resultado real (no nil = activo; true = dado vuelta).
     @Published var dollyFlip: Bool?
     let dollySink = DollyPreviewSink()
+    /// Retrato: el visor muestra el desenfoque en vivo.
+    let livePortrait = LivePortrait()
+    @Published var livePortraitOn = false
     @Published var torch = false { didSet { camera.setTorch(torch) } }
     @Published var packSummary = GCamPack.summary
     @Published var xmlConfigs: [String] = GCamXMLStore.list()
     @Published private(set) var xmlConfig: GCamXMLConfig?
     @Published var mode: CaptureMode = .photo {
-        didSet { if mode != oldValue { focusPoint = nil; modeChanged() } }
+        didSet {
+            if mode != oldValue { focusPoint = nil; modeChanged() }
+            updateLivePortrait()
+        }
     }
 
     let camera = CameraController()
@@ -108,6 +115,7 @@ final class AppModel: ObservableObject {
         if settings.saveLocation { location.start() }
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
         camera.start(mode: mode, video: settings.video)
+        updateLivePortrait()
         do {
             pipeline = try HDRPlusPipeline(tuning: tuning)
         } catch {
@@ -182,6 +190,19 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: - Gestos y controles
+
+    private func updateLivePortrait() {
+        if mode == .portrait {
+            let lp = livePortrait
+            lp.update(blur: tuning.portraitBlur, minBlur: tuning.portraitMinBlur)
+            camera.portraitPreviewHandler = { lp.handle($0) }
+            livePortraitOn = true
+        } else {
+            camera.portraitPreviewHandler = nil
+            livePortrait.clear()
+            livePortraitOn = false
+        }
+    }
 
     private var focusHide: DispatchWorkItem?
 
@@ -590,6 +611,13 @@ struct ContentView: View {
                 .scaleEffect(model.previewScale)
                 .ignoresSafeArea()
                 .clipped()
+            if model.livePortraitOn && model.mode == .portrait {
+                DollyPreviewView(sink: model.livePortrait.sink, flip: false, upright: true)
+                    .scaleEffect(model.previewScale)
+                    .ignoresSafeArea()
+                    .clipped()
+                    .allowsHitTesting(false)
+            }
             if let flip = model.dollyFlip {
                 DollyPreviewView(sink: model.dollySink, flip: flip)
                     .ignoresSafeArea()

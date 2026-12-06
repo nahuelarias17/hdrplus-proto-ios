@@ -75,6 +75,11 @@ final class PortraitProcessor {
             if let obs = fg.results?.first,
                let pb = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
                 mask = CIImage(cvPixelBuffer: pb)
+                // Objetos: la máscara de "levantar sujeto" de Apple es de resolución
+                // completa y con buen borde; se usa como matte fino igual que la de
+                // una persona (antes el recorte salía de la profundidad gruesa y
+                // comía o agregaba pedazos).
+                fineMatte = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()])
                 result.subject = "sujeto"
             }
         }
