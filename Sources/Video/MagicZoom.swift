@@ -41,7 +41,7 @@ final class MagicZoomTracker {
     /// `cut margin` (0x878 = 0.1 en el constructor de DollyZoomPipeline).
     static let cutMargin: CGFloat = 0.1
     /// smoothTransParams, modo 1.
-    static let emaPrevious: CGFloat = 0.2
+    static let emaPrevious: CGFloat = 0.05
 
     private let visionQueue = DispatchQueue(label: "magiczoom.vision", qos: .userInitiated)
     private let lock = NSLock()
@@ -112,7 +112,7 @@ final class MagicZoomTracker {
             }
         }
         // Resorte críticamente amortiguado (~0.3 s), igual a 30 o 60 fps.
-        let omega: CGFloat = 2 * .pi / 0.3 * 0.5
+        let omega: CGFloat = 2 * .pi / 0.14
         let d = min(max(dt, 1.0 / 120), 0.1)
         func spring(_ x: inout CGFloat, _ v: inout CGFloat, _ goal: CGFloat) {
             v += (omega * omega * (goal - x) - 2 * omega * v) * d

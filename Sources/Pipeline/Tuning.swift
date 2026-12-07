@@ -111,7 +111,7 @@ struct Tuning {
     var portraitDepthGain: Float = 3.0
     /// Desenfoque mínimo de todo lo que no es la persona (0…1 del radio máximo),
     /// como GCam: el fondo se desenfoca aunque la profundidad diga que está cerca.
-    var portraitMinBlur: Float = 0.6
+    var portraitMinBlur: Float = 0.05
     /// Desenfoque automático (por defecto): más cerca el sujeto, más desenfoque,
     /// como pasa con una lente real. Si no, se usa portraitBlur (apertura elegida).
     var portraitBlurAuto = true

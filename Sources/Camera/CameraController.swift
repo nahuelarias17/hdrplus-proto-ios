@@ -545,9 +545,9 @@ final class CameraController: NSObject, ObservableObject {
             // resolución extra es la que se gasta al acercar.
             vs.fps = 60
             vs.resolution = .uhd4k
-            // La estabilización más fuerte disponible (cinematicExtended → cinematic →
-            // standard): el seguimiento de la persona trabaja sobre cuadros ya quietos.
-            vs.stabilization = .active
+            // Estabilización estándar: la "active" (cinematicExtended) suma 150–250 ms de retraso.
+            // El seguimiento de la persona ya suaviza el encuadre.
+            vs.stabilization = .standard
         default:
             vs.fps = 30
             vs.resolution = .hd1080
