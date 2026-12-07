@@ -1295,9 +1295,19 @@ struct ContentView: View {
             VStack(spacing: 8) {
                 topBar
                 if !model.isRecording { quickButtons }
-                Spacer()
-                sideControls
-                if showLook && model.mode.isPhoto && !model.isRecording { lookPanel }
+                // Lo del medio (deslizadores y panel de ajustes) va superpuesto: si no entra,
+                // tapa el visor en vez de empujar la barra de arriba debajo del reloj.
+                Color.clear
+                    .frame(maxHeight: .infinity)
+                    .overlay(alignment: .bottom) {
+                        VStack(spacing: 8) {
+                            if showLook && model.mode.isPhoto && !model.isRecording {
+                                lookPanel
+                            } else {
+                                sideControls
+                            }
+                        }
+                    }
                 messages
                 zoomBar
                 modePicker
@@ -1480,14 +1490,6 @@ struct ContentView: View {
                         ForEach([6, 9, 12, 15, 20, 30, 45, 60], id: \.self) { Text("\($0) cuadros").tag($0) }
                     }
                 } label: { Label("\(model.tuning.nightFrameCount)", systemImage: "square.stack.3d.up").chip() }
-            }
-        }
-        if m == .photo || m == .portrait {
-            // Noche automática: "Noche" resaltado = la próxima foto sale con la ráfaga de Noche.
-            Button { model.toggleNightAuto() } label: {
-                Label(!model.settings.nightAuto ? "Noche no" : (model.nightWillApply ? "Noche" : "Noche auto"),
-                      systemImage: model.settings.nightAuto ? "moon.fill" : "moon")
-                    .chip(highlight: model.nightWillApply)
             }
         }
         if m == .photo || m == .highRes {
@@ -1835,8 +1837,14 @@ struct ContentView: View {
                     Circle().fill(model.busy ? Color.gray : Color(white: 0.15)).frame(width: 64, height: 64)
                     Image(systemName: model.astroActive ? "sparkles" : "moon.fill").foregroundColor(.yellow).font(.title2)
                 } else {
-                    Circle().fill(model.busy ? Color.gray : Color.white).frame(width: 64, height: 64)
-                    if model.mode != .photo {
+                    // Como GCam: con poca luz, Foto y Retrato pasan solos a Noche y el
+                    // obturador lo muestra con la luna.
+                    let night = (model.mode == .photo || model.mode == .portrait) && model.nightWillApply
+                    Circle().fill(model.busy ? Color.gray : (night ? Color(white: 0.15) : Color.white))
+                        .frame(width: 64, height: 64)
+                    if night {
+                        Image(systemName: "moon.fill").foregroundColor(.yellow).font(.title2)
+                    } else if model.mode != .photo {
                         Image(systemName: model.mode.icon).foregroundColor(.black.opacity(0.5))
                     }
                 }
