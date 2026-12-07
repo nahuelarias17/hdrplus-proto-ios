@@ -63,6 +63,8 @@ struct PipelineReport {
     var faces = -1
     var extra = ""
     var seconds: Double = 0
+    /// Retrato editable: la foto sin desenfocar, con profundidad y matte adentro.
+    var original: Data?
 
     var summary: String {
         var s = String(format: "%@ · %d frames · base #%d · SNR %.1f → %.1f · ganancia ×%.2f · %.1f s",
@@ -81,6 +83,12 @@ struct OutputOptions {
     /// Ancho/alto deseado (0 = el del sensor).
     var aspect: Float = 0
     var mirror = false
+    /// Metadatos de la toma (EXIF/TIFF) que se escriben en el HEIC.
+    var metadata: [String: Any] = [:]
+    /// Retrato: guardar también la versión nítida con la disparidad real y el matte,
+    /// para cambiar el desenfoque o el foco después en Fotos / Google Fotos.
+    var editableOriginal = false
+    var disparity: CIImage?
 
     func apply(to image: CIImage) -> CIImage {
         var out = image
@@ -519,6 +527,7 @@ final class BurstSession {
         cb.waitUntilCompleted()
 
         var final = cur
+        var sharp: MTLTexture?
         if portraitMode {
             progress("Retrato: segmentando y desenfocando…")
             let r = try p.portrait.process(source: cur, destination: other, tuning: tuning, depth: depth, matte: matte)
@@ -526,6 +535,7 @@ final class BurstSession {
             report.extra = "\(r.subject)" + (r.appleMatte ? " · matte" : "") + (r.hardwareDepth ? " · prof. cámara" : "")
                 + (r.refined ? " · refinada GCam" : "") + " · " + r.extra
             final = other
+            if output.editableOriginal { sharp = cur }
         } else if plan.kind == .night || plan.kind == .astro {
             progress("Cielo: segmentando y limpiando…")
             if let how = try p.sky.process(source: cur, destination: other, kind: plan.kind, tuning: tuning) {
@@ -540,13 +550,28 @@ final class BurstSession {
            let stats = RN8PLook.measure(measured, context: p.decoder.ciContext) {
             progress("Look RN8P…")
             var rp = RN8PLook.params(stats)
-            let dst = final === cur ? other : cur
+            // Con la nítida guardada (está en cur), el retrato va a una textura nueva
+            // y la nítida recibe el mismo look en other.
+            let extra: MTLTexture? = sharp == nil ? nil : {
+                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: final.pixelFormat, width: final.width,
+                                                                 height: final.height, mipmapped: false)
+                d.usage = [.shaderRead, .shaderWrite]
+                return p.metal.device.makeTexture(descriptor: d)
+            }()
+            let dst = extra ?? (final === cur ? other : cur)
             guard let cb3 = p.metal.queue.makeCommandBuffer(),
                   let enc3 = cb3.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
             enc3.setTexture(final, index: 0)
             enc3.setTexture(dst, index: 1)
             enc3.setBytes(&rp, length: MemoryLayout<RN8PParams>.stride, index: 0)
             p.metal.dispatch(enc3, "rn8p_match", width: width, height: height)
+            if let s0 = sharp, extra != nil {
+                enc3.setTexture(s0, index: 0)
+                enc3.setTexture(other, index: 1)
+                enc3.setBytes(&rp, length: MemoryLayout<RN8PParams>.stride, index: 0)
+                p.metal.dispatch(enc3, "rn8p_match", width: width, height: height)
+                sharp = other
+            } else if extra == nil { sharp = nil }
             enc3.endEncoding()
             cb3.commit()
             cb3.waitUntilCompleted()
@@ -556,7 +581,23 @@ final class BurstSession {
         }
 
         progress("Codificando HEIC…")
-        guard var out = CIImage(mtlTexture: final, options: [.colorSpace: srgb]) else { throw PipelineError.output }
+        let heic = try encode(final, srgb: srgb, note: true, caras: caras)
+        if let sharp {
+            progress("Retrato editable: guardando la original con profundidad…")
+            report.original = try? encode(sharp, srgb: srgb, note: false, caras: caras, withDepth: true)
+        }
+        report.seconds = Date().timeIntervalSince(start)
+        return (heic, report)
+    }
+
+    /// Terminado (recorte, AWB, upscale, LUT, marca de agua) y HEIC con metadatos.
+    /// `withDepth`: agrega la disparidad y el matte como datos auxiliares (retrato editable).
+    private func encode(_ tex: MTLTexture, srgb: CGColorSpace, note: Bool, caras: Int,
+                        withDepth: Bool = false) throws -> Data {
+        var report = self.report
+        defer { if note { self.report = report } }
+        guard var out = CIImage(mtlTexture: tex, options: [.colorSpace: srgb]) else { throw PipelineError.output }
+        let baseSize = out.extent.size
         out = output.apply(to: out)
         // El balance de "mundo gris" tiñe la piel ante fondos de color y aplana el cielo en astro.
         if tuning.recomputeWB, !portraitMode, plan.kind != .astro, caras == 0, report.faces <= 0 {
@@ -599,12 +640,28 @@ final class BurstSession {
             heifOptions[CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)] =
                 Double(min(tuning.heicQuality, 100)) / 100
         }
+        if withDepth {
+            // Misma geometría que la foto: llevar al tamaño de la foto, recortar igual y bajar.
+            func aux(_ m: CIImage) -> CIImage {
+                let e = m.extent
+                var a = m.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+                    .transformed(by: CGAffineTransform(scaleX: baseSize.width / e.width, y: baseSize.height / e.height))
+                a = output.apply(to: a)
+                let k = min(768 / max(a.extent.width, a.extent.height), 1)
+                a = a.transformed(by: CGAffineTransform(scaleX: k, y: k))
+                return a.transformed(by: CGAffineTransform(translationX: -a.extent.minX, y: -a.extent.minY))
+            }
+            if let d = output.disparity { heifOptions[.disparityImage] = aux(d) }
+            if let m = matte { heifOptions[.portraitEffectsMatteImage] = aux(m) }
+        }
+        var props = output.metadata
+        props[kCGImagePropertyOrientation as String] = 1
+        out = out.settingProperties(props)
         guard let heic = p.decoder.ciContext.heifRepresentation(of: out, format: .RGBA8, colorSpace: srgb,
                                                                 options: heifOptions) else {
             throw PipelineError.output
         }
-        report.seconds = Date().timeIntervalSince(start)
-        return (heic, report)
+        return heic
     }
 
     /// AWB sobre la foto fusionada: mundo gris (promedio en lineal) mezclado

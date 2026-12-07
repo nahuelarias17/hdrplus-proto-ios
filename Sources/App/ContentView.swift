@@ -721,15 +721,71 @@ final class AppModel: ObservableObject {
         camera.freezeExposure()
         if mode == .portrait {
             message = "Retrato: midiendo profundidad…"
-            camera.captureDepth { [weak self] depth, matte in
-                Task { @MainActor in self?.startBurst(depth: depth, matte: matte) }
+            camera.captureDepth { [weak self] depth, matte, disparity in
+                Task { @MainActor in self?.startBurst(depth: depth, matte: matte, disparity: disparity) }
             }
         } else {
             startBurst(depth: nil, matte: nil)
         }
     }
 
-    private func startBurst(depth: CIImage?, matte: CIImage?) {
+    /// Nombre comercial del iPhone para el EXIF (Fotos lo muestra en la información).
+    private static let deviceModel: String = {
+        var u = utsname()
+        uname(&u)
+        let id = withUnsafeBytes(of: &u.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let names = ["iPhone15,2": "iPhone 14 Pro", "iPhone15,3": "iPhone 14 Pro Max",
+                     "iPhone16,1": "iPhone 15 Pro", "iPhone16,2": "iPhone 15 Pro Max",
+                     "iPhone17,1": "iPhone 16 Pro", "iPhone17,2": "iPhone 16 Pro Max",
+                     "iPhone17,3": "iPhone 16", "iPhone17,4": "iPhone 16 Plus",
+                     "iPhone15,4": "iPhone 15", "iPhone15,5": "iPhone 15 Plus"]
+        return names[id] ?? id
+    }()
+
+    /// EXIF/TIFF de la toma: exposición, ISO, apertura y focal reales, fecha y equipo.
+    /// En Retrato, la apertura elegida (simulada) va en el comentario y en la descripción.
+    private func shotMetadata(_ plan: ExposurePlan, cropZoom: Float) -> [String: Any] {
+        let lens = camera.lensInfo
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        let now = f.string(from: Date())
+        f.dateFormat = "xxx"
+        let offset = f.string(from: Date())
+        let lensName = camera.useFront ? "cámara frontal" : "cámara trasera"
+        var exif: [String: Any] = [
+            kCGImagePropertyExifExposureTime as String: plan.durationSeconds,
+            kCGImagePropertyExifISOSpeedRatings as String: [Int(Double(plan.iso).rounded())],
+            kCGImagePropertyExifFNumber as String: Double(lens.fNumber),
+            kCGImagePropertyExifApertureValue as String: 2 * log2(Double(max(lens.fNumber, 0.5))),
+            kCGImagePropertyExifFocalLenIn35mmFilm as String: Int((lens.focal35 * max(cropZoom, 1)).rounded()),
+            kCGImagePropertyExifDateTimeOriginal as String: now,
+            kCGImagePropertyExifDateTimeDigitized as String: now,
+            kCGImagePropertyExifOffsetTimeOriginal as String: offset,
+            kCGImagePropertyExifLensMake as String: "Apple",
+            kCGImagePropertyExifLensModel as String: "\(Self.deviceModel) \(lensName) f/\(String(format: "%.2f", lens.fNumber))",
+        ]
+        var tiff: [String: Any] = [
+            kCGImagePropertyTIFFMake as String: "Apple",
+            kCGImagePropertyTIFFModel as String: Self.deviceModel,
+            kCGImagePropertyTIFFSoftware as String: "iCam",
+            kCGImagePropertyTIFFDateTime as String: now,
+        ]
+        if mode == .portrait {
+            let text = "Retrato iCam · desenfoque \(portraitApertureText)"
+            exif[kCGImagePropertyExifUserComment as String] = text
+            tiff[kCGImagePropertyTIFFImageDescription as String] = text
+        }
+        return [kCGImagePropertyExifDictionary as String: exif, kCGImagePropertyTIFFDictionary as String: tiff]
+    }
+
+    /// Apertura simulada del Retrato, como la muestra el chip.
+    var portraitApertureText: String {
+        tuning.portraitBlurAuto ? "f/ Auto"
+            : String(format: "f/%.1f", 0.0168 / max(tuning.portraitBlur, 0.001))
+    }
+
+    private func startBurst(depth: CIImage?, matte: CIImage?, disparity: CIImage? = nil) {
         guard let pipeline else { endFlash(); busy = false; return }
         var t = tuning
         t.mgcTone = settings.mgcTone
@@ -792,6 +848,12 @@ final class AppModel: ObservableObject {
         // Recorte al final (después del retrato): profundidad y matte salen de una
         // toma a 1×, con el mismo campo que el RAW.
         output.cropDoneInPipeline = false
+        output.metadata = shotMetadata(plan, cropZoom: rawZoom)
+        if mode == .portrait {
+            output.editableOriginal = true
+            output.disparity = disparity
+        }
+        let apertureText = portraitApertureText
         let session = pipeline.makeSession(plan: plan, portraitMode: mode == .portrait || (mode == .macro && settings.macroBokeh), depth: depth, matte: matte,
                                            output: output) { text in
             Task { @MainActor [weak self] in self?.message = text }
@@ -833,7 +895,8 @@ final class AppModel: ObservableObject {
                     let out = try session.finish()
                     let image = UIImage(data: out.heic)
                     Task { @MainActor in
-                        self?.saveFinished(out.heic, image: image, summary: out.report.summary, raw: state.firstDNG)
+                        self?.saveFinished(out.heic, image: image, summary: out.report.summary, raw: state.firstDNG,
+                                           original: out.report.original, aperture: apertureText)
                     }
                 } catch {
                     Task { @MainActor in
@@ -845,14 +908,15 @@ final class AppModel: ObservableObject {
         })
     }
 
-    private func saveFinished(_ data: Data?, image: UIImage?, summary: String, raw: Data? = nil) {
+    private func saveFinished(_ data: Data?, image: UIImage?, summary: String, raw: Data? = nil,
+                              original: Data? = nil, aperture: String = "") {
         guard let data else {
             message = "No se pudo capturar"
             busy = false
             return
         }
         let loc = settings.saveLocation ? location.last : nil
-        PhotoSaver.saveImage(data, rawDNG: raw, location: loc) { saved in
+        let onSaved: (Result<Void, Error>) -> Void = { saved in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.lastImage = image
@@ -868,6 +932,12 @@ final class AppModel: ObservableObject {
                     self.retrySave(data, image: image, error: e, location: loc)
                 }
             }
+        }
+        if let original {
+            PhotoSaver.savePortrait(original: original, rendered: data, aperture: aperture, rawDNG: raw,
+                                    location: loc, completion: onSaved)
+        } else {
+            PhotoSaver.saveImage(data, rawDNG: raw, location: loc, completion: onSaved)
         }
     }
 

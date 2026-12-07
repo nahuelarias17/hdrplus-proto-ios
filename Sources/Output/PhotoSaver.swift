@@ -35,6 +35,49 @@ enum PhotoSaver {
         }
     }
 
+    /// Retrato editable, como guarda el Retrato la cámara de Apple: el recurso original es la
+    /// foto nítida con la disparidad y el matte adentro, y el desenfoque de iCam va como
+    /// edición (ajuste + versión editada). Fotos muestra el desenfoque; "Revertir" vuelve a la
+    /// nítida, y las apps que leen la profundidad pueden rehacer el foco y la apertura.
+    /// Si Fotos no acepta el conjunto, se guarda la foto desenfocada sola (no se pierde nada).
+    static func savePortrait(original: Data, rendered: Data, aperture: String, rawDNG: Data? = nil,
+                             location: CLLocation? = nil, completion: @escaping (Result<Void, Error>) -> Void) {
+        let info: [String: Any] = ["apertura": aperture, "app": "iCam", "version": 1]
+        let adjustment: [String: Any] = [
+            "adjustmentFormatIdentifier": (Bundle.main.bundleIdentifier ?? "icam") + ".portrait",
+            "adjustmentFormatVersion": "1.0",
+            "adjustmentBaseVersion": 0,
+            "adjustmentEditorBundleID": Bundle.main.bundleIdentifier ?? "icam",
+            "adjustmentTimestamp": Date(),
+            "adjustmentData": (try? JSONSerialization.data(withJSONObject: info)) ?? Data(),
+        ]
+        guard let plist = try? PropertyListSerialization.data(fromPropertyList: adjustment, format: .xml, options: 0) else {
+            saveImage(rendered, rawDNG: rawDNG, location: location, completion: completion)
+            return
+        }
+        save(completion: { result in
+            if case .failure(let e) = result {
+                ShotLog.write("RETRATO editable rechazado por Fotos (\((e as NSError).domain) \((e as NSError).code)): se guarda solo el desenfocado")
+                saveImage(rendered, rawDNG: rawDNG, location: location, completion: completion)
+            } else {
+                completion(result)
+            }
+        }) { request in
+            request.location = location
+            let photo = PHAssetResourceCreationOptions()
+            photo.originalFilename = fileName(photoPrefix, "HEIC")
+            request.addResource(with: .photo, data: original, options: photo)
+            request.addResource(with: .adjustmentData, data: plist, options: nil)
+            request.addResource(with: .fullSizePhoto, data: rendered, options: nil)
+            if let rawDNG {
+                let o = PHAssetResourceCreationOptions()
+                o.uniformTypeIdentifier = "com.adobe.raw-image"
+                o.originalFilename = fileName(photoPrefix, "DNG")
+                request.addResource(with: .alternatePhoto, data: rawDNG, options: o)
+            }
+        }
+    }
+
     static func saveHEIC(_ data: Data, completion: @escaping (Result<Void, Error>) -> Void) {
         saveImage(data, completion: completion)
     }

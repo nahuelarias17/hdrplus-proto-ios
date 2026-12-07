@@ -718,11 +718,11 @@ final class CameraController: NSObject, ObservableObject {
             } else {
                 publishAudio("Este iPhone no entrega video de 10 bits en este modo")
             }
-            var log = "VIDEO HDR: cámara (device?.localizedName ?? "-"), salida (avail.map { String(format: "%08x", $0) })"
+            var log = "VIDEO HDR: cámara \(device?.localizedName ?? "-"), salida \(avail.map { String(format: "%08x", $0) })"
             if #available(iOS 17.0, *), let d = device {
-                log += ", Apple Log activo (d.activeColorSpace == .appleLog), formatos Log (d.formats.filter { $0.supportedColorSpaces.contains(.appleLog) }.count)"
+                log += ", Apple Log activo \(d.activeColorSpace == .appleLog), formatos Log \(d.formats.filter { $0.supportedColorSpaces.contains(.appleLog) }.count)"
             }
-            ShotLog.write(log + ", listo (pixelHDRReady)")
+            ShotLog.write(log + ", listo \(pixelHDRReady)")
         }
         if let dev = device {
             setZoom(dev, 1)
@@ -1114,22 +1114,47 @@ final class CameraController: NSObject, ObservableObject {
     /// Retrato: una toma procesada con profundidad (cámara doble) antes de la ráfaga RAW.
     /// Devuelve la disparidad normalizada a [0, 1] (1 = cerca) y el matte de persona
     /// de Apple (pelo incluido), los dos derechos.
-    func captureDepth(completion: @escaping @Sendable (CIImage?, CIImage?) -> Void) {
+    /// El tercer valor es la disparidad real (1/m, derecha), para guardarla en el archivo
+    /// y que Fotos / Google Fotos puedan volver a enfocar o cambiar el desenfoque.
+    func captureDepth(completion: @escaping @Sendable (CIImage?, CIImage?, CIImage?) -> Void) {
         sessionQueue.async {
-            guard self.photoOutput.isDepthDataDeliveryEnabled else { completion(nil, nil); return }
+            guard self.photoOutput.isDepthDataDeliveryEnabled else { completion(nil, nil, nil); return }
             let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
             s.isDepthDataDeliveryEnabled = true
             s.isPortraitEffectsMatteDeliveryEnabled = self.photoOutput.isPortraitEffectsMatteDeliveryEnabled
             let d = SinglePhotoDelegate { [weak self] photo in
                 self?.sessionQueue.async { self?.singleDelegate = nil }
-                completion(photo.flatMap(Self.normalizedDepth), photo.flatMap(Self.matte))
+                // La disparidad real se copia antes: normalizedDepth reescribe el mapa.
+                let raw = photo.flatMap(Self.rawDisparity)
+                completion(photo.flatMap(Self.normalizedDepth), photo.flatMap(Self.matte), raw)
             }
             self.singleDelegate = d
             self.safeCapture(s, d) { _ in
                 self.singleDelegate = nil
-                completion(nil, nil)
+                completion(nil, nil, nil)
             }
         }
+    }
+
+    /// Disparidad en Float16 (un búfer nuevo, separado del que se normaliza), derecha.
+    private static func rawDisparity(_ photo: AVCapturePhoto) -> CIImage? {
+        guard let depth = photo.depthData?.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat16) else { return nil }
+        var img = CIImage(cvPixelBuffer: depth.depthDataMap, options: [.colorSpace: NSNull()])
+        if let o = photo.metadata[kCGImagePropertyOrientation as String] as? UInt32,
+           let orient = CGImagePropertyOrientation(rawValue: o) {
+            img = img.oriented(orient)
+        }
+        return img
+    }
+
+    /// Datos de la lente para el EXIF: apertura real y focal equivalente a 35 mm con el zoom.
+    var lensInfo: (fNumber: Float, focal35: Float) {
+        guard let d = device else { return (1.78, 24) }
+        let fov = Double(d.activeFormat.videoFieldOfView) * .pi / 180
+        // El campo del formato es el de la lente más abierta del dispositivo (zoom 1).
+        let z = Double(max(d.videoZoomFactor, 1))
+        let eff = 2 * atan(tan(fov / 2) / z)
+        return (d.lensAperture, Float(18 / tan(eff / 2)))
     }
 
     private static func matte(_ photo: AVCapturePhoto) -> CIImage? {
