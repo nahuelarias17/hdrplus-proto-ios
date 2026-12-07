@@ -12,8 +12,11 @@ enum MGCTone {
     static let n = 4096
 
     /// Curva 1 (FUN_00cd7260): log2(x + 0,1) normalizada entre 0,1 y 1,1.
-    static let curve1: [Int32] = (0..<4096).map { i in
-        var v = (log2(Double(i) / 4095 + 0.1) - log2(0.1)) * (1 / (log2(1.1) - log2(0.1))) * 4095 + 0.5
+    static let curve1: [Int32] = (0..<4096).map { i -> Int32 in
+        let lo: Double = log2(0.1)
+        let k: Double = 1 / (log2(1.1) - lo)
+        let x: Double = Double(i) / 4095 + 0.1
+        var v: Double = (log2(x) - lo) * k * 4095 + 0.5
         v = min(v, 4095)
         if v <= 0 { v = 0 }
         return Int32(v)
