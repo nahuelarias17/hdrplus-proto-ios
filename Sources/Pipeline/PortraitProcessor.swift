@@ -35,6 +35,7 @@ final class PortraitProcessor {
         var refined = false
         var hardwareDepth = false
         var appleMatte = false
+        var extra = ""
     }
 
     func process(source: MTLTexture, destination: MTLTexture, tuning: Tuning,
@@ -114,24 +115,14 @@ final class PortraitProcessor {
             result.refined = true
         }
 
-        // Profundidad del sujeto: promedio donde la segmentación es alta (o el centro).
-        var sum: Float = 0, n: Float = 0
-        for i in 0..<(W * H) where segArr[i] > 0.5 {
-            sum += depthArr[i]
-            n += 1
-        }
-        if n < 50 {
-            for y in (H / 3)..<(2 * H / 3) {
-                for x in (W / 3)..<(2 * W / 3) {
-                    sum += depthArr[y * W + x]
-                    n += 1
-                }
-            }
-        }
-        let focus = sum / max(n, 1)
-        // Cantidad de desenfoque (0…1): distancia en profundidad al plano de foco.
-        let amount: [Float] = (0..<(W * H)).map { i in
-            min(max(abs(depthArr[i] - focus) * tuning.portraitDepthGain - 0.05, 0), 1)
+        // Radios de desenfoque como el Retrato de Google con una cámara
+        // (CreatePortraitModeBlurRadiusLutMonocular, MAPA §5.20.1): disparidad u8,
+        // foco y profundidad de campo del sujeto, tabla de 256 radios.
+        let lut = GooglePortraitLut.build(disparity: depthArr, confidence: conf, mask: segArr, width: W, height: H)
+        result.extra = String(format: "foco %.1f, nítido %.1f…%.1f", lut.inFocus, lut.lo, lut.hi)
+        // Cantidad de desenfoque (0…1) = |radio| / tope.
+        let amount: [Float] = depthArr.map { d in
+            abs(lut.radii[Int(min(max((d * 255).rounded(), 0), 255))]) / GooglePortraitLut.maxBlur
         }
         guard let amountImg = bridge.ciImage(map: amount, width: W, height: H, orientation: rot, colorManaged: false) else {
             throw PipelineError.output

@@ -524,7 +524,7 @@ final class BurstSession {
             let r = try p.portrait.process(source: cur, destination: other, tuning: tuning, depth: depth, matte: matte)
             report.faces = r.faces
             report.extra = "\(r.subject)" + (r.appleMatte ? " · matte" : "") + (r.hardwareDepth ? " · prof. cámara" : "")
-                + (r.refined ? " · refinada GCam" : "")
+                + (r.refined ? " · refinada GCam" : "") + " · " + r.extra
             final = other
         } else if plan.kind == .night || plan.kind == .astro {
             progress("Cielo: segmentando y limpiando…")
