@@ -245,3 +245,68 @@ kernel void pixel_hdr_video(texture2d<float, access::read> srcY [[texture(0)]],
     float2 co = (clamp(float2(Cb, Cr), -0.5f, 0.5f) * 896.0f + 512.0f) * 64.0f / 65535.0f;
     dstC.write(float4(co, 0.0f, 0.0f), gid);
 }
+
+// ---------------------------------------------------------------------------
+// Estabilización de Pixel (lib_eis): warp por homografía de cámara virtual.
+// G lleva el píxel de salida al píxel de la entrada (PixelEIS.warp).
+// ---------------------------------------------------------------------------
+kernel void pixel_eis_warp(texture2d<float, access::sample> src [[texture(0)]],
+                           texture2d<float, access::write> dst [[texture(1)]],
+                           constant float3x3 &G [[buffer(0)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    uint w = dst.get_width(), h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float3 q = G * float3(float(gid.x) + 0.5f, float(gid.y) + 0.5f, 1.0f);
+    float2 uv = (q.xy / q.z) / float2(src.get_width(), src.get_height());
+    dst.write(src.sample(kLin, uv), gid);
+}
+
+// ---------------------------------------------------------------------------
+// Desenfoque de video de Pixel (real_time_bokeh, gather): cada píxel junta las
+// muestras vecinas cuyo radio (tabla de 256 por nivel de profundidad) lo alcanza.
+// Lo de atrás no tapa a lo de adelante: su radio se limita al del píxel central.
+// ---------------------------------------------------------------------------
+struct PixelBokehParams {
+    float maxRadius;   // px
+    uint samples;
+};
+
+static inline float bokehRadius(constant float *lut, float level) {
+    int i = clamp(int(level + 0.5f), 0, 255);
+    return abs(lut[i]);
+}
+
+kernel void pixel_bokeh_gather(texture2d<float, access::sample> src [[texture(0)]],
+                               texture2d<float, access::sample> levels [[texture(1)]],
+                               texture2d<float, access::write> dst [[texture(2)]],
+                               constant PixelBokehParams &p [[buffer(0)]],
+                               constant float *lut [[buffer(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    uint w = dst.get_width(), h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 size = float2(w, h);
+    float2 uv = (float2(gid) + 0.5f) / size;
+    float lc = levels.sample(kLin, uv).r;
+    float rc = bokehRadius(lut, lc);
+    float4 c0 = src.sample(kLin, uv);
+    if (rc < 0.5f && p.maxRadius < 0.5f) { dst.write(c0, gid); return; }
+    float wc = 1.0f / max(rc * rc, 1.0f);
+    float3 acc = dec3(c0.rgb) * wc;
+    float wsum = wc;
+    const float golden = 2.39996323f;
+    for (uint i = 0; i < p.samples; i++) {
+        float rho = p.maxRadius * sqrt((float(i) + 0.5f) / float(p.samples));
+        float a = float(i) * golden;
+        float2 o = float2(cos(a), sin(a)) * rho;
+        float2 suv = uv + o / size;
+        float ls = levels.sample(kLin, suv).r;
+        float rs = bokehRadius(lut, ls);
+        float r = ls < lc ? min(rs, rc) : rs;
+        float cover = clamp(r - rho + 1.0f, 0.0f, 1.0f);
+        if (cover <= 0.0f) continue;
+        float wt = cover / max(r * r, 1.0f);
+        acc += dec3(src.sample(kLin, suv).rgb) * wt;
+        wsum += wt;
+    }
+    dst.write(float4(enc3(acc / wsum), 1.0f), gid);
+}

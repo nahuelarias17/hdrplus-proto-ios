@@ -223,6 +223,49 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     /// Cámara trasera principal o la frontal, según la elección.
+    /// Cámara trasera que da profundidad en video (dos lentes o LiDAR), para el retrato de video.
+    private lazy var depthCamera: AVCaptureDevice? = AVCaptureDevice.DiscoverySession(
+        deviceTypes: [.builtInDualWideCamera, .builtInDualCamera, .builtInLiDARDepthCamera],
+        mediaType: .video, position: .back).devices.first
+
+    private let depthDataOutput = AVCaptureDepthDataOutput()
+    /// Profundidad de cada cuadro (cola de video), para el retrato de video de Pixel.
+    var depthHandler: ((AVDepthData) -> Void)?
+
+    /// Campo visual horizontal del formato activo y zoom del dispositivo (estabilización de Pixel).
+    var videoFieldOfView: Double { Double(device?.activeFormat.videoFieldOfView ?? 70) }
+    var deviceZoomFactor: Double { Double(device?.videoZoomFactor ?? 1) }
+
+    /// Formato 1080p/30 con profundidad y salida de disparidad filtrada (sin huecos).
+    private func attachDepth(_ vs: VideoSettings) {
+        guard !useFront, let dev = device else { return }
+        let formats = dev.formats.filter { f in
+            !f.supportedDepthDataFormats.isEmpty
+                && CMVideoFormatDescriptionGetDimensions(f.formatDescription).width == vs.resolution.width
+                && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(vs.fps) }
+        }
+        guard let format = formats.first, (try? dev.lockForConfiguration()) != nil else {
+            publishAudio("Sin profundidad en esta cámara: el fondo se separa por la silueta de la persona")
+            return
+        }
+        dev.activeFormat = format
+        let depthFormat = format.supportedDepthDataFormats
+            .filter { CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DisparityFloat16
+                || CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DisparityFloat32 }
+            .max { CMVideoFormatDescriptionGetDimensions($0.formatDescription).width
+                < CMVideoFormatDescriptionGetDimensions($1.formatDescription).width }
+        if let depthFormat { dev.activeDepthDataFormat = depthFormat }
+        let fps = Int32(vs.fps)
+        dev.activeVideoMinFrameDuration = CMTime(value: 1, timescale: fps)
+        dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: fps)
+        dev.unlockForConfiguration()
+        guard session.canAddOutput(depthDataOutput) else { return }
+        session.addOutput(depthDataOutput)
+        depthDataOutput.isFilteringEnabled = true
+        depthDataOutput.alwaysDiscardsLateDepthData = true
+        depthDataOutput.setDelegate(self, callbackQueue: videoQueue)
+    }
+
     private var mainCamera: AVCaptureDevice? {
         if useFront { return front ?? wide }
         switch lens {
@@ -596,6 +639,11 @@ final class CameraController: NSObject, ObservableObject {
             vs.resolution = .hd1080
         case .pixelHDR:
             vs.fps = min(vs.fps, 30)
+        case .pixelStable, .pixelBokeh:
+            // La estabilización y el desenfoque los hace iCam: la de Apple, apagada.
+            vs.fps = 30
+            vs.resolution = .hd1080
+            vs.stabilization = .off
         case .magicZoom:
             // 4K a 60 fps: el zoom es un recorte digital por cuadro, así que la
             // resolución extra es la que se gasta al acercar.
@@ -610,11 +658,11 @@ final class CameraController: NSObject, ObservableObject {
             vs.stabilization = .off
         }
         session.beginConfiguration()
-        let withAudio = m == .nightVideo || m == .magicZoom || m == .pixelHDR
+        let withAudio = m == .nightVideo || m == .magicZoom || m == .pixelHDR || m == .pixelStable || m == .pixelBokeh
         // Apple Log: la sesión no debe elegir sola el espacio de color.
         session.automaticallyConfiguresCaptureDeviceForWideColor = m != .pixelHDR
         detachAll(keepAudio: withAudio)
-        use(m.pipeline == .stitch ? wide : mainCamera)
+        use(m.pipeline == .stitch ? wide : m == .pixelBokeh ? (depthCamera ?? mainCamera) : mainCamera)
         if withAudio { attachAudio(); configureAudio(vs) }
         if m == .magicZoom, let dev = device {
             if pickVideoFormat(dev, vs) == nil { vs.resolution = .hd1080 }
@@ -634,6 +682,7 @@ final class CameraController: NSObject, ObservableObject {
         session.sessionPreset = .inputPriority
         let chosen = applyVideoFormat(vs, connection: { self.videoDataOutput.connection(with: .video) })
         if m == .pixelHDR { applyAppleLog(vs) }
+        if m == .pixelBokeh { attachDepth(vs) }
         if m == .magicZoom, let c = videoDataOutput.connection(with: .video) {
             // Horizontal, como Xiaomi: cuadros apaisados en la orientación nativa del sensor.
             if #available(iOS 17.0, *) {
@@ -645,6 +694,12 @@ final class CameraController: NSObject, ObservableObject {
         session.commitConfiguration()
         if let dev = device {
             setZoom(dev, 1)
+            // Dos lentes con ultra gran angular: arrancar en la principal (1× de la app).
+            if m == .pixelBokeh, dev.deviceType == .builtInDualWideCamera,
+               let z = dev.virtualDeviceSwitchOverVideoZoomFactors.first, (try? dev.lockForConfiguration()) != nil {
+                dev.videoZoomFactor = CGFloat(truncating: z)
+                dev.unlockForConfiguration()
+            }
             if m == .nightVideo, (try? dev.lockForConfiguration()) != nil {
                 if dev.isLowLightBoostSupported { dev.automaticallyEnablesLowLightBoostWhenAvailable = true }
                 dev.unlockForConfiguration()
@@ -1126,6 +1181,13 @@ final class CameraController: NSObject, ObservableObject {
 
     private func publish(_ text: String) {
         DispatchQueue.main.async { self.status = text }
+    }
+}
+
+extension CameraController: AVCaptureDepthDataOutputDelegate {
+    func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
+                         timestamp: CMTime, connection: AVCaptureConnection) {
+        depthHandler?(depthData)
     }
 }
 

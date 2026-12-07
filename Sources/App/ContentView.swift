@@ -226,7 +226,8 @@ final class AppModel: ObservableObject {
         zoom = 1; livePortrait.update(zoom: 1)
         torch = false
         manualFocusOn = false
-        if mode.pipeline == .movie || mode == .nightVideo || mode == .magicZoom || mode == .pixelHDR {
+        if mode.pipeline == .movie || mode == .nightVideo || mode == .magicZoom || mode == .pixelHDR
+            || mode == .pixelStable || mode == .pixelBokeh {
             let v = settings.video, m = mode
             CameraController.requestMicrophone { [weak self] in
                 Task { @MainActor in self?.camera.setMode(m, video: v) }
@@ -879,6 +880,7 @@ final class AppModel: ObservableObject {
         if let rec = frameRecorder {
             camera.frameHandler = nil
             camera.audioHandler = nil
+            camera.depthHandler = nil
             frameRecorder = nil
             camera.setRecordingFlag(false)
             if mode == .magicZoom {
@@ -935,6 +937,17 @@ final class AppModel: ObservableObject {
             kind = .magicZoom(tracker, flip: o == .landscapeRight)
         case .pixelHDR:
             kind = .pixelHDR
+        case .pixelStable:
+            let eis = PixelEIS()
+            let cam = camera
+            eis.fieldOfView = cam.videoFieldOfView
+            eis.zoomFactor = { cam.deviceZoomFactor }
+            eis.start()
+            kind = .pixelStable(eis)
+        case .pixelBokeh:
+            let bokeh = PixelVideoBokeh()
+            camera.depthHandler = { bokeh.update(depth: $0) }
+            kind = .pixelBokeh(bokeh)
         default:
             kind = .night
         }

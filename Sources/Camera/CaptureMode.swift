@@ -19,12 +19,15 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     case cinematicPan = "Paneo cinemático" // iig.CINEMATIC
     case magicZoom = "Zoom mágico"        // dolly zoom (Magic Zoom de Xiaomi)
     case pixelHDR = "Video HDR Pixel"     // Apple Log → HLG con el tono de Pixel 10
+    case pixelStable = "Video estable Pixel" // lib_eis de Pixel 10 (giroscopio + anticipación)
+    case pixelBokeh = "Video retrato Pixel"  // real_time_bokeh de Pixel 10
 
     var id: String { rawValue }
 
     static let carousel: [CaptureMode] = [.night, .portrait, .photo, .video]
     static let more: [CaptureMode] = [.panorama, .photosphere, .slowMotion, .timelapse, .longExposure,
-                                      .highRes, .macro, .nightVideo, .cinematicPan, .magicZoom, .pixelHDR]
+                                      .highRes, .macro, .nightVideo, .cinematicPan, .magicZoom, .pixelHDR,
+                                      .pixelStable, .pixelBokeh]
 
     enum Pipeline { case raw, movie, frames, stitch }
 
@@ -32,7 +35,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         switch self {
         case .night, .portrait, .photo, .longExposure, .highRes, .macro: return .raw
         case .video, .slowMotion, .cinematicPan: return .movie
-        case .timelapse, .nightVideo, .magicZoom, .pixelHDR: return .frames
+        case .timelapse, .nightVideo, .magicZoom, .pixelHDR, .pixelStable, .pixelBokeh: return .frames
         case .panorama, .photosphere: return .stitch
         }
     }
@@ -56,6 +59,8 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .cinematicPan: return "video.badge.waveform"
         case .magicZoom: return "arrow.up.left.and.arrow.down.right"
         case .pixelHDR: return "sun.max.fill"
+        case .pixelStable: return "gyroscope"
+        case .pixelBokeh: return "camera.aperture"
         }
     }
 
@@ -72,6 +77,8 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .cinematicPan: return "Paneos muy suaves y a mitad de velocidad."
         case .magicZoom: return "Efecto vértigo, en horizontal y con franjas de cine: la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
         case .pixelHDR: return "Video HDR con el tono de Pixel: graba en Apple Log (iPhone 15 Pro o posterior) y lo pasa a HDR con la curva de Pixel 10. El visor se ve plano; el video final no."
+        case .pixelStable: return "Estabilización de Pixel 10: usa el giroscopio y mira unos cuadros hacia adelante para que la imagen quede quieta y los paneos salgan suaves. Recorta un poco el borde."
+        case .pixelBokeh: return "Fondo desenfocado en video, como el de Pixel 10: usa la profundidad de la cámara y sigue el foco con suavidad."
         default: return ""
         }
     }
