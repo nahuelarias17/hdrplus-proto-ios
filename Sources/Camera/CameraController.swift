@@ -9,6 +9,8 @@ struct CapturedFrame {
     let exposureSeconds: Double
     /// ISO / ISO base del formato.
     let analogGain: Float
+    /// Mosaico Bayer crudo (solo cuando se va a hacer zoom por superresolución).
+    var bayer: BayerFrame? = nil
 }
 
 enum CameraError: LocalizedError {
@@ -833,6 +835,7 @@ final class CameraController: NSObject, ObservableObject {
     /// (no se guardan todos: astro puede tener cientos). iOS limita la cantidad por
     /// pedido (`maxBracketedCapturePhotoCount`), así que se encadenan pedidos.
     func captureBurst(plan: ExposurePlan,
+                      keepBayer: Bool = false,
                       onFrame: @escaping @Sendable (CapturedFrame, Int) -> Void,
                       completion: @escaping @Sendable (Result<Int, Error>) -> Void) {
         sessionQueue.async {
@@ -843,6 +846,7 @@ final class CameraController: NSObject, ObservableObject {
             }
             let burst = BurstCaptureDelegate(target: plan.frameCount, plan: plan,
                                              minISO: dev.activeFormat.minISO,
+                                             keepBayer: keepBayer,
                                              onFrame: onFrame) { [weak self] result in
                 self?.sessionQueue.async { self?.activeBurst = nil }
                 completion(result)
@@ -1082,6 +1086,7 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private let target: Int
     private let plan: ExposurePlan
     private let minISO: Float
+    private let keepBayer: Bool
     private let onFrame: (CapturedFrame, Int) -> Void
     private let completion: (Result<Int, Error>) -> Void
     private let lock = NSLock()
@@ -1090,12 +1095,13 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private var maxPerRequest = 1
     private var finished = false
 
-    init(target: Int, plan: ExposurePlan, minISO: Float,
+    init(target: Int, plan: ExposurePlan, minISO: Float, keepBayer: Bool = false,
          onFrame: @escaping (CapturedFrame, Int) -> Void,
          completion: @escaping (Result<Int, Error>) -> Void) {
         self.target = max(1, target)
         self.plan = plan
         self.minISO = minISO
+        self.keepBayer = keepBayer
         self.onFrame = onFrame
         self.completion = completion
     }
@@ -1125,7 +1131,9 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? plan.iso
         let exposure = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue
             ?? plan.durationSeconds
-        let frame = CapturedFrame(dng: data, iso: iso, exposureSeconds: exposure, analogGain: iso / minISO)
+        var frame = CapturedFrame(dng: data, iso: iso, exposureSeconds: exposure, analogGain: iso / minISO)
+        // Zoom por superresolución: se copia el mosaico Bayer y se suelta el buffer enseguida.
+        if keepBayer, let pb = photo.pixelBuffer { frame.bayer = BayerFrame.from(pb) }
 
         lock.lock()
         if count >= target { lock.unlock(); return }

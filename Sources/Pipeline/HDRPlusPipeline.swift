@@ -153,7 +153,7 @@ final class BurstSession {
     private let portraitMode: Bool
     private let depth: CIImage?
     private let matte: CIImage?
-    private let output: OutputOptions
+    private var output: OutputOptions
     private let progress: (String) -> Void
     private let start = Date()
     private var report = PipelineReport()
@@ -170,6 +170,8 @@ final class BurstSession {
     private var mp: MergeParams?
     private var baseGain: Float = 1
     private var mergedCount = 0
+    /// Zoom por superresolución sobre el Bayer (reemplaza al merge RGB y al recorte).
+    private var sr: SuperRes?
 
     private var cleansHotPixels: Bool { plan.kind == .night || plan.kind == .astro }
 
@@ -235,10 +237,20 @@ final class BurstSession {
 
         progress("Decodificando base…")
         let tex = try decodeClean(base)
+        if output.cropZoom >= SuperRes.minZoom, base.bayer != nil, !portraitMode, plan.frameCount >= 2,
+           plan.kind != .astro, plan.kind != .longExposure {
+            progress("Preparando zoom por superresolución…")
+            let (s, info) = SuperRes.start(metal: p.metal, base: base, reference: tex, decoder: p.decoder,
+                                           zoom: output.cropZoom, analogGain: g, noise: tuning.noise,
+                                           tile: tuning.alignTileSize, radius: tuning.alignSearchRadius)
+            ShotLog.write(info)
+            sr = s
+        }
         let al = try Aligner(metal: p.metal, tileSize: tuning.alignTileSize, radius: tuning.alignSearchRadius)
         guard let cb = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
         // Un solo frame (Alta resolución): ni pirámide ni acumulador, que a 48 MP son ~1 GB.
-        let single = plan.frameCount <= 1
+        // Con superresolución tampoco: los cuadros se suman sobre el Bayer.
+        let single = plan.frameCount <= 1 || sr != nil
         if !single { refPyr = try al.buildPyramid(from: tex, commandBuffer: cb) }
         let acc: MTLBuffer? = single ? nil
             : try p.metal.makeBuffer(length: tex.width * tex.height * MemoryLayout<SIMD4<Float>>.stride,
@@ -271,6 +283,15 @@ final class BurstSession {
     }
 
     private func merge(_ frame: CapturedFrame) throws {
+        if let sr {
+            progress("Superresolución \(mergedCount + 1)/\(plan.frameCount)…")
+            let gi = max(frame.analogGain, 1)
+            let varBase = tuning.noise.kr2 * baseGain * baseGain + tuning.noise.kr
+            let varFrame = tuning.noise.kr2 * gi * gi + tuning.noise.kr
+            try sr.add(frame, frameWeight: min(tuning.maxFrameWeight, varBase / max(varFrame, 1e-12)))
+            mergedCount = sr.frames
+            return
+        }
         guard let refTex, let refPyr, let aligner, let accum, let mp else { return }
         progress("Fusionando \(mergedCount + 1)/\(plan.frameCount)…")
         try autoreleasepool {
@@ -338,10 +359,28 @@ final class BurstSession {
         var sp = SharpenParams(strength: 1 + (sh.strength - 1) * tuning.sharpenGlobalScale,
                                threshold: sh.threshold)
 
+        // Superresolución: la imagen ya sale ampliada en `a` (sin recorte posterior).
+        var srDone = false
+        if let sr {
+            progress("Superresolución: juntando y ajustando color…")
+            do {
+                ShotLog.write(try sr.finish(reference: refTex, destination: a))
+                srDone = true
+                report.extra = [report.extra, String(format: "SR ×%.1f", output.cropZoom)]
+                    .filter { !$0.isEmpty }.joined(separator: " · ")
+                output.cropZoom = 1
+            } catch {
+                ShotLog.write("SR falló: \(error.localizedDescription)")
+            }
+            self.sr = nil
+        }
+
         guard let cb0 = p.metal.queue.makeCommandBuffer(),
               let enc = cb0.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
         var cb = cb0
-        if let accum {
+        if srDone {
+            enc.setTexture(a, index: 0)
+        } else if let accum {
             enc.setBuffer(accum, offset: 0, index: 0)
             enc.setTexture(a, index: 0)
             enc.setBytes(&mp, length: MemoryLayout<MergeParams>.stride, index: 1)
