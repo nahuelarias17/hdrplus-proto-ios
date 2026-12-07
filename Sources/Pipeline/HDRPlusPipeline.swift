@@ -406,6 +406,7 @@ final class BurstSession {
         // hdr = ganancia de restauración (exposición objetivo / capturada).
         var mgcLUT: MTLBuffer?
         var mgcDone = false
+        var caras = 0
         if tuning.mgcTone, plan.kind != .astro, let t2 = p.mgcCurve2 {
             let hdr = max(restore, 1)
             if let raw = p.mgcRaw {
@@ -416,6 +417,7 @@ final class BurstSession {
                 guard let next = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
                 cb = next
                 let faces = MGCLtm.detectFaces(b, gain: hdr, context: p.decoder.ciContext)
+                caras = faces.count
                 // Con caras, BuildTonemapAndWeightCurves recibe flag = true (vector de caras no vacío).
                 let curves = MGCTone.build(hdr: hdr, flag: !faces.isEmpty, t2: t2)
                 // LTM completo de libgcam (RunHdrAndLcaRaw); sin caras el lcf vale 255.
@@ -525,7 +527,8 @@ final class BurstSession {
         progress("Codificando HEIC…")
         guard var out = CIImage(mtlTexture: final, options: [.colorSpace: srgb]) else { throw PipelineError.output }
         out = output.apply(to: out)
-        if tuning.recomputeWB {
+        // El balance de "mundo gris" tiñe la piel ante fondos de color y aplana el cielo en astro.
+        if tuning.recomputeWB, !portraitMode, plan.kind != .astro, caras == 0, report.faces <= 0 {
             out = Self.rebalanceWhite(out, context: p.decoder.ciContext)
             report.extra = [report.extra, "AWB"].filter { !$0.isEmpty }.joined(separator: " · ")
         }
