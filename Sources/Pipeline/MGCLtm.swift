@@ -1,5 +1,7 @@
+import CoreImage
 import Foundation
 import Metal
+import Vision
 
 /// Curvas raw de libgcam MGC 6.1 (raw_sat_curve_ = FUN_00cd796c y su inversa
 /// FUN_00cd74f8). Son datos de Google: viajan en el pack local (`mgc_raw_sat.bin`,
@@ -54,6 +56,72 @@ final class MGCLtm {
         var usa: UInt32
         var vari: UInt32
         var lcf: Float
+        var mapW: UInt32 = 0
+        var mapH: UInt32 = 0
+    }
+
+    /// Cara como FaceInfo de GCam: centro normalizado (origen arriba-izq.) y tamaño =
+    /// promedio de ancho y alto del recuadro dividido por el lado mayor de la imagen.
+    struct Face {
+        var x: Float
+        var y: Float
+        var size: Float
+    }
+
+    /// Caras de la imagen fusionada (lineal, exposición de la captura) con Vision, en el
+    /// formato de FaceInfo (MetadataConverter.updateFaceInfo de MGC): centro y
+    /// tamaño = ((ancho + alto) / 2) / lado mayor. Core Image ve las texturas Metal
+    /// invertidas en vertical: se endereza para Vision y y queda con origen arriba.
+    static func detectFaces(_ tex: MTLTexture, gain: Float, context: CIContext) -> [Face] {
+        guard let lin = CGColorSpace(name: CGColorSpace.linearSRGB),
+              let base = CIImage(mtlTexture: tex, options: [.colorSpace: lin]) else { return [] }
+        let img = base.oriented(.downMirrored)
+            .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: log2(max(gain, 1))])
+        let req = VNDetectFaceRectanglesRequest()
+        let handler = VNImageRequestHandler(ciImage: img, options: [.ciContext: context])
+        try? handler.perform([req])
+        let W = Float(tex.width), H = Float(tex.height), mx = max(W, H)
+        return (req.results ?? []).compactMap { o in
+            let b = o.boundingBox
+            let f = Face(x: Float(b.midX), y: 1 - Float(b.midY),
+                         size: (Float(b.width) * W + Float(b.height) * H) / 2 / mx)
+            // Mismo filtro de rango que MGC antes de pasarlas a la lib.
+            guard (0...1).contains(f.x), (0...1).contains(f.y), (0...1).contains(f.size) else { return nil }
+            return f
+        }
+    }
+
+    /// lcf_lerp_map de FinishRaw (FUN_002b5648 + d89f04 + b74514), idéntico a la lib en el
+    /// emulador (dif. 0 en 64×48 y 48×64, caras cortadas y superpuestas; MAPA §5.13.6).
+    static func lcfMap(width w: Int, height h: Int, faces: [Face]) -> (map: [UInt8], w: Int, h: Int) {
+        let mx = max(w, h)
+        let W = max((mx / 2 + w * 64) / mx, 1), H = max((mx / 2 + h * 64) / mx, 1)
+        var ch = [Float](repeating: 0, count: W * H)
+        func cl(_ v: Float) -> Float { min(max(v, 0), 1) }
+        for f in faces {
+            let s = f.size * 1.6
+            let sx: Float, sy: Float
+            if H < W { sx = s; sy = s * Float(W) / Float(H) } else { sx = s * Float(H) / Float(W); sy = s }
+            let X0 = cl(f.x - sx * 0.5) * Float(W), X1 = cl(f.x + sx * 0.5) * Float(W)
+            let Y0 = cl(f.y - sy * 0.5) * Float(H), Y1 = cl(f.y + sy * 0.5) * Float(H)
+            let cx0 = max(Int(X0), 0), cx1 = min(Int(X1), W - 1), cy0 = max(Int(Y0), 0), cy1 = min(Int(Y1), H - 1)
+            guard cx0 <= cx1, cy0 <= cy1 else { continue }
+            let hx = (X1 - X0) * 0.5, hy = (Y1 - Y0) * 0.5
+            let r2 = max(hx * hx + hy * hy, 1), mx0 = (X0 + X1) * 0.5, my0 = (Y0 + Y1) * 0.5
+            for y in cy0...cy1 {
+                for x in cx0...cx1 {
+                    let dx = Float(x) + 0.5 - mx0, dy = Float(y) + 0.5 - my0
+                    let m = 1 - min(max((dx * dx + dy * dy) / r2, 0), 1)
+                    ch[y * W + x] = max(ch[y * W + x], m)
+                }
+            }
+        }
+        let map = ch.map { v -> UInt8 in
+            let f = (1 - v) * 255
+            let q = f <= 0 ? -Int(0.5 - f) : Int(f + 0.5)
+            return UInt8(min(max(q, 0), 255))
+        }
+        return (map, W, H)
     }
 
     private let metal: MetalContext
@@ -78,7 +146,7 @@ final class MGCLtm {
     /// `lcf`: valor del lcf_lerp_map (255 = foto sin caras, como arma FinishRaw).
     @discardableResult
     func apply(source: MTLTexture, destination: MTLTexture, curves: MGCTone.Curves, raw: MGCRawSat,
-               lcf: Float = 255, commandBuffer cb: MTLCommandBuffer) throws -> String {
+               lcf: Float = 255, faces: [Face] = [], commandBuffer cb: MTLCommandBuffer) throws -> String {
         let nexp = min(curves.tones.count, 3)
         // Nodos: tonos 0..2 y pesos 0..1, 64 por curva (nodo j = curva[mín(65j, 4095)]).
         var nodes = [Float](repeating: 0, count: 5 * 64)
@@ -91,6 +159,12 @@ final class MGCLtm {
               let fwdBuf = metal.device.makeBuffer(bytes: raw.forward, length: raw.forward.count * 4,
                                                    options: .storageModeShared) else {
             throw PipelineError.allocation("tablas MGC")
+        }
+        // Mapa lcf: con caras, el de FinishRaw; sin caras, 255 constante (mapW = 0).
+        let lm = faces.isEmpty ? nil : Self.lcfMap(width: source.width, height: source.height, faces: faces)
+        let mapBytes = lm?.map ?? [255]
+        guard let mapBuf = metal.device.makeBuffer(bytes: mapBytes, length: mapBytes.count, options: .storageModeShared) else {
+            throw PipelineError.allocation("mapa lcf")
         }
         let tBuf: MTLBuffer
         if let c = tableCache, c.inv == raw.inverse {
@@ -121,7 +195,8 @@ final class MGCLtm {
         func params(level: Int) -> Params {
             let side = level == 0 ? max(w0, h0) : max(sizes[level - 1].0, sizes[level - 1].1)
             let f = Self.flags(maxSide: side)
-            return Params(nexp: UInt32(nexp), usa: f.usa ? 1 : 0, vari: f.vari ? 1 : 0, lcf: lcf)
+            return Params(nexp: UInt32(nexp), usa: f.usa ? 1 : 0, vari: f.vari ? 1 : 0, lcf: lcf,
+                          mapW: UInt32(lm?.w ?? 0), mapH: UInt32(lm?.h ?? 0))
         }
 
         guard let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
@@ -158,6 +233,7 @@ final class MGCLtm {
             enc.setTexture(c[l], index: 3)
             enc.setTexture(c[l - 1], index: 4)
             enc.setBytes(&p, length: MemoryLayout<Params>.stride, index: 0)
+            enc.setBuffer(mapBuf, offset: 0, index: 4)
             metal.dispatch(enc, "mgc_level", width: sizes[l - 1].0, height: sizes[l - 1].1)
         }
 
@@ -169,8 +245,10 @@ final class MGCLtm {
         enc.setBuffer(nodeBuf, offset: 0, index: 1)
         enc.setBuffer(tBuf, offset: 0, index: 2)
         enc.setBuffer(fwdBuf, offset: 0, index: 3)
+        enc.setBuffer(mapBuf, offset: 0, index: 4)
         metal.dispatch(enc, "mgc_final", width: destination.width, height: destination.height)
         enc.endEncoding()
-        return "niveles \(levels) [\(flagsLog.reversed().joined(separator: " "))] lcf \(Int(lcf))"
+        let lcfInfo = lm.map { "caras \(faces.count) mapa \($0.w)x\($0.h)" } ?? "lcf \(Int(lcf))"
+        return "niveles \(levels) [\(flagsLog.reversed().joined(separator: " "))] " + lcfInfo
     }
 }

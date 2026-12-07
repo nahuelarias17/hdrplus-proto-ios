@@ -338,8 +338,9 @@ final class BurstSession {
         var sp = SharpenParams(strength: 1 + (sh.strength - 1) * tuning.sharpenGlobalScale,
                                threshold: sh.threshold)
 
-        guard let cb = p.metal.queue.makeCommandBuffer(),
-              let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
+        guard let cb0 = p.metal.queue.makeCommandBuffer(),
+              let enc = cb0.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
+        var cb = cb0
         if let accum {
             enc.setBuffer(accum, offset: 0, index: 0)
             enc.setTexture(a, index: 0)
@@ -368,15 +369,24 @@ final class BurstSession {
         var mgcDone = false
         if tuning.mgcTone, plan.kind != .astro, let t2 = p.mgcCurve2 {
             let hdr = max(restore, 1)
-            let curves = MGCTone.build(hdr: hdr, t2: t2)
             if let raw = p.mgcRaw {
+                // Caras como las pasa GCam a FinishRaw: se detectan sobre la imagen ya
+                // fusionada, así que primero se termina el denoise.
+                cb.commit()
+                cb.waitUntilCompleted()
+                guard let next = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
+                cb = next
+                let faces = MGCLtm.detectFaces(b, gain: hdr, context: p.decoder.ciContext)
+                // Con caras, BuildTonemapAndWeightCurves recibe flag = true (vector de caras no vacío).
+                let curves = MGCTone.build(hdr: hdr, flag: !faces.isEmpty, t2: t2)
                 // LTM completo de libgcam (RunHdrAndLcaRaw); sin caras el lcf vale 255.
                 let info = try p.mgcLtm.apply(source: b, destination: a, curves: curves, raw: raw,
-                                              commandBuffer: cb)
+                                              faces: faces, commandBuffer: cb)
                 mgcDone = true
                 ShotLog.write(String(format: "MGC LTM: hdr %.3f nexp %d ", hdr, curves.tones.count) + info)
                 report.extra = [report.extra, "MGC LTM"].filter { !$0.isEmpty }.joined(separator: " · ")
             } else {
+                let curves = MGCTone.build(hdr: hdr, t2: t2)
                 mgcLUT = MGCTone.makeBuffer(curves, device: p.metal.device)
                 ShotLog.write(String(format: "MGC tono: hdr %.3f nexp %d p2 0.70 flag 0 (falta mgc_raw_sat.bin)", hdr, curves.tones.count))
                 report.extra = [report.extra, "MGC"].filter { !$0.isEmpty }.joined(separator: " · ")

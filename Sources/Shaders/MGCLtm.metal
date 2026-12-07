@@ -14,8 +14,20 @@ struct MGCParams {
     uint nexp;   // exposiciones sintéticas (1..3)
     uint usa;    // nivel con lcf_lerp_map (lado mayor 84..1349 px)
     uint var;    // nivel con la variante de compresión (lado mayor 10,5..675 px)
-    float lcf;   // valor del mapa (255 sin caras)
+    float lcf;   // valor del mapa si no hay mapa (255 sin caras)
+    uint mapW;   // lcf_lerp_map de FinishRaw (lado mayor 64); 0 = usar lcf
+    uint mapH;
 };
+
+// lcf del píxel: el mapa se lleva al tamaño del nivel por vecino más cercano (FUN_00cd49b4):
+// src = mín((n/2 + i·m)/n, m − 1).
+static inline float mgcLcfAt(constant MGCParams &p, device const uchar *map, int x, int y, int nw, int nh) {
+    if (p.mapW == 0) return p.lcf;
+    int mw = int(p.mapW), mh = int(p.mapH);
+    int sx = min((nw / 2 + x * mw) / nw, mw - 1);
+    int sy = min((nh / 2 + y * mh) / nh, mh - 1);
+    return float(map[sy * mw + sx]);
+}
 
 static inline int2 mgcClamp(int2 p, int w, int h) {
     return clamp(p, int2(0), int2(w - 1, h - 1));
@@ -70,10 +82,10 @@ static inline float4 mgcUp(texture2d<float, access::read> g, int x, int y) {
 // Ajuste del Laplaciano fusionado según el nivel (medido en db3414, §5.13.4):
 // lcf realza (+20 % con 255) o suaviza (−4 % con 0) el detalle chico (|L| < 290);
 // la variante comprime el detalle grande (|L| > 400) a 0,84.
-static inline float mgcPost(float L, constant MGCParams &p) {
+static inline float mgcPost(float L, constant MGCParams &p, float lcf) {
     float a = fabs(L);
     if (p.usa != 0) {
-        float k = -0.04f + 0.24f * p.lcf / 255.0f;
+        float k = -0.04f + 0.24f * lcf / 255.0f;
         float t = clamp((290.0f - a) / 132.0f, 0.0f, 1.0f);
         a = a + a * k * t;
     }
@@ -142,13 +154,14 @@ kernel void mgc_level(texture2d<float, access::read> gt [[texture(0)]],
                       texture2d<float, access::read> cUp [[texture(3)]],
                       texture2d<float, access::write> c [[texture(4)]],
                       constant MGCParams &p [[buffer(0)]],
+                      device const uchar *lcfMap [[buffer(4)]],
                       uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= c.get_width() || gid.y >= c.get_height()) return;
     int x = int(gid.x), y = int(gid.y);
     float3 t = gt.read(gid).rgb * 4096.0f;
     float3 wv = gw.read(gid).rgb;
     float3 ut = mgcUp(gtUp, x, y).rgb * 4096.0f;
-    float L = mgcPost(dot(wv, t - ut), p);
+    float L = mgcPost(dot(wv, t - ut), p, mgcLcfAt(p, lcfMap, x, y, int(c.get_width()), int(c.get_height())));
     c.write(float4(L / 4096.0f + mgcUp(cUp, x, y).r), gid);
 }
 
@@ -163,6 +176,7 @@ kernel void mgc_final(texture2d<half, access::read> src [[texture(0)]],
                       device const float *nodes [[buffer(1)]],
                       device const float *invT [[buffer(2)]],
                       device const float *fwd [[buffer(3)]],
+                      device const uchar *lcfMap [[buffer(4)]],
                       uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
     int x = int(gid.x), y = int(gid.y);
@@ -171,7 +185,7 @@ kernel void mgc_final(texture2d<half, access::read> src [[texture(0)]],
     float3 t, wv;
     mgcToneWeight(xi, p.nexp, nodes, t, wv);
     float3 ut = mgcUp(gt1, x, y).rgb * 4096.0f;
-    float Y = mgcPost(dot(wv, t - ut), p) + mgcUp(c1, x, y).r * 4096.0f;
+    float Y = mgcPost(dot(wv, t - ut), p, mgcLcfAt(p, lcfMap, x, y, int(dst.get_width()), int(dst.get_height()))) + mgcUp(c1, x, y).r * 4096.0f;
 
     // Tabla T de 4501 entradas (curva inversa extendida hasta 8192).
     float yc = clamp(Y, 0.0f, 4499.999f);
