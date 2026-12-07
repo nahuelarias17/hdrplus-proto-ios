@@ -120,6 +120,8 @@ final class FrameRecorder {
             ]
         }
         if !compression.isEmpty { video[AVVideoCompressionPropertiesKey] = compression }
+        // Ajustes que el codificador no acepta tiran una excepción (cierre de la app): validar antes.
+        guard writer.canApply(outputSettings: video, forMediaType: .video) else { throw RecorderError.unsupportedSettings }
         input = AVAssetWriterInput(mediaType: .video, outputSettings: video)
         input.expectsMediaDataInRealTime = true
         adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
@@ -129,6 +131,7 @@ final class FrameRecorder {
             kCVPixelBufferHeightKey as String: height,
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ])
+        guard writer.canAdd(input) else { throw RecorderError.unsupportedSettings }
         writer.add(input)
         if withAudio {
             let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [
@@ -184,6 +187,8 @@ struct NightVideoParams {
 
 /// Video nocturno (VIDEO_NIGHT_SIGHT) y timelapse: reciben los frames de la
 /// cámara y escriben el archivo. El nocturno pasa cada frame por `night_video`.
+enum RecorderError: Error { case unsupportedSettings }
+
 struct LLVLevelParams {
     var sigma2: Float
     var sigma2uv: Float
@@ -383,7 +388,8 @@ final class FrameModeRecorder {
     /// Video HDR Pixel: Apple Log 10 bits → HLG con la curva de Pixel (shader pixel_hdr_video).
     private func processPixelHDR(_ pb: CVPixelBuffer, width w: Int, height h: Int,
                                  pool: CVPixelBufferPool?) -> CVPixelBuffer? {
-        guard let pool, CVPixelBufferGetPlaneCount(pb) == 2 else { return nil }
+        guard let pool, CVPixelBufferGetPlaneCount(pb) == 2,
+              CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange else { return nil }
         var outPB: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
         guard let outPB,

@@ -234,6 +234,8 @@ final class CameraController: NSObject, ObservableObject {
 
     /// Campo visual horizontal del formato activo y zoom del dispositivo (estabilización de Pixel).
     var videoFieldOfView: Double { Double(device?.activeFormat.videoFieldOfView ?? 70) }
+    /// La salida entrega x420 (10 bits) para el Video HDR Pixel.
+    private(set) var pixelHDRReady = false
     var currentISO: Float { device?.iso ?? 100 }
     var deviceZoomFactor: Double { Double(device?.videoZoomFactor ?? 1) }
 
@@ -670,8 +672,9 @@ final class CameraController: NSObject, ObservableObject {
             if pickVideoFormat(dev, vs) == nil { vs.fps = 30; vs.resolution = .uhd4k }
             if pickVideoFormat(dev, vs) == nil { vs.resolution = .hd1080 }
         }
-        let pixelFormat = m == .magicZoom ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            : m == .pixelHDR ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+        // x420 (10 bits) recién está disponible con el formato Apple Log activo: se pone más abajo.
+        let pixelFormat = m == .magicZoom || m == .pixelHDR ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            : kCVPixelFormatType_32BGRA
         videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
         videoDataOutput.alwaysDiscardsLateVideoFrames = m != .timelapse
         videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
@@ -682,7 +685,18 @@ final class CameraController: NSObject, ObservableObject {
         }
         session.sessionPreset = .inputPriority
         let chosen = applyVideoFormat(vs, connection: { self.videoDataOutput.connection(with: .video) })
-        if m == .pixelHDR { applyAppleLog(vs) }
+        if m == .pixelHDR {
+            applyAppleLog(vs)
+            // Pedir un formato que la salida no ofrece cierra la app (excepción de AVFoundation).
+            let tenBit = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            if videoDataOutput.availableVideoPixelFormatTypes.contains(tenBit) {
+                videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: tenBit]
+                pixelHDRReady = true
+            } else {
+                pixelHDRReady = false
+                publishAudio("Este iPhone no entrega video de 10 bits en este modo")
+            }
+        }
         if m == .pixelBokeh { attachDepth(vs) }
         if m == .magicZoom, let c = videoDataOutput.connection(with: .video) {
             // Horizontal, como Xiaomi: cuadros apaisados en la orientación nativa del sensor.
@@ -766,10 +780,12 @@ final class CameraController: NSObject, ObservableObject {
             return
         }
         dev.activeFormat = format
-        dev.activeColorSpace = .appleLog
+        if dev.activeFormat.supportedColorSpaces.contains(.appleLog) { dev.activeColorSpace = .appleLog }
         let fps = Int32(vs.fps)
-        dev.activeVideoMinFrameDuration = CMTime(value: 1, timescale: fps)
-        dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: fps)
+        if format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= Double(fps) && Double(fps) <= $0.maxFrameRate }) {
+            dev.activeVideoMinFrameDuration = CMTime(value: 1, timescale: fps)
+            dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: fps)
+        }
         dev.unlockForConfiguration()
     }
 

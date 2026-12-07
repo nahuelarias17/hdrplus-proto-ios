@@ -936,6 +936,10 @@ final class AppModel: ObservableObject {
             message = "Zoom mágico: buscando a la persona…"
             kind = .magicZoom(tracker, flip: o == .landscapeRight)
         case .pixelHDR:
+            guard camera.pixelHDRReady else {
+                message = "Video HDR Pixel necesita Apple Log (iPhone 15 Pro o posterior)"
+                return
+            }
             kind = .pixelHDR
         case .pixelStable:
             let eis = PixelEIS()
