@@ -158,6 +158,34 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Botón de flash de Foto y Retrato como en GCam (AutoNightSightToggleControllerImpl, jbq):
+    /// la preferencia de flash guarda "off", "on" o "ns" (Visión Nocturna automática, ícono
+    /// gs_night_sight_auto), y "ns" es lo que habilita la noche automática.
+    /// Orden: ns → off → auto → on (el flash solo si hay linterna y en Retrato).
+    func cycleFlashNight() {
+        let hasFlash = mode == .portrait && camera.hasTorch
+        if settings.nightAuto {
+            settings.nightAuto = false; portraitFlash = .off
+            message = "Flash y Visión Nocturna desactivados"
+        } else if hasFlash && portraitFlash == .off {
+            portraitFlash = .auto; message = portraitFlash.rawValue
+        } else if hasFlash && portraitFlash == .auto {
+            portraitFlash = .on; message = portraitFlash.rawValue
+        } else {
+            portraitFlash = .off; settings.nightAuto = true
+            message = "Visión Nocturna automática: con poca luz el obturador pasa a Noche"
+        }
+    }
+
+    var flashNightIcon: String {
+        if settings.nightAuto && portraitFlash == .off { return "moon.circle" }
+        switch portraitFlash {
+        case .off: return "bolt.slash.fill"
+        case .auto: return "bolt.badge.a.fill"
+        case .on: return "bolt.fill"
+        }
+    }
+
     func cycleFlash() {
         switch portraitFlash {
         case .off: portraitFlash = .auto
@@ -1382,12 +1410,16 @@ struct ContentView: View {
     @ViewBuilder private var topChips: some View {
         let m = model.mode
         switch m {
-        case .photo, .highRes:
+        case .photo:
+            flashNightChip
+            lookChip
+            rawChip
+        case .highRes:
             lookChip
             rawChip
         case .portrait:
+            flashNightChip
             lookChip
-            if model.camera.hasTorch { portraitFlashChip }
         case .night:
             Button { model.cycleAstro() } label: {
                 Label(model.astroChoice == .auto ? "Auto" : model.astroChoice.rawValue,
@@ -1516,12 +1548,6 @@ struct ContentView: View {
                 Text("Look RN8P").chip(highlight: model.settings.rn8pLook)
             }
         }
-        if m == .photo || m == .portrait {
-            Button { model.toggleNightAuto() } label: {
-                Label("Noche auto", systemImage: model.settings.nightAuto ? "moon.fill" : "moon")
-                    .chip(highlight: model.settings.nightAuto)
-            }
-        }
         if m == .macro {
             Button { model.settings.macroBokeh.toggle() } label: {
                 Label("Fondo", systemImage: "camera.aperture").chip(highlight: model.settings.macroBokeh)
@@ -1593,6 +1619,24 @@ struct ContentView: View {
             Button { model.torch.toggle() } label: {
                 Image(systemName: model.torch ? "flashlight.on.fill" : "flashlight.off.fill").chip(highlight: model.torch)
             }
+        }
+    }
+
+    /// Flash + Visión Nocturna automática en un solo botón, como GCam. Amarillo = la próxima
+    /// foto sale con Noche (o con flash).
+    private var flashNightChip: some View {
+        Button { model.cycleFlashNight() } label: {
+            Group {
+                if model.flashNightIcon == "moon.circle" {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "moon.fill")
+                        Text("A").font(.system(size: 8, weight: .heavy)).offset(x: 5, y: -3)
+                    }
+                } else {
+                    Image(systemName: model.flashNightIcon)
+                }
+            }
+            .chip(highlight: model.nightWillApply || model.useFlashNow)
         }
     }
 
