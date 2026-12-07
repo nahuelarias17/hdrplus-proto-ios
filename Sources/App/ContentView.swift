@@ -984,7 +984,7 @@ final class AppModel: ObservableObject {
             let sink = dollySink
             rec.onOutput = { pb, t in sink.show(pb, at: t) }
             rec.expectPortrait = dollyPortrait
-            if dollyPortrait { rec.cinemaBand = 1 }
+            if dollyPortrait || !settings.video.cinemaBars { rec.cinemaBand = 1 }
             dollyUpright = dollyPortrait
             dollyFlip = dollyPortrait ? false : flip
         }
@@ -1218,6 +1218,12 @@ struct ContentView: View {
                         }
                     } label: {
                         Label("\(model.settings.video.slowMotionFps) fps", systemImage: "slowmo").chip()
+                    }
+                }
+                if model.mode == .magicZoom {
+                    Button { model.settings.video.cinemaBars.toggle() } label: {
+                        Label(model.settings.video.cinemaBars ? "Cine 2.39" : "Sin franjas", systemImage: "film")
+                            .chip(highlight: model.settings.video.cinemaBars)
                     }
                 }
                 if model.mode == .timelapse {

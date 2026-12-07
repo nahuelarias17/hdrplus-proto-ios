@@ -75,7 +75,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .macro: return "Enfoque cercano con la ultra gran angular."
         case .nightVideo: return "Video con poca luz: exposición larga y denoise temporal."
         case .cinematicPan: return "Paneos muy suaves y a mitad de velocidad."
-        case .magicZoom: return "Efecto vértigo, en horizontal (con franjas de cine) o en vertical: la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
+        case .magicZoom: return "Efecto vértigo, en horizontal o en vertical (las franjas de cine se eligen arriba y van en horizontal): la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
         case .pixelHDR: return "Video HDR con el tono de Pixel: graba en Apple Log (iPhone 15 Pro o posterior) y lo pasa a HDR con la curva de Pixel 10. El visor se ve plano; el video final no."
         case .pixelStable: return "Estabilización de Pixel 10: usa el giroscopio y mira unos cuadros hacia adelante para que la imagen quede quieta y los paneos salgan suaves. Recorta un poco el borde."
         case .pixelBokeh: return "Fondo desenfocado en video, como el de Pixel 10: usa la profundidad de la cámara y sigue el foco con suavidad."
@@ -151,6 +151,8 @@ struct VideoSettings: Equatable, Codable {
     var mic: MicInput = .auto
     /// Reducción de ruido de viento (iOS 18).
     var windReduction = true
+    /// Zoom mágico en horizontal: franjas de cine 2.39:1 (MIUI: isCinematicAspectRatioEnabled).
+    var cinemaBars = true
 
     static let bitrateSteps = [0, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 120]
 }
@@ -171,6 +173,7 @@ extension VideoSettings {
         audioMode = (try? c.decodeIfPresent(AudioMode.self, forKey: .audioMode)) ?? audioMode
         mic = (try? c.decodeIfPresent(MicInput.self, forKey: .mic)) ?? mic
         windReduction = (try? c.decodeIfPresent(Bool.self, forKey: .windReduction)) ?? windReduction
+        cinemaBars = (try? c.decodeIfPresent(Bool.self, forKey: .cinemaBars)) ?? cinemaBars
     }
 }
 
