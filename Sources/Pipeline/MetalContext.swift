@@ -23,6 +23,8 @@ final class MetalContext {
     let device: MTLDevice
     let queue: MTLCommandQueue
     private var pipelines: [String: MTLComputePipelineState] = [:]
+    private let library: MTLLibrary
+    private let pipelineLock = NSLock()
 
     init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -30,6 +32,7 @@ final class MetalContext {
               let library = device.makeDefaultLibrary() else { throw PipelineError.noMetal }
         self.device = device
         self.queue = queue
+        self.library = library
         let names = ["luma_half", "downsample_box", "align_tiles",
                      "merge_init", "merge_accumulate", "merge_normalize",
                      "denoise", "tonemap", "sharpen",
@@ -38,16 +41,25 @@ final class MetalContext {
                      "mf_hist", "mf_tone", "mf_blur", "mf_down", "mf_ca", "mf_final",
                      "md_yuv", "md_blf0", "md_down", "md_blf", "md_n1", "md_final",
                      "sr_quads", "sr_maps", "sr_refine", "sr_robust", "sr_dilate", "sr_accum", "sr_normalize", "sr_pairs", "sr_place",
-                     "portrait_finish", "sky_finish", "look", "rn8p_match", "zoom_crop", "dolly_yuv", "night_video", "stitch_store", "stitch_render"]
+                     "portrait_finish", "sky_finish", "look", "rn8p_match", "zoom_crop", "dolly_yuv", "night_video", "stitch_store", "stitch_render",
+                     "pixel_hdr_video", "pixel_eis_warp", "pixel_bokeh_gather",
+                     "llv_to_ycc", "llv_down", "llv_base", "llv_level", "llv_out"]
         for name in names {
             guard let fn = library.makeFunction(name: name) else { throw PipelineError.missingKernel(name) }
             pipelines[name] = try device.makeComputePipelineState(function: fn)
         }
     }
 
+    /// Kernels de la lista de init ya validados; el resto (modos de video nuevos) se crea al primer uso.
     func pipeline(_ name: String) -> MTLComputePipelineState {
-        // Los nombres se validaron en init.
-        return pipelines[name]!
+        pipelineLock.lock(); defer { pipelineLock.unlock() }
+        if let p = pipelines[name] { return p }
+        guard let fn = library.makeFunction(name: name),
+              let p = try? device.makeComputePipelineState(function: fn) else {
+            fatalError("Kernel de Metal inexistente: (name)")
+        }
+        pipelines[name] = p
+        return p
     }
 
     func makeTexture(_ format: MTLPixelFormat, width: Int, height: Int) throws -> MTLTexture {
