@@ -27,6 +27,32 @@ final class PixelVideoBokeh {
     private var depth: (map: [Float], w: Int, h: Int)?     // dioptrías
     private var mask: (map: [Float], w: Int, h: Int)?      // 1 = persona
     private var frame = 0
+    private var coverage: Float = 0
+
+    /// Qué separa el fondo: profundidad de la cámara, silueta de persona, o nada todavía.
+    enum State: Equatable { case depth, person, noPerson, searching }
+    var state: State {
+        lock.lock(); defer { lock.unlock() }
+        if depth != nil { return .depth }
+        guard mask != nil else { return .searching }
+        return coverage > 0.01 ? .person : .noPerson
+    }
+
+    /// Intensidad elegida (1 = la de Pixel). Escala el radio máximo y la pendiente de la tabla.
+    private var strengthValue: Float = 1
+    var strength: Float {
+        get { lock.lock(); defer { lock.unlock() }; return strengthValue }
+        set { lock.lock(); strengthValue = max(newValue, 0); lock.unlock() }
+    }
+
+    /// Punto de foco tocado (0…1 en el cuadro vertical); nil = automático (centro).
+    /// Cambiarlo reinicia el contador como en Pixel (suavizado rápido en los cuadros 5 y 6).
+    private var focusAt: CGPoint?
+    private var focusMoved = false
+    var focusPoint: CGPoint? {
+        get { lock.lock(); defer { lock.unlock() }; return focusAt }
+        set { lock.lock(); focusAt = newValue; focusMoved = true; lock.unlock() }
+    }
 
     // Estado temporal (param_2 + 0x38…0x54 en el original)
     private var smoothed: Float = -1
@@ -71,14 +97,18 @@ final class PixelVideoBokeh {
         let w = CVPixelBufferGetWidth(m), h = CVPixelBufferGetHeight(m), row = CVPixelBufferGetBytesPerRow(m)
         guard let base = CVPixelBufferGetBaseAddress(m)?.assumingMemoryBound(to: UInt8.self) else { return }
         var out = [Float](repeating: 0, count: w * h)
-        for y in 0..<h { for x in 0..<w { out[y * w + x] = Float(base[y * row + x]) / 255 } }
-        lock.lock(); mask = (out, w, h); lock.unlock()
+        var sum: Float = 0
+        for y in 0..<h { for x in 0..<w { let v = Float(base[y * row + x]) / 255; out[y * w + x] = v; sum += v } }
+        lock.lock(); mask = (out, w, h); coverage = sum / Float(max(w * h, 1)); lock.unlock()
     }
 
     /// Mapa de niveles 0…255 para el shader y la tabla de radios del cuadro.
     /// `frameAspectPortrait`: la profundidad llega en horizontal; se rota a vertical.
     func prepare(outputWidth: Int) -> (levels: [Float], w: Int, h: Int, lut: [Float])? {
-        lock.lock(); let dep = depth, msk = mask; lock.unlock()
+        lock.lock()
+        let dep = depth, msk = mask, k = strengthValue, fp = focusAt
+        if focusMoved { focusMoved = false; sinceChange = 0; stableCount = 0; reference = -1 }
+        lock.unlock()
         var levels: [Float], w: Int, h: Int
         var focus: Float, hb = Self.defaultHalfDof, hf = Self.defaultHalfDof
         if let dep {
@@ -86,18 +116,26 @@ final class PixelVideoBokeh {
             w = dep.h; h = dep.w
             levels = [Float](repeating: 0, count: w * h)
             for y in 0..<h { for x in 0..<w { levels[y * w + x] = Self.level(dep.map[(dep.h - 1 - x) * dep.w + y]) } }
-            // Punto de foco: zona central (la ROI de AF por defecto), mediana en dioptrías.
+            // Punto de foco: el tocado o la zona central (la ROI de AF por defecto), mediana en dioptrías.
+            let p = fp ?? CGPoint(x: 0.5, y: 0.5)
+            let cx = Int(p.x * CGFloat(w)), cy = Int(p.y * CGFloat(h)), rx = max(w / 10, 1), ry = max(h / 10, 1)
             var c: [Float] = []
-            for y in (h * 2 / 5)..<(h * 3 / 5) { for x in (w * 2 / 5)..<(w * 3 / 5) { c.append(levels[y * w + x]) } }
+            for y in max(cy - ry, 0)..<min(cy + ry, h) { for x in max(cx - rx, 0)..<min(cx + rx, w) { c.append(levels[y * w + x]) } }
             c.sort()
             let cur = (c.isEmpty ? 128 : c[c.count / 2]) / 255 * (Self.maxDiopters - Self.minDiopters) + Self.minDiopters
             focus = Self.level(smoothFocus(cur))
         } else if let msk {
             w = msk.w; h = msk.h
             // Sin profundidad: sujeto en el plano de foco, fondo al fondo de la escala.
-            focus = 128
-            levels = msk.map.map { $0 * focus }
-            hb = focus * 0.15; hf = Self.defaultHalfDof
+            // Si se tocó el fondo, el foco va al fondo y se desenfoca la persona.
+            levels = msk.map.map { $0 * 128 }
+            var onBackground = false
+            if let fp {
+                let x = min(max(Int(fp.x * CGFloat(w)), 0), w - 1), y = min(max(Int(fp.y * CGFloat(h)), 0), h - 1)
+                onBackground = msk.map[y * w + x] < 0.5
+            }
+            focus = onBackground ? 0 : 128
+            hb = onBackground ? 0 : focus * 0.15; hf = Self.defaultHalfDof
             _ = smoothFocus(Self.minDiopters + focus / 255 * (Self.maxDiopters - Self.minDiopters))
         } else { return nil }
         // Tabla: (f−hb−1, −pendiente), (f−hb, 0), (f+hf, 0), (f+hf+1, pendiente), con topes.
@@ -106,7 +144,7 @@ final class PixelVideoBokeh {
             let x = Float(i)
             let v: Float = x < focus - hb ? -Self.slope * (focus - hb - x)
                 : x > focus + hf ? Self.slope * (x - focus - hf) : 0
-            return min(max(v, -Self.maxBlur), Self.maxBlur) * scale
+            return min(max(v * k, -Self.maxBlur * k), Self.maxBlur * k) * scale
         }
         let a = sinceChange == 5 || sinceChange == 6 ? Self.fastSmoothing : Self.smoothing
         if hasLut { for i in 0..<256 { lut[i] = fresh[i] * (1 - a) + a * lut[i] } } else { lut = fresh; hasLut = true }
@@ -131,5 +169,6 @@ final class PixelVideoBokeh {
     func reset() {
         lock.lock(); depth = nil; mask = nil; lock.unlock()
         smoothed = -1; reference = -1; stableCount = 0; sinceChange = 0; hasLut = false; frame = 0
+        lock.lock(); focusAt = nil; coverage = 0; lock.unlock()
     }
 }

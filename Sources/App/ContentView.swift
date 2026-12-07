@@ -60,6 +60,11 @@ final class AppModel: ObservableObject {
     let dollySink = DollyPreviewSink()
     /// Retrato: el visor muestra el desenfoque en vivo.
     let livePortrait = LivePortrait()
+    /// Retrato de video de Pixel: el visor muestra el desenfoque en vivo.
+    private(set) var bokehLive: PixelBokehLive?
+    @Published var bokehLiveOn = false
+    @Published var bokehState: PixelVideoBokeh.State?
+    @Published var bokehManualFocus = false
     @Published var livePortraitOn = false
     @Published var torch = false { didSet { camera.setTorch(torch) } }
     @Published var packSummary = GCamPack.summary
@@ -207,6 +212,7 @@ final class AppModel: ObservableObject {
         updateLivePortrait()
         do {
             pipeline = try HDRPlusPipeline(tuning: tuning)
+            updateLivePortrait()
         } catch {
             message = error.localizedDescription
         }
@@ -214,6 +220,7 @@ final class AppModel: ObservableObject {
 
     private func settingsChanged(from old: AppSettings) {
         settings.save()
+        bokehLive?.bokeh.strength = Float(settings.video.bokehStrength)
         camera.muteShutter = settings.shutterMuted
         PhotoSaver.photoPrefix = settings.output.photoPrefix
         PhotoSaver.videoPrefix = settings.output.videoPrefix
@@ -469,7 +476,65 @@ final class AppModel: ObservableObject {
 
     // MARK: - Gestos y controles
 
+    var bokehAperture: String {
+        switch settings.video.bokehStrength {
+        case 1.7...: return "f/1.4"
+        case 1.2...: return "f/2"
+        case 0.85...: return "f/2.8"
+        case 0.5...: return "f/4"
+        default: return "f/8"
+        }
+    }
+
+    var bokehStateText: String {
+        let manual = bokehManualFocus ? " · foco tocado" : ""
+        switch bokehState {
+        case .depth: return "Profundidad" + manual
+        case .person: return "Persona detectada" + manual
+        case .noPerson: return "Sin persona"
+        case .searching, nil: return "Buscando…"
+        }
+    }
+
+    var bokehStateIcon: String {
+        switch bokehState {
+        case .depth: return "cube.transparent"
+        case .person: return "person.fill.checkmark"
+        case .noPerson: return "person.slash"
+        case .searching, nil: return "person.crop.rectangle"
+        }
+    }
+
+    /// Volver al foco automático (centro) del desenfoque.
+    func resetBokehFocus() {
+        guard bokehManualFocus else {
+            message = bokehState == .depth
+                ? "Desenfoque por profundidad de las dos cámaras. Tocá la pantalla para elegir qué queda nítido."
+                : "Desenfoque por la silueta de la persona. Tocá el fondo para enfocarlo a él, o a la persona para volver."
+            return
+        }
+        bokehLive?.bokeh.focusPoint = nil
+        bokehManualFocus = false
+        message = "Foco del desenfoque automático (centro)"
+    }
+
     private func updateLivePortrait() {
+        if mode == .pixelBokeh, let metal = pipeline?.metal {
+            livePortrait.clear(); livePortraitOn = false
+            let live = bokehLive ?? PixelBokehLive(metal: metal)
+            bokehLive = live
+            live.bokeh.strength = Float(settings.video.bokehStrength)
+            live.onState = { [weak self] s in DispatchQueue.main.async { self?.bokehState = s } }
+            camera.depthHandler = { live.bokeh.update(depth: $0) }
+            camera.portraitPreviewHandler = { live.preview($0) }
+            bokehLiveOn = true
+            return
+        }
+        if bokehLiveOn {
+            camera.depthHandler = nil
+            bokehLive?.clear()
+            bokehLiveOn = false; bokehState = nil; bokehManualFocus = false
+        }
         if mode == .portrait {
             let lp = livePortrait
             lp.update(tuning: tuning)
@@ -511,6 +576,12 @@ final class AppModel: ObservableObject {
         exposureBias = autoEV
         manualFocusOn = false
         camera.focus(at: devicePoint, lock: lock)
+        if mode == .pixelBokeh, let live = bokehLive {
+            // Punto del cuadro vertical: (1 − y, x) del sensor (cámara trasera).
+            live.bokeh.focusPoint = CGPoint(x: 1 - devicePoint.y, y: devicePoint.x)
+            bokehManualFocus = true
+            message = "Foco del desenfoque donde tocaste (tocá el aviso de arriba para volver a automático)"
+        }
         ShotLog.write(String(format: "TOQUE%@ en (%.2f, %.2f) del sensor", lock ? " largo (fijo)" : "", devicePoint.x, devicePoint.y))
         if lock { message = "Foco y exposición fijos (tocá de nuevo para soltar)" }
         if settings.buttons.on.contains(.tf) && mode.isPhoto {
@@ -892,7 +963,7 @@ final class AppModel: ObservableObject {
         if let rec = frameRecorder {
             camera.frameHandler = nil
             camera.audioHandler = nil
-            camera.depthHandler = nil
+            if mode != .pixelBokeh { camera.depthHandler = nil }
             frameRecorder = nil
             camera.setRecordingFlag(false)
             if mode == .magicZoom {
@@ -964,9 +1035,8 @@ final class AppModel: ObservableObject {
             eis.start()
             kind = .pixelStable(eis)
         case .pixelBokeh:
-            let bokeh = PixelVideoBokeh()
-            camera.depthHandler = { bokeh.update(depth: $0) }
-            kind = .pixelBokeh(bokeh)
+            guard let live = bokehLive else { message = "El desenfoque todavía no está listo"; return }
+            kind = .pixelBokeh(live)
         default:
             kind = .night
         }
@@ -987,6 +1057,10 @@ final class AppModel: ObservableObject {
             if dollyPortrait || !settings.video.cinemaBars { rec.cinemaBand = 1 }
             dollyUpright = dollyPortrait
             dollyFlip = dollyPortrait ? false : flip
+        }
+        if case .pixelBokeh(let live) = kind {
+            let sink = live.sink
+            rec.onOutput = { pb, t in sink.show(pb, at: t) }
         }
         frameRecorder = rec
         camera.frameHandler = { rec.handle($0) }
@@ -1088,6 +1162,11 @@ struct ContentView: View {
                 DollyPreviewView(sink: model.livePortrait.sink, flip: false, upright: true)
                     .ignoresSafeArea()
                     .clipped()
+                    .allowsHitTesting(false)
+            }
+            if model.bokehLiveOn && model.mode == .pixelBokeh, let live = model.bokehLive {
+                DollyPreviewView(sink: live.sink, flip: false, upright: true)
+                    .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
             if let flip = model.dollyFlip {
@@ -1218,6 +1297,23 @@ struct ContentView: View {
                         }
                     } label: {
                         Label("\(model.settings.video.slowMotionFps) fps", systemImage: "slowmo").chip()
+                    }
+                }
+                if model.mode == .pixelBokeh {
+                    Menu {
+                        Picker("Desenfoque", selection: $model.settings.video.bokehStrength) {
+                            Text("f/1.4 · máximo").tag(2.0)
+                            Text("f/2").tag(1.4)
+                            Text("f/2.8 · como Pixel").tag(1.0)
+                            Text("f/4").tag(0.7)
+                            Text("f/8 · suave").tag(0.35)
+                        }
+                    } label: {
+                        Label(model.bokehAperture, systemImage: "camera.aperture").chip()
+                    }
+                    Button { model.resetBokehFocus() } label: {
+                        Label(model.bokehStateText, systemImage: model.bokehStateIcon)
+                            .chip(highlight: model.bokehState == .person || model.bokehState == .depth)
                     }
                 }
                 if model.mode == .magicZoom {

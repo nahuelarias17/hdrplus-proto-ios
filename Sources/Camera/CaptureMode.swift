@@ -78,7 +78,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .magicZoom: return "Efecto vértigo, en horizontal o en vertical (las franjas de cine se eligen arriba y van en horizontal): la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
         case .pixelHDR: return "Video HDR con el tono de Pixel: graba en Apple Log (iPhone 15 Pro o posterior) y lo pasa a HDR con la curva de Pixel 10. El visor se ve plano; el video final no."
         case .pixelStable: return "Estabilización de Pixel 10: usa el giroscopio y mira unos cuadros hacia adelante para que la imagen quede quieta y los paneos salgan suaves. Recorta un poco el borde."
-        case .pixelBokeh: return "Fondo desenfocado en video, como el de Pixel 10: usa la profundidad de la cámara y sigue el foco con suavidad."
+        case .pixelBokeh: return "Fondo desenfocado en video, como el de Pixel 10: usa la profundidad de la cámara (o la silueta de la persona) y sigue el foco con suavidad. Se ve en vivo; arriba elegís la intensidad y ves qué detecta; tocá la pantalla para elegir qué queda nítido."
         default: return ""
         }
     }
@@ -153,6 +153,8 @@ struct VideoSettings: Equatable, Codable {
     var windReduction = true
     /// Zoom mágico en horizontal: franjas de cine 2.39:1 (MIUI: isCinematicAspectRatioEnabled).
     var cinemaBars = true
+    /// Retrato de video: intensidad del desenfoque (1 = la de Pixel).
+    var bokehStrength: Double = 1
 
     static let bitrateSteps = [0, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 120]
 }
@@ -174,6 +176,7 @@ extension VideoSettings {
         mic = (try? c.decodeIfPresent(MicInput.self, forKey: .mic)) ?? mic
         windReduction = (try? c.decodeIfPresent(Bool.self, forKey: .windReduction)) ?? windReduction
         cinemaBars = (try? c.decodeIfPresent(Bool.self, forKey: .cinemaBars)) ?? cinemaBars
+        bokehStrength = (try? c.decodeIfPresent(Double.self, forKey: .bokehStrength)) ?? bokehStrength
     }
 }
 

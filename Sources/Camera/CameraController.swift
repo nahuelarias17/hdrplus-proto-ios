@@ -269,6 +269,15 @@ final class CameraController: NSObject, ObservableObject {
         depthDataOutput.setDelegate(self, callbackQueue: videoQueue)
     }
 
+    /// Cámara con formatos Apple Log: la elegida si los tiene, si no la principal física.
+    private var logCamera: AVCaptureDevice? {
+        guard #available(iOS 17.0, *) else { return mainCamera }
+        let hasLog = { (d: AVCaptureDevice?) in d?.formats.contains { $0.supportedColorSpaces.contains(.appleLog) } ?? false }
+        if hasLog(mainCamera) { return mainCamera }
+        return [wide, AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)]
+            .first { hasLog($0) } ?? mainCamera
+    }
+
     private var mainCamera: AVCaptureDevice? {
         if useFront { return front ?? wide }
         switch lens {
@@ -665,7 +674,8 @@ final class CameraController: NSObject, ObservableObject {
         // Apple Log: la sesión no debe elegir sola el espacio de color.
         session.automaticallyConfiguresCaptureDeviceForWideColor = m != .pixelHDR
         detachAll(keepAudio: withAudio)
-        use(m.pipeline == .stitch ? wide : m == .pixelBokeh ? (depthCamera ?? mainCamera) : mainCamera)
+        use(m.pipeline == .stitch ? wide : m == .pixelBokeh ? (depthCamera ?? mainCamera)
+            : m == .pixelHDR ? logCamera : mainCamera)
         if withAudio { attachAudio(); configureAudio(vs) }
         if m == .magicZoom, let dev = device {
             if pickVideoFormat(dev, vs) == nil { vs.resolution = .hd1080 }
@@ -685,18 +695,7 @@ final class CameraController: NSObject, ObservableObject {
         }
         session.sessionPreset = .inputPriority
         let chosen = applyVideoFormat(vs, connection: { self.videoDataOutput.connection(with: .video) })
-        if m == .pixelHDR {
-            applyAppleLog(vs)
-            // Pedir un formato que la salida no ofrece cierra la app (excepción de AVFoundation).
-            let tenBit = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            if videoDataOutput.availableVideoPixelFormatTypes.contains(tenBit) {
-                videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: tenBit]
-                pixelHDRReady = true
-            } else {
-                pixelHDRReady = false
-                publishAudio("Este iPhone no entrega video de 10 bits en este modo")
-            }
-        }
+        if m == .pixelHDR { pixelHDRReady = false; applyAppleLog(vs) }
         if m == .pixelBokeh { attachDepth(vs) }
         if m == .magicZoom, let c = videoDataOutput.connection(with: .video) {
             // Horizontal, como Xiaomi: cuadros apaisados en la orientación nativa del sensor.
@@ -707,6 +706,24 @@ final class CameraController: NSObject, ObservableObject {
             }
         }
         session.commitConfiguration()
+        if m == .pixelHDR {
+            // La lista de formatos de la salida se actualiza recién con la configuración aplicada:
+            // antes, x420 no aparecía aunque el formato Apple Log ya estuviera elegido.
+            // Pedir un formato que la salida no ofrece cierra la app (excepción de AVFoundation).
+            let tenBit = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            let avail = videoDataOutput.availableVideoPixelFormatTypes
+            if avail.contains(tenBit) {
+                videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: tenBit]
+                pixelHDRReady = true
+            } else {
+                publishAudio("Este iPhone no entrega video de 10 bits en este modo")
+            }
+            var log = "VIDEO HDR: cámara (device?.localizedName ?? "-"), salida (avail.map { String(format: "%08x", $0) })"
+            if #available(iOS 17.0, *), let d = device {
+                log += ", Apple Log activo (d.activeColorSpace == .appleLog), formatos Log (d.formats.filter { $0.supportedColorSpaces.contains(.appleLog) }.count)"
+            }
+            ShotLog.write(log + ", listo (pixelHDRReady)")
+        }
         if let dev = device {
             setZoom(dev, 1)
             // Dos lentes con ultra gran angular: arrancar en la principal (1× de la app).

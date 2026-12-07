@@ -219,7 +219,7 @@ struct DollyParams {
 
 final class FrameModeRecorder {
     enum Kind { case timelapse(Int), night, magicZoom(MagicZoomTracker, flip: Bool), pixelHDR,
-                pixelStable(PixelEIS), pixelBokeh(PixelVideoBokeh) }
+                pixelStable(PixelEIS), pixelBokeh(PixelBokehLive) }
 
     private var withAudio: Bool {
         switch kind {
@@ -306,12 +306,12 @@ final class FrameModeRecorder {
             pending.append((copy, t))
             // Anticipación de Pixel: el cuadro sale cuando ya llegaron los N siguientes.
             while pending.count > PixelEIS.lookahead { emitStable(eis, recorder: recorder) }
-        case .pixelBokeh(let bokeh):
+        case .pixelBokeh(let live):
             let t = CMSampleBufferGetPresentationTimeStamp(sample)
             guard recorder.begin(at: t) else { return }
-            if !bokeh.hasDepth { bokeh.updateMask(from: pb) }
-            if let out = processBokeh(bokeh, pb, width: w, height: h, pool: recorder.adaptor.pixelBufferPool) {
+            if let out = live.render(pb, pool: recorder.adaptor.pixelBufferPool) {
                 recorder.append(out, at: t)
+                onOutput?(out, t)
                 written += 1
             }
         case .night:
@@ -475,35 +475,6 @@ final class FrameModeRecorder {
     }
 
     // MARK: - Desenfoque de video de Pixel
-
-    private func processBokeh(_ bokeh: PixelVideoBokeh, _ pb: CVPixelBuffer, width w: Int, height h: Int,
-                              pool: CVPixelBufferPool?) -> CVPixelBuffer? {
-        guard let pool, let src = texture(pb, w: w, h: h) else { return nil }
-        guard let prep = bokeh.prepare(outputWidth: min(w, h)) else { return pb }
-        var outPB: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: prep.w, height: prep.h, mipmapped: false)
-        desc.usage = .shaderRead
-        guard let outPB, let dst = texture(outPB, w: w, h: h),
-              let levels = metal.device.makeTexture(descriptor: desc),
-              let cb = metal.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
-        prep.levels.withUnsafeBytes {
-            levels.replace(region: MTLRegionMake2D(0, 0, prep.w, prep.h), mipmapLevel: 0,
-                           withBytes: $0.baseAddress!, bytesPerRow: prep.w * 4)
-        }
-        var lut = prep.lut
-        var p = PixelBokehParams(maxRadius: lut.map(abs).max() ?? 0, samples: 48)
-        enc.setTexture(src, index: 0)
-        enc.setTexture(levels, index: 1)
-        enc.setTexture(dst, index: 2)
-        enc.setBytes(&p, length: MemoryLayout<PixelBokehParams>.stride, index: 0)
-        enc.setBytes(&lut, length: lut.count * 4, index: 1)
-        metal.dispatch(enc, "pixel_bokeh_gather", width: w, height: h)
-        enc.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
-        return outPB
-    }
 
     private func texture(_ pb: CVPixelBuffer, w: Int, h: Int) -> MTLTexture? {
         guard let cache else { return nil }
