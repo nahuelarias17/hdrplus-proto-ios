@@ -103,7 +103,7 @@ final class AppModel: ObservableObject {
         switch astroChoice {
         case .auto: message = "Astro automático: se activa al apoyar el teléfono o ponerlo en trípode"
         case .on: message = "Astro activado: apoyá el teléfono, la toma dura \(tuning.astroDuration.label)"
-        case .off: message = "Noche a mano (sin Astro)"
+        case .off: message = "Noche sin Astro"
         }
     }
 
@@ -1092,7 +1092,9 @@ struct ContentView: View {
                 let h = w / previewAspect
                 let frame = CGRect(x: 0, y: (geo.size.height - h) / 2, width: w, height: h)
                 ZStack {
-                    if model.mode.pipeline == .raw { aspectMask(in: frame, full: geo.size) }
+                    // Todo lo que no sale en la foto/video va en negro (con zoom digital el visor
+                    // escalado se veía detrás de los botones y parecía parte de la toma).
+                    if model.dollyFlip == nil { aspectMask(in: frame, full: geo.size) }
                     GridOverlay(kind: model.settings.grid)
                         .frame(width: frame.width, height: frame.height)
                         .position(x: frame.midX, y: frame.midY)
@@ -1139,7 +1141,7 @@ struct ContentView: View {
     }
 
     private func aspectMask(in frame: CGRect, full: CGSize) -> some View {
-        let a = CGFloat(model.settings.aspect.value)
+        let a = model.mode.pipeline == .raw ? CGFloat(model.settings.aspect.value) : 0
         var inner = frame
         if a > 0 {
             if frame.width / frame.height > a {
@@ -1151,10 +1153,10 @@ struct ContentView: View {
             }
         }
         return Path { p in
-            p.addRect(frame)
+            p.addRect(CGRect(origin: .zero, size: full))
             p.addRect(inner)
         }
-        .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+        .fill(Color.black, style: FillStyle(eoFill: true))
     }
 
     // Barra superior: ajustes rápidos como el desplegable de GCam.
@@ -1165,6 +1167,8 @@ struct ContentView: View {
                       systemImage: model.mode.pipeline == .stitch ? "photo.stack" : "record.circle")
                     .foregroundColor(.red).chip()
             } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
                 if model.mode.pipeline == .raw {
                     Button { cycleTimer() } label: {
                         Label(model.settings.timer == 0 ? "Off" : "\(model.settings.timer) s", systemImage: "timer").chip()
@@ -1179,15 +1183,45 @@ struct ContentView: View {
                             .chip(highlight: showLook)
                     }
                 }
-                if model.mode == .video || model.mode == .slowMotion || model.mode == .cinematicPan {
+                if model.mode == .video {
+                    Menu {
+                        Picker("Resolución", selection: $model.settings.video.resolution) {
+                            ForEach(VideoResolution.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        Picker("FPS", selection: $model.settings.video.fps) {
+                            Text("24 fps").tag(24); Text("30 fps").tag(30); Text("60 fps").tag(60)
+                        }
+                    } label: {
+                        Text("\(model.settings.video.resolution.rawValue) · \(model.settings.video.fps)").chip()
+                    }
                     Menu {
                         Picker("Estabilización", selection: $model.settings.video.stabilization) {
                             ForEach(VideoStabilization.allCases) { Text($0.rawValue).tag($0) }
                         }
                     } label: {
-                        Label(model.settings.video.stabilization.rawValue, systemImage: "hand.raised").chip()
+                        Image(systemName: model.settings.video.stabilization == .off ? "hand.raised.slash" : "hand.raised").chip()
                     }
-                    .disabled(model.mode != .video)
+                }
+                if model.mode == .slowMotion {
+                    Menu {
+                        Picker("Cámara lenta", selection: $model.settings.video.slowMotionFps) {
+                            Text("120 fps (¼)").tag(120); Text("240 fps (⅛)").tag(240)
+                        }
+                    } label: {
+                        Label("\(model.settings.video.slowMotionFps) fps", systemImage: "slowmo").chip()
+                    }
+                }
+                if model.mode == .timelapse {
+                    Menu {
+                        Picker("Velocidad", selection: $model.settings.video.timelapseSpeed) {
+                            ForEach(TimelapseSpeed.allCases) { Text($0.label).tag($0) }
+                        }
+                    } label: {
+                        Label(model.settings.video.timelapseSpeed.label, systemImage: "timelapse").chip()
+                    }
+                }
+                if [CaptureMode.video, .slowMotion, .cinematicPan, .nightVideo, .pixelStable, .pixelBokeh].contains(model.mode),
+                   model.camera.hasTorch {
                     Button { model.torch.toggle() } label: {
                         Image(systemName: model.torch ? "flashlight.on.fill" : "flashlight.off.fill").chip(highlight: model.torch)
                     }
@@ -1201,11 +1235,12 @@ struct ContentView: View {
                 }
                 if model.mode == .night {
                     Button { model.cycleAstro() } label: {
-                        Label((model.astroActive ? "Astro · \(model.tuning.astroDuration.label)" : "Noche a mano")
-                              + (model.astroChoice == .auto ? " · auto" : ""),
+                        Label(model.astroChoice == .auto ? "Auto" : model.astroChoice.rawValue,
                               systemImage: model.astroActive ? "sparkles" : "moon.fill")
                             .chip(highlight: model.astroActive)
                     }
+                }
+                }
                 }
             }
             Spacer()
@@ -1563,6 +1598,8 @@ struct MoreModesView: View {
 private extension View {
     func chip(highlight: Bool = false) -> some View {
         self.font(.caption.weight(.medium))
+            .lineLimit(1)
+            .fixedSize()
             .foregroundColor(highlight ? .black : .white)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
