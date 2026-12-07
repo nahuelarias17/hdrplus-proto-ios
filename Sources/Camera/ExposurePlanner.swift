@@ -85,8 +85,7 @@ enum ExposurePlanner {
         case .astro:
             targetTET = autoTET * Double(tuning.astroBrightening)
             maxDur = min(tuning.astroMaxFrameSeconds, sensorMax)
-            // ISO moderado: el brillo sale de sumar muchos frames, no de la ganancia.
-            shortTET = min(targetTET, maxDur * Double(min(maxISO, minISO * tuning.astroMaxGain)))
+            shortTET = targetTET
             frames = 1
         }
 
@@ -95,6 +94,11 @@ enum ExposurePlanner {
         var iso = Float(shortTET / duration)
         iso = min(max(iso, minISO), maxISO)
         duration = min(max(shortTET / Double(iso), minDur), maxDur)
+        if kind == .astro {
+            let s = tripodSchedule(tet: shortTET, minISO: minISO, maxISO: maxISO, minDur: minDur, maxDur: maxDur)
+            duration = s.duration
+            iso = s.iso
+        }
 
         // Antibanding: con luces de red, un tiempo que no es múltiplo del medio
         // ciclo deja franjas que cambian de frame a frame y el merge las mezcla.
@@ -120,5 +124,40 @@ enum ExposurePlanner {
                             analogGain: iso / minISO,
                             restoreGain: max(restore, 1),
                             frameCount: frames)
+    }
+
+    /// Calendario fijo de trípode de GCam (libgcastartup FUN_053900c4, MAPA §5.15): puntos
+    /// (tiempo ms, ganancia) (0,1) (1000,1) (1000,2) (4000,4) (máx(4000, tope), 4)
+    /// (máx(99999, tope), máx(256, ganancia máx)). Se recorre hasta que tiempo·ganancia = TET;
+    /// si el tiempo pasa el tope del sensor (iPhone ≈ 1 s), se fija el tope con ganancia ≤ 4.
+    static func tripodSchedule(tet: Double, minISO: Float, maxISO: Float, minDur: Double, maxDur: Double)
+        -> (duration: Double, iso: Float) {
+        let maxMs = maxDur * 1000
+        let maxGain = Double(maxISO / minISO)
+        let pts: [(Double, Double)] = [(0, 1), (1000, 1), (1000, 2), (4000, 4), (max(4000, maxMs), 4),
+                                       (max(99999, maxMs), max(256, maxGain))]
+        let target = tet / Double(minISO) * 1000   // ms × ganancia
+        var t = pts[pts.count - 1].0, g = pts[pts.count - 1].1
+        for i in 0..<(pts.count - 1) {
+            let (t0, g0) = pts[i], (t1, g1) = pts[i + 1]
+            guard t1 * g1 >= target, t1 * g1 > t0 * g0 else { continue }
+            // Producto a lo largo del segmento: (t0 + a·dt)(g0 + a·dg) = target → cuadrática en a.
+            let dt = t1 - t0, dg = g1 - g0
+            let A = dt * dg, B = t0 * dg + g0 * dt, C = t0 * g0 - target
+            var a: Double
+            if abs(A) < 1e-12 { a = B != 0 ? -C / B : 0 } else { a = (-B + sqrt(max(B * B - 4 * A * C, 0))) / (2 * A) }
+            a = min(max(a, 0), 1)
+            t = t0 + a * dt
+            g = g0 + a * dg
+            break
+        }
+        var duration = min(max(t / 1000, minDur), maxDur)
+        var iso = Float(g) * minISO
+        // El iPhone no pasa de ~1 s por cuadro: GCam mantiene la ganancia en ≤ 4 mientras el
+        // tiempo puede crecer; lo que falta lo dan la suma de cuadros y la ganancia digital.
+        if t / 1000 > maxDur { iso = Float(min(target / (maxDur * 1000), 4)) * minISO }
+        iso = min(max(iso, minISO), maxISO)
+        duration = min(max(tet / Double(iso), minDur), maxDur)
+        return (duration, iso)
     }
 }

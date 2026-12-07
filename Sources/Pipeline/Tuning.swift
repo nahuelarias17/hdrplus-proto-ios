@@ -86,7 +86,8 @@ struct Tuning {
     /// GCam usa frames de hasta 16 s; el iPhone corta en su máximo de sensor (~1 s).
     var astroMaxFrameSeconds: Double = 16
     var astroMaxGain: Float = 24
-    var astroBrightening: Float = 2.0
+    /// Sin brillo extra: el ×2 anterior no venía de GCam (su brillo lo decide su AE aprendido).
+    var astroBrightening: Float = 1.0
     /// proto: tope de frames para no tardar una eternidad en procesar.
     var astroMaxFrames: Int = 300
     var astroDuration: AstroDuration = .twoMin
