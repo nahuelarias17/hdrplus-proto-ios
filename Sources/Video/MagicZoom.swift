@@ -72,6 +72,11 @@ final class MagicZoomTracker {
     private var refCenter = CGPoint(x: 0.5, y: 0.5)
     private var refZoom: CGFloat = 1
     private var params: (scale: CGFloat, tx: CGFloat, ty: CGFloat)?
+    // Escala por la cara (Xiaomi mide la cara): el recuadro del tracker cambia de tamaño
+    // solo (cabeza que gira o mira abajo) y el zoom lo seguía: la cara crecía y se cortaba.
+    private var lastFace: CGRect?
+    private var refFace: CGFloat = 0
+    private var recentScales: [CGFloat] = []
     private var lowConfidence = 0
     private var lastStatus = ""
 
@@ -157,7 +162,7 @@ final class MagicZoomTracker {
         lowConfidence = 0
         let box = Self.flipY(obs.boundingBox)
         lastBox = box
-        update(with: box)
+        update(with: box, face: face(in: pb, near: lastFace?.center ?? CGPoint(x: box.midX, y: box.minY + box.height * 0.2)))
     }
 
     /// WAITING: busca la cara (preferida dentro de la caja guía) y su torso.
@@ -170,6 +175,15 @@ final class MagicZoomTracker {
         samples.removeAll()
         set(.initialized)
         status("Zoom mágico: persona fijada · quedate quieto un momento")
+    }
+
+    /// Cara más cercana a la anterior (orientada, y hacia abajo).
+    private func face(in pb: CVPixelBuffer, near: CGPoint) -> CGRect? {
+        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: orientation, options: [:])
+        try? handler.perform([faces])
+        let boxes = (faces.results ?? []).map { Self.flipY($0.boundingBox) }
+        guard let f = boxes.min(by: { dist($0.center, near) < dist($1.center, near) }), dist(f.center, near) < 0.2 else { return nil }
+        return f
     }
 
     /// Cara + torso → caja a seguir (orientada, y hacia abajo).
@@ -231,10 +245,12 @@ final class MagicZoomTracker {
 
     /// Escala y traslación respecto de la referencia → caja de recorte
     /// (update_cut_box + getFinalResultCutBox).
-    private func update(with box: CGRect) {
+    private func update(with box: CGRect, face: CGRect?) {
         let size = Self.size(box)
         let center = box.center
+        if let face { lastFace = face }
         if refSize == 0 {
+            if let face { refFace = refFace == 0 ? Self.size(face) : (refFace * CGFloat(samples.count) + Self.size(face)) / CGFloat(samples.count + 1) }
             samples.append((size, center))
             guard samples.count >= 5 else { return }
             let sizes = samples.map { $0.size }.sorted()
@@ -256,7 +272,12 @@ final class MagicZoomTracker {
         }
 
         // Parámetros del cuadro (escala y traslación) + EMA de smoothTransParams.
-        var p = (scale: size / refSize, tx: center.x - refCenter.x, ty: center.y - refCenter.y)
+        // Escala: la de la cara si se ve (y hay referencia), si no la del tracker; mediana de 5.
+        let measured = (face != nil && refFace > 0) ? Self.size(face!) / refFace : size / refSize
+        recentScales.append(measured)
+        if recentScales.count > 5 { recentScales.removeFirst() }
+        let scale = recentScales.sorted()[recentScales.count / 2]
+        var p = (scale: scale, tx: center.x - refCenter.x, ty: center.y - refCenter.y)
         if let prev = params {
             let a = Self.emaPrevious
             p = (a * prev.scale + (1 - a) * p.scale, a * prev.tx + (1 - a) * p.tx, a * prev.ty + (1 - a) * p.ty)
