@@ -1232,6 +1232,8 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var showMore = false
     @State private var showLook = false
+    /// Panel "•••" con las opciones secundarias del modo.
+    @State private var showTray = false
 
     private var previewAspect: CGFloat { model.mode.pipeline == .raw ? 3.0 / 4.0 : 9.0 / 16.0 }
 
@@ -1301,7 +1303,9 @@ struct ContentView: View {
                     .frame(maxHeight: .infinity)
                     .overlay(alignment: .bottom) {
                         VStack(spacing: 8) {
-                            if showLook && model.mode.isPhoto && !model.isRecording {
+                            if showTray && !model.isRecording {
+                                trayPanel
+                            } else if showLook && model.mode.isPhoto && !model.isRecording {
                                 lookPanel
                             } else {
                                 sideControls
@@ -1316,6 +1320,7 @@ struct ContentView: View {
         }
         .onAppear { model.start() }
         .onChange(of: showSettings) { model.settingsOpen = $0 }
+        .onChange(of: model.mode) { _ in showTray = false }
         .sheet(isPresented: $showSettings) {
             SettingsView(model: model)
         }
@@ -1346,7 +1351,8 @@ struct ContentView: View {
         .fill(Color.black, style: FillStyle(eoFill: true))
     }
 
-    // Barra superior: ajustes rápidos como el desplegable de GCam.
+    // Barra superior: como la cámara de iOS, solo lo principal de cada modo (2 o 3
+    // controles); el resto va en el panel de "•••" (trayPanel).
     private var topBar: some View {
         HStack(spacing: 10) {
             if model.isRecording {
@@ -1354,107 +1360,14 @@ struct ContentView: View {
                       systemImage: model.mode.pipeline == .stitch ? "photo.stack" : "record.circle")
                     .foregroundColor(.red).chip()
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                if model.mode.pipeline == .raw {
-                    Button { cycleTimer() } label: {
-                        Label(model.settings.timer == 0 ? "Off" : "\(model.settings.timer) s", systemImage: "timer").chip()
-                    }
-                    Button { cycleAspect() } label: { Text(model.settings.aspect.rawValue).chip() }
-                }
-                Button { cycleGrid() } label: { Image(systemName: "grid").chip(highlight: model.settings.grid != .none) }
-                if model.mode.isPhoto {
-                    Button { withAnimation(.easeOut(duration: 0.2)) { showLook.toggle() } } label: {
-                        Label(model.mode == .portrait ? apertureLabel : "Ajustes",
-                              systemImage: model.mode == .portrait ? "camera.aperture" : "slider.horizontal.3")
-                            .chip(highlight: showLook)
-                    }
-                }
-                if model.mode == .video {
-                    Menu {
-                        Picker("Resolución", selection: $model.settings.video.resolution) {
-                            ForEach(VideoResolution.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                        Picker("FPS", selection: $model.settings.video.fps) {
-                            Text("24 fps").tag(24); Text("30 fps").tag(30); Text("60 fps").tag(60)
-                        }
-                    } label: {
-                        Text("\(model.settings.video.resolution.rawValue) · \(model.settings.video.fps)").chip()
-                    }
-                    Menu {
-                        Picker("Estabilización", selection: $model.settings.video.stabilization) {
-                            ForEach(VideoStabilization.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                    } label: {
-                        Image(systemName: model.settings.video.stabilization == .off ? "hand.raised.slash" : "hand.raised").chip()
-                    }
-                }
-                if model.mode == .slowMotion {
-                    Menu {
-                        Picker("Cámara lenta", selection: $model.settings.video.slowMotionFps) {
-                            Text("120 fps (¼)").tag(120); Text("240 fps (⅛)").tag(240)
-                        }
-                    } label: {
-                        Label("\(model.settings.video.slowMotionFps) fps", systemImage: "slowmo").chip()
-                    }
-                }
-                if model.mode == .pixelBokeh {
-                    Menu {
-                        Picker("Desenfoque", selection: $model.settings.video.bokehStrength) {
-                            Text("f/1.4 · máximo").tag(2.0)
-                            Text("f/2").tag(1.4)
-                            Text("f/2.8 · como Pixel").tag(1.0)
-                            Text("f/4").tag(0.7)
-                            Text("f/8 · suave").tag(0.35)
-                        }
-                    } label: {
-                        Label(model.bokehAperture, systemImage: "camera.aperture").chip()
-                    }
-                    Button { model.resetBokehFocus() } label: {
-                        Label(model.bokehStateText, systemImage: model.bokehStateIcon)
-                            .chip(highlight: model.bokehState == .person || model.bokehState == .depth)
-                    }
-                }
-                if model.mode == .magicZoom {
-                    Button { model.settings.video.cinemaBars.toggle() } label: {
-                        Label(model.settings.video.cinemaBars ? "Cine 2.39" : "Sin franjas", systemImage: "film")
-                            .chip(highlight: model.settings.video.cinemaBars)
-                    }
-                }
-                if model.mode == .timelapse {
-                    Menu {
-                        Picker("Velocidad", selection: $model.settings.video.timelapseSpeed) {
-                            ForEach(TimelapseSpeed.allCases) { Text($0.label).tag($0) }
-                        }
-                    } label: {
-                        Label(model.settings.video.timelapseSpeed.label, systemImage: "timelapse").chip()
-                    }
-                }
-                if [CaptureMode.video, .slowMotion, .cinematicPan, .nightVideo, .pixelStable, .pixelBokeh].contains(model.mode),
-                   model.camera.hasTorch {
-                    Button { model.torch.toggle() } label: {
-                        Image(systemName: model.torch ? "flashlight.on.fill" : "flashlight.off.fill").chip(highlight: model.torch)
-                    }
-                }
-                if model.mode == .portrait && model.camera.hasTorch {
-                    Button { model.cycleFlash() } label: {
-                        Image(systemName: model.portraitFlash == .off ? "bolt.slash.fill"
-                              : (model.portraitFlash == .auto ? "bolt.badge.a.fill" : "bolt.fill"))
-                            .chip(highlight: model.portraitFlash != .off)
-                    }
-                }
-                if model.mode == .night {
-                    Button { model.cycleAstro() } label: {
-                        Label(model.astroChoice == .auto ? "Auto" : model.astroChoice.rawValue,
-                              systemImage: model.astroActive ? "sparkles" : "moon.fill")
-                            .chip(highlight: model.astroActive)
-                    }
-                }
-                modeChips
-                }
-                }
+                HStack(spacing: 10) { topChips }
             }
             Spacer()
+            if !model.isRecording && model.mode.pipeline != .stitch {
+                Button { withAnimation(.easeOut(duration: 0.2)) { showTray.toggle(); if showTray { showLook = false } } } label: {
+                    Image(systemName: "ellipsis").font(.body.bold()).chip(highlight: showTray)
+                }
+            }
             Button { model.hideFocus(); showSettings = true } label: {
                 Image(systemName: "gearshape").foregroundColor(.white).font(.title3)
             }
@@ -1464,88 +1377,165 @@ struct ContentView: View {
         .padding(.top, 8)
     }
 
-    // MARK: - Opciones propias de cada modo (lo que antes estaba solo en Ajustes)
+    // MARK: - Controles principales de cada modo (arriba)
 
-    private static let videoAudioModes: [CaptureMode] = [.video, .slowMotion, .cinematicPan, .nightVideo,
-                                                         .magicZoom, .pixelHDR, .pixelStable, .pixelBokeh]
-
-    @ViewBuilder private var modeChips: some View {
+    @ViewBuilder private var topChips: some View {
         let m = model.mode
-        // Fotos: RAW junto con el HEIC.
-        if m.pipeline == .raw && m != .longExposure && model.camera.hasRaw {
-            Button { model.settings.saveRAW.toggle() } label: {
-                Text("RAW").chip(highlight: model.settings.saveRAW)
+        switch m {
+        case .photo, .highRes:
+            lookChip
+            rawChip
+        case .portrait:
+            lookChip
+            if model.camera.hasTorch { portraitFlashChip }
+        case .night:
+            Button { model.cycleAstro() } label: {
+                Label(model.astroChoice == .auto ? "Auto" : model.astroChoice.rawValue,
+                      systemImage: model.astroActive ? "sparkles" : "moon.fill")
+                    .chip(highlight: model.astroActive)
             }
-        }
-        if m == .night {
-            if model.astroActive {
-                Menu {
-                    Picker("Duración Astro", selection: $model.tuning.astroDuration) {
-                        ForEach(AstroDuration.allCases) { Text($0.label).tag($0) }
-                    }
-                } label: { Label(model.tuning.astroDuration.label, systemImage: "hourglass").chip() }
-            } else {
-                Menu {
-                    Picker("Cuadros a mano", selection: $model.tuning.nightFrameCount) {
-                        ForEach([6, 9, 12, 15, 20, 30, 45, 60], id: \.self) { Text("\($0) cuadros").tag($0) }
-                    }
-                } label: { Label("\(model.tuning.nightFrameCount)", systemImage: "square.stack.3d.up").chip() }
-            }
-        }
-        if m == .photo || m == .highRes {
-            Menu {
-                Picker("Cuadros", selection: $model.tuning.burstCount) {
-                    ForEach([4, 6, 8, 10, 12, 15, 20, 30], id: \.self) { Text("\($0) cuadros").tag($0) }
-                }
-            } label: { Label("\(model.tuning.burstCount)", systemImage: "square.stack.3d.up").chip() }
-        }
-        if m == .portrait {
-            Button { model.settings.rn8pLook.toggle() } label: {
-                Text("RN8P").chip(highlight: model.settings.rn8pLook)
-            }
-        }
-        if m == .macro {
+            nightLengthChip
+        case .macro:
+            lookChip
             if model.camera.hasTelephoto {
                 Button { model.settings.macroTele.toggle() } label: {
                     Label(model.settings.macroTele ? "Tele" : "Ultra", systemImage: "camera.macro").chip()
                 }
             }
-            Button { model.settings.macroBokeh.toggle() } label: {
-                Label("Fondo", systemImage: "camera.aperture").chip(highlight: model.settings.macroBokeh)
-            }
-        }
-        if m == .longExposure {
+        case .longExposure:
             Menu {
                 Picker("Duración", selection: $model.tuning.longExposureSeconds) {
                     ForEach([1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0], id: \.self) { Text(String(format: "%.1f s", $0)).tag($0) }
                 }
             } label: { Label(String(format: "%.1f s", model.tuning.longExposureSeconds), systemImage: "timer").chip() }
-        }
-        if m == .pixelHDR {
+        case .video:
+            videoFormatChip(fps: [24, 30, 60])
             Menu {
-                Picker("Resolución", selection: $model.settings.video.resolution) {
-                    ForEach(VideoResolution.allCases) { Text($0.rawValue).tag($0) }
-                }
-                Picker("FPS", selection: $model.settings.video.fps) {
-                    Text("24 fps").tag(24); Text("30 fps").tag(30)
+                Picker("Estabilización", selection: $model.settings.video.stabilization) {
+                    ForEach(VideoStabilization.allCases) { Text($0.rawValue).tag($0) }
                 }
             } label: {
-                Text("\(model.settings.video.resolution.rawValue) · \(min(model.settings.video.fps, 30))").chip()
+                Image(systemName: model.settings.video.stabilization == .off ? "hand.raised.slash" : "hand.raised").chip()
             }
-        }
-        if m == .nightVideo {
+            torchChip
+        case .slowMotion:
+            Menu {
+                Picker("Cámara lenta", selection: $model.settings.video.slowMotionFps) {
+                    Text("120 fps (¼)").tag(120); Text("240 fps (⅛)").tag(240)
+                }
+            } label: {
+                Label("\(model.settings.video.slowMotionFps) fps", systemImage: "slowmo").chip()
+            }
+            torchChip
+        case .timelapse:
+            Menu {
+                Picker("Velocidad", selection: $model.settings.video.timelapseSpeed) {
+                    ForEach(TimelapseSpeed.allCases) { Text($0.label).tag($0) }
+                }
+            } label: {
+                Label(model.settings.video.timelapseSpeed.label, systemImage: "timelapse").chip()
+            }
+        case .cinematicPan, .pixelStable:
+            torchChip
+        case .nightVideo:
             Menu {
                 Picker("Brillo", selection: $model.tuning.nightVideoGain) {
                     ForEach([Float(1), 1.5, 2, 3, 4], id: \.self) { Text(String(format: "×%.1f", $0)).tag($0) }
                 }
             } label: { Label(String(format: "×%.1f", model.tuning.nightVideoGain), systemImage: "sun.max").chip() }
+            torchChip
+        case .magicZoom:
+            Button { model.settings.video.cinemaBars.toggle() } label: {
+                Label(model.settings.video.cinemaBars ? "Cine 2.39" : "Sin franjas", systemImage: "film")
+                    .chip(highlight: model.settings.video.cinemaBars)
+            }
+        case .pixelHDR:
+            videoFormatChip(fps: [24, 30])
+        case .pixelBokeh:
+            Menu {
+                Picker("Desenfoque", selection: $model.settings.video.bokehStrength) {
+                    Text("f/1.4 · máximo").tag(2.0)
+                    Text("f/2").tag(1.4)
+                    Text("f/2.8 · como Pixel").tag(1.0)
+                    Text("f/4").tag(0.7)
+                    Text("f/8 · suave").tag(0.35)
+                }
+            } label: {
+                Label(model.bokehAperture, systemImage: "camera.aperture").chip()
+            }
+            Button { model.resetBokehFocus() } label: {
+                Label(model.bokehStateText, systemImage: model.bokehStateIcon)
+                    .chip(highlight: model.bokehState == .person || model.bokehState == .depth)
+            }
+        case .panorama, .photosphere:
+            EmptyView()
+        }
+    }
+
+    // MARK: - Panel "•••": el resto de las opciones del modo
+
+    private static let videoAudioModes: [CaptureMode] = [.video, .slowMotion, .cinematicPan, .nightVideo,
+                                                         .magicZoom, .pixelHDR, .pixelStable, .pixelBokeh]
+
+    private var trayPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(model.mode.rawValue).font(.caption.bold()).foregroundColor(.white.opacity(0.6))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], alignment: .leading, spacing: 10) {
+                trayChips
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 18).fill(Color.black.opacity(0.75)))
+        .padding(.horizontal, 12)
+    }
+
+    @ViewBuilder private var trayChips: some View {
+        let m = model.mode
+        if m.pipeline == .raw {
+            Button { cycleTimer() } label: {
+                Label(model.settings.timer == 0 ? "Sin timer" : "\(model.settings.timer) s", systemImage: "timer").chip()
+            }
+            Button { cycleAspect() } label: { Label(model.settings.aspect.rawValue, systemImage: "aspectratio").chip() }
+        }
+        Button { cycleGrid() } label: {
+            Label("Grilla", systemImage: "grid").chip(highlight: model.settings.grid != .none)
+        }
+        if m == .portrait || m == .night || m == .macro { rawChip }
+        if m == .photo || m == .highRes || m == .portrait {
+            Menu {
+                Picker("Cuadros", selection: m == .portrait ? $model.tuning.portraitFrameCount : $model.tuning.burstCount) {
+                    ForEach([4, 6, 8, 10, 12, 15, 20, 30], id: \.self) { Text("\($0) cuadros").tag($0) }
+                }
+            } label: {
+                Label("\(m == .portrait ? model.tuning.portraitFrameCount : model.tuning.burstCount) cuadros",
+                      systemImage: "square.stack.3d.up").chip()
+            }
+        }
+        if m == .portrait {
+            Button { model.settings.rn8pLook.toggle() } label: {
+                Text("Look RN8P").chip(highlight: model.settings.rn8pLook)
+            }
+        }
+        if m == .photo || m == .portrait {
+            Button { model.toggleNightAuto() } label: {
+                Label("Noche auto", systemImage: model.settings.nightAuto ? "moon.fill" : "moon")
+                    .chip(highlight: model.settings.nightAuto)
+            }
+        }
+        if m == .macro {
+            Button { model.settings.macroBokeh.toggle() } label: {
+                Label("Fondo", systemImage: "camera.aperture").chip(highlight: model.settings.macroBokeh)
+            }
         }
         if m == .video || m == .cinematicPan {
             Menu {
                 Picker("Formato", selection: $model.settings.video.aspect) {
                     ForEach(VideoAspect.allCases) { Text($0.rawValue).tag($0) }
                 }
-            } label: { Text(model.settings.video.aspect.rawValue).chip(highlight: model.settings.video.aspect != .native) }
+            } label: {
+                Label(model.settings.video.aspect.rawValue, systemImage: "aspectratio")
+                    .chip(highlight: model.settings.video.aspect != .native)
+            }
         }
         if [CaptureMode.video, .slowMotion, .cinematicPan, .pixelHDR].contains(m) {
             Menu {
@@ -1554,8 +1544,9 @@ struct ContentView: View {
                     ForEach(VideoSettings.bitrateSteps, id: \.self) { Text($0 == 0 ? "Automático" : "\($0) Mbps").tag($0) }
                 }
             } label: {
-                Text((model.settings.video.hevc ? "HEVC" : "H.264")
-                     + (model.settings.video.bitrate == 0 ? "" : " · \(model.settings.video.bitrate)M")).chip()
+                Label((model.settings.video.hevc ? "HEVC" : "H.264")
+                      + (model.settings.video.bitrate == 0 ? "" : " \(model.settings.video.bitrate)M"),
+                      systemImage: "film.stack").chip()
             }
         }
         if Self.videoAudioModes.contains(m) {
@@ -1570,9 +1561,75 @@ struct ContentView: View {
                     Toggle("Reducir ruido de viento", isOn: $model.settings.video.windReduction)
                 }
             } label: {
-                Image(systemName: model.settings.video.mic == .external ? "mic.badge.plus"
-                      : (model.settings.video.audioMode == .stereo ? "mic.and.signal.meter" : "mic")).chip()
+                Label(model.settings.video.audioMode.rawValue,
+                      systemImage: model.settings.video.mic == .external ? "mic.badge.plus" : "mic").chip()
             }
+        }
+        if (m == .magicZoom || m == .pixelHDR || m == .timelapse || m == .pixelBokeh), model.camera.hasTorch {
+            torchChip
+        }
+    }
+
+    // MARK: - Piezas compartidas
+
+    private var lookChip: some View {
+        Button { withAnimation(.easeOut(duration: 0.2)) { showLook.toggle(); if showLook { showTray = false } } } label: {
+            Label(model.mode == .portrait ? apertureLabel : "Ajustes",
+                  systemImage: model.mode == .portrait ? "camera.aperture" : "slider.horizontal.3")
+                .chip(highlight: showLook)
+        }
+    }
+
+    @ViewBuilder private var rawChip: some View {
+        if model.camera.hasRaw {
+            Button { model.settings.saveRAW.toggle() } label: {
+                Text("RAW").chip(highlight: model.settings.saveRAW)
+            }
+        }
+    }
+
+    @ViewBuilder private var torchChip: some View {
+        if model.camera.hasTorch {
+            Button { model.torch.toggle() } label: {
+                Image(systemName: model.torch ? "flashlight.on.fill" : "flashlight.off.fill").chip(highlight: model.torch)
+            }
+        }
+    }
+
+    private var portraitFlashChip: some View {
+        Button { model.cycleFlash() } label: {
+            Image(systemName: model.portraitFlash == .off ? "bolt.slash.fill"
+                  : (model.portraitFlash == .auto ? "bolt.badge.a.fill" : "bolt.fill"))
+                .chip(highlight: model.portraitFlash != .off)
+        }
+    }
+
+    @ViewBuilder private var nightLengthChip: some View {
+        if model.astroActive {
+            Menu {
+                Picker("Duración Astro", selection: $model.tuning.astroDuration) {
+                    ForEach(AstroDuration.allCases) { Text($0.label).tag($0) }
+                }
+            } label: { Label(model.tuning.astroDuration.label, systemImage: "hourglass").chip() }
+        } else {
+            Menu {
+                Picker("Cuadros a mano", selection: $model.tuning.nightFrameCount) {
+                    ForEach([6, 9, 12, 15, 20, 30, 45, 60], id: \.self) { Text("\($0) cuadros").tag($0) }
+                }
+            } label: { Label("\(model.tuning.nightFrameCount)", systemImage: "square.stack.3d.up").chip() }
+        }
+    }
+
+    private func videoFormatChip(fps: [Int]) -> some View {
+        Menu {
+            Picker("Resolución", selection: $model.settings.video.resolution) {
+                ForEach(VideoResolution.allCases) { Text($0.rawValue).tag($0) }
+            }
+            Picker("FPS", selection: $model.settings.video.fps) {
+                ForEach(fps, id: \.self) { Text("\($0) fps").tag($0) }
+            }
+        } label: {
+            Text("\(model.settings.video.resolution.rawValue) · \(min(model.settings.video.fps, fps.max() ?? 60))").chip()
         }
     }
 
