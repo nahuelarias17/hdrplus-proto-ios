@@ -507,9 +507,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Zoom suave de video (One-Euro + resorte de Pixel Camera 11.3).
+    private let videoZoom = VideoZoomSmoother()
+
     func pinched(_ scale: CGFloat, ended: Bool) {
         let z = min(max(pinchBase * scale, camera.minZoom(for: mode)), 10)
         zoom = z
+        if camera.smoothVideoZoom {
+            // Como Pixel: el gesto pasa por el filtro y el resorte; la cámara sigue al resorte.
+            if videoZoom.apply == nil {
+                videoZoom.apply = { [weak self] v in
+                    guard let self else { return }
+                    self.camera.setZoomFactor(v)
+                    self.camera.setAudioZoom(v)
+                }
+            }
+            videoZoom.input(z, ended: ended, from: pinchBase)
+            if ended { pinchBase = z }
+            return
+        }
         livePortrait.update(zoom: camera.residualZoom(z, mode: mode))
         camera.setZoomFactor(z)
         camera.setAudioZoom(z)
@@ -526,6 +542,14 @@ final class AppModel: ObservableObject {
         livePortrait.update(zoom: camera.residualZoom(z, mode: mode))
         zoom = z
         pinchBase = z
+        if camera.smoothVideoZoom {
+            // Botones de zoom en video: animación de 700 ms (camera.video_zoom_animation_duration).
+            videoZoom.reset(to: z)
+            camera.rampZoomFactor(z, duration: 0.7)
+            camera.setAudioZoom(z)
+            if isOn(.exp) && xmlLens != lensBefore { exposureBias = autoEV }
+            return
+        }
         camera.setZoomFactor(z)
         camera.setAudioZoom(z)
         if isOn(.exp) && xmlLens != lensBefore { exposureBias = autoEV }

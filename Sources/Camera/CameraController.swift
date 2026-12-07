@@ -63,6 +63,10 @@ final class CameraController: NSObject, ObservableObject {
     private var ultraWide: AVCaptureDevice?
     private var telephoto: AVCaptureDevice?
     private var front: AVCaptureDevice?
+    /// Cámara virtual de Apple (triple / doble): en video cambia de lente sin cortar la imagen.
+    private var virtualBack: AVCaptureDevice?
+    /// Zoom de la cámara virtual que equivale a 1× de la principal (1 si su lente base es la principal).
+    private var virtualBase: CGFloat = 1
 
     /// Lente física activa, como en GCam: 0.5 = ultra gran angular, 1–2 =
     /// principal (2 es recorte del sensor), tele con su aumento real (2, 3 o 5).
@@ -158,6 +162,41 @@ final class CameraController: NSObject, ObservableObject {
             if teleFactor < 1.5 { teleFactor = 2 }
         }
         front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        // Cámara virtual para video: con ultra gran angular su zoom 1 es 0.5×, y la principal
+        // entra en el primer punto de cambio.
+        if let v = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
+            virtualBack = v
+            virtualBase = v.virtualDeviceSwitchOverVideoZoomFactors.first.map { CGFloat($0.doubleValue) } ?? 2
+        } else if let v = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
+            virtualBack = v
+            virtualBase = 1
+        }
+    }
+
+    /// Video con la cámara virtual: el zoom recorre las lentes de forma continua.
+    var usingVirtual: Bool { virtualBack != nil && device === virtualBack }
+
+    /// Zoom suave de Pixel (One-Euro + resorte): en video, con la cámara virtual.
+    var smoothVideoZoom: Bool { mode == .video && !useFront && virtualBack != nil }
+
+    /// Zoom del usuario (aumentos de la principal) → zoom de la cámara virtual.
+    private func virtualZoom(_ dev: AVCaptureDevice, _ z: CGFloat) -> CGFloat {
+        min(max(z * virtualBase, dev.minAvailableVideoZoomFactor), dev.maxAvailableVideoZoomFactor)
+    }
+
+    /// Botones de zoom en video: rampa de Apple que llega al destino en `duration` segundos.
+    func rampZoomFactor(_ z: CGFloat, duration: Double) {
+        sessionQueue.async {
+            guard self.usingVirtual, let dev = self.device else { self.setZoomFactor(z); return }
+            let target = self.virtualZoom(dev, z)
+            let cur = max(dev.videoZoomFactor, 0.01)
+            // La velocidad de la rampa va en potencias de 2 por segundo.
+            let rate = Float(max(abs(log2(target / cur)) / duration, 0.1))
+            guard (try? dev.lockForConfiguration()) != nil else { return }
+            dev.ramp(toVideoZoomFactor: target, withRate: rate)
+            dev.unlockForConfiguration()
+        }
     }
 
     private func use(_ dev: AVCaptureDevice?) {
@@ -195,7 +234,7 @@ final class CameraController: NSObject, ObservableObject {
 
     private func applyMode(_ newMode: CaptureMode, video: VideoSettings) {
         // Al cambiar de modo se vuelve a la principal (el zoom vuelve a 1×).
-        if newMode != mode || !switchesLens(newMode) { lens = .wide }
+        if newMode != mode || !switchesLens(newMode) || (newMode == .video && virtualBack != nil) { lens = .wide }
         lastVideo = video
         mode = newMode
         DispatchQueue.main.async { self.isReady = false }
@@ -504,7 +543,7 @@ final class CameraController: NSObject, ObservableObject {
         }
         session.beginConfiguration()
         detachAll(keepAudio: true)
-        use(mainCamera)
+        use(m == .video && !useFront ? (virtualBack ?? mainCamera) : mainCamera)
         attachAudio()
         configureAudio(vs)
         if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
@@ -533,7 +572,15 @@ final class CameraController: NSObject, ObservableObject {
             }
         }
         session.commitConfiguration()
-        if let dev = device { setZoom(dev, vs.stabilization.zoom) }
+        if let dev = device {
+            if usingVirtual {
+                guard (try? dev.lockForConfiguration()) != nil else { return }
+                dev.videoZoomFactor = virtualZoom(dev, vs.stabilization.zoom)
+                dev.unlockForConfiguration()
+            } else {
+                setZoom(dev, vs.stabilization.zoom)
+            }
+        }
         publishVideoReady(vs, chosen)
     }
 
@@ -733,16 +780,27 @@ final class CameraController: NSObject, ObservableObject {
 
     /// Zoom máximo útil del sensor activo (tope de calidad: 6×).
     var maxZoomFactor: CGFloat {
-        min(device?.activeFormat.videoMaxZoomFactor ?? 1, 6)
+        if usingVirtual, let d = device { return min(d.maxAvailableVideoZoomFactor / virtualBase, 10) }
+        return min(device?.activeFormat.videoMaxZoomFactor ?? 1, 6)
     }
 
     /// Zoom real del sensor en este momento (durante un cambio, el valor intermedio).
-    var currentZoomFactor: CGFloat { device?.videoZoomFactor ?? 1 }
+    var currentZoomFactor: CGFloat {
+        guard let d = device else { return 1 }
+        return usingVirtual ? d.videoZoomFactor / virtualBase : d.videoZoomFactor
+    }
 
     func setZoomFactor(_ z: CGFloat) {
         // Con RAW Bayer iOS exige zoom 1 en el sensor: el zoom es digital (visor
         // escalado y recorte en el pipeline).
         sessionQueue.async {
+            if self.usingVirtual, let dev = self.device {
+                // Cámara virtual: Apple cambia de lente sola, sin reconfigurar la sesión.
+                guard (try? dev.lockForConfiguration()) != nil else { return }
+                dev.videoZoomFactor = self.virtualZoom(dev, z)
+                dev.unlockForConfiguration()
+                return
+            }
             // Como GCam: cada rango de zoom usa su lente física.
             let want = self.lens(for: z, mode: self.mode)
             if want != self.lens {
