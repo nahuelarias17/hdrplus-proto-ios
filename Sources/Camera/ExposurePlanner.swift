@@ -94,6 +94,11 @@ enum ExposurePlanner {
         var iso = Float(shortTET / duration)
         iso = min(max(iso, minISO), maxISO)
         duration = min(max(shortTET / Double(iso), minDur), maxDur)
+        if kind == .night {
+            let s = handheldNightSchedule(tet: shortTET, minISO: minISO, maxISO: maxISO, minDur: minDur, maxDur: maxDur)
+            duration = s.duration
+            iso = s.iso
+        }
         if kind == .astro {
             let s = tripodSchedule(tet: shortTET, minISO: minISO, maxISO: maxISO, minDur: minDur, maxDur: maxDur)
             duration = s.duration
@@ -124,6 +129,45 @@ enum ExposurePlanner {
                             analogGain: iso / minISO,
                             restoreGain: max(restore, 1),
                             frameCount: frames)
+    }
+
+    /// Calendario de Night Sight a mano de GCam (libgcastartup FUN_034231e8, modo 4; puntos
+    /// leídos del binario en DAT_007b2b40…DAT_007b1a70): (tiempo ms, ganancia) (0,1) (8,1) (8,4)
+    /// (100,24) (200,42) (300,64) (400,86) (800,256) (máx(99999, tope), máx(256, ganancia máx)).
+    /// Pixel prefiere cuadros más cortos con más ganancia que estirar el tiempo con ISO bajo:
+    /// menos movido por cuadro y el ruido lo baja la fusión. Lo que la ganancia analógica del
+    /// iPhone no llega a dar queda como ganancia digital (restoreGain).
+    static func handheldNightSchedule(tet: Double, minISO: Float, maxISO: Float, minDur: Double, maxDur: Double)
+        -> (duration: Double, iso: Float) {
+        let maxMs = maxDur * 1000
+        let maxGain = Double(maxISO / minISO)
+        let pts: [(Double, Double)] = [(0, 1), (8, 1), (8, 4), (100, 24), (200, 42), (300, 64), (400, 86), (800, 256),
+                                       (max(99999, maxMs), max(256, maxGain))]
+        let (t, g) = walk(pts, target: tet / Double(minISO) * 1000)
+        var duration = min(max(t / 1000, minDur), maxDur)
+        var iso = min(max(Float(g) * minISO, minISO), maxISO)
+        // Tope de tiempo a mano (nightHandheldMaxMs) o del sensor: la ganancia completa el TET.
+        iso = min(max(Float(tet / duration), iso), maxISO)
+        duration = min(max(tet / Double(iso), minDur), maxDur)
+        return (duration, iso)
+    }
+
+    /// Recorre un calendario (tiempo ms, ganancia) lineal por tramos hasta que tiempo·ganancia = objetivo.
+    static func walk(_ pts: [(Double, Double)], target: Double) -> (Double, Double) {
+        var t = pts[pts.count - 1].0, g = pts[pts.count - 1].1
+        for i in 0..<(pts.count - 1) {
+            let (t0, g0) = pts[i], (t1, g1) = pts[i + 1]
+            guard t1 * g1 >= target, t1 * g1 > t0 * g0 else { continue }
+            let dt = t1 - t0, dg = g1 - g0
+            let A = dt * dg, B = t0 * dg + g0 * dt, C = t0 * g0 - target
+            var a: Double
+            if abs(A) < 1e-12 { a = B != 0 ? -C / B : 0 } else { a = (-B + sqrt(max(B * B - 4 * A * C, 0))) / (2 * A) }
+            a = min(max(a, 0), 1)
+            t = t0 + a * dt
+            g = g0 + a * dg
+            break
+        }
+        return (t, g)
     }
 
     /// Calendario fijo de trípode de GCam (libgcastartup FUN_053900c4, MAPA §5.15): puntos

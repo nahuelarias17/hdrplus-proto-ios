@@ -444,7 +444,7 @@ final class BurstSession {
             dnSrc = refTex
         }
         // Camino MGC completo: denoise de libgcam (etapas 1-2 de FinishRawHalide).
-        if tuning.mgcTone, plan.kind != .astro, p.mgcCurve2 != nil, p.mgcRaw != nil, p.mgcFinish != nil {
+        if tuning.mgcTone, p.mgcCurve2 != nil, p.mgcRaw != nil, p.mgcFinish != nil {
             enc.endEncoding()
             ShotLog.write(try p.mgcDenoise.apply(source: dnSrc, destination: b, shot: dn.shot, read: dn.read,
                                                  snr: snrMerged, commandBuffer: cb))
@@ -466,7 +466,7 @@ final class BurstSession {
         var mgcDone = false
         var mgcFinished = false
         var caras = 0
-        if tuning.mgcTone, plan.kind != .astro, let t2 = p.mgcCurve2 {
+        if tuning.mgcTone, let t2 = p.mgcCurve2 {
             let hdr = max(restore, 1)
             if let raw = p.mgcRaw {
                 // Caras como las pasa GCam a FinishRaw: se detectan sobre la imagen ya
