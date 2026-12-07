@@ -594,6 +594,8 @@ final class CameraController: NSObject, ObservableObject {
         case .nightVideo:
             vs.fps = 30
             vs.resolution = .hd1080
+        case .pixelHDR:
+            vs.fps = min(vs.fps, 30)
         case .magicZoom:
             // 4K a 60 fps: el zoom es un recorte digital por cuadro, así que la
             // resolución extra es la que se gasta al acercar.
@@ -608,7 +610,9 @@ final class CameraController: NSObject, ObservableObject {
             vs.stabilization = .off
         }
         session.beginConfiguration()
-        let withAudio = m == .nightVideo || m == .magicZoom
+        let withAudio = m == .nightVideo || m == .magicZoom || m == .pixelHDR
+        // Apple Log: la sesión no debe elegir sola el espacio de color.
+        session.automaticallyConfiguresCaptureDeviceForWideColor = m != .pixelHDR
         detachAll(keepAudio: withAudio)
         use(m.pipeline == .stitch ? wide : mainCamera)
         if withAudio { attachAudio(); configureAudio(vs) }
@@ -617,7 +621,8 @@ final class CameraController: NSObject, ObservableObject {
             if pickVideoFormat(dev, vs) == nil { vs.fps = 30; vs.resolution = .uhd4k }
             if pickVideoFormat(dev, vs) == nil { vs.resolution = .hd1080 }
         }
-        let pixelFormat = m == .magicZoom ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+        let pixelFormat = m == .magicZoom ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            : m == .pixelHDR ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
         videoDataOutput.alwaysDiscardsLateVideoFrames = m != .timelapse
         videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
@@ -628,6 +633,7 @@ final class CameraController: NSObject, ObservableObject {
         }
         session.sessionPreset = .inputPriority
         let chosen = applyVideoFormat(vs, connection: { self.videoDataOutput.connection(with: .video) })
+        if m == .pixelHDR { applyAppleLog(vs) }
         if m == .magicZoom, let c = videoDataOutput.connection(with: .video) {
             // Horizontal, como Xiaomi: cuadros apaisados en la orientación nativa del sensor.
             if #available(iOS 17.0, *) {
@@ -683,6 +689,37 @@ final class CameraController: NSObject, ObservableObject {
             }
         }
         return chosen
+    }
+
+    /// Formato de 10 bits con Apple Log (iPhone 15 Pro+) y espacio de color Apple Log.
+    private func applyAppleLog(_ vs: VideoSettings) {
+        guard let dev = device else { return }
+        let logFormats = dev.formats.filter { f in
+            f.supportedColorSpaces.contains(.appleLog)
+                && CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(vs.fps) }
+        }
+        let format = logFormats.first { CMVideoFormatDescriptionGetDimensions($0.formatDescription).width == vs.resolution.width }
+            ?? logFormats.first
+        guard let format, (try? dev.lockForConfiguration()) != nil else {
+            publishAudio("Este iPhone no graba en Apple Log: el modo necesita un iPhone 15 Pro o posterior")
+            return
+        }
+        dev.activeFormat = format
+        dev.activeColorSpace = .appleLog
+        let fps = Int32(vs.fps)
+        dev.activeVideoMinFrameDuration = CMTime(value: 1, timescale: fps)
+        dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: fps)
+        dev.unlockForConfiguration()
+    }
+
+    /// BV de la escena (APEX: Bv = Av + Tv − Sv, Sv = log2(0.3·ISO)), para el árbol de tuning de Pixel.
+    var sceneBrightnessValue: Float {
+        guard let d = device else { return 5 }
+        let t = CMTimeGetSeconds(d.exposureDuration)
+        let n = Double(d.lensAperture), iso = Double(d.iso)
+        guard t > 0, iso > 0, n > 0 else { return 5 }
+        return Float(log2(n * n) + log2(1 / t) - log2(0.3 * iso))
     }
 
     private func publishVideoReady(_ vs: VideoSettings, _ stab: AVCaptureVideoStabilizationMode) {

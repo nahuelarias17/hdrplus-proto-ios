@@ -166,3 +166,82 @@ kernel void dolly_yuv(texture2d<float, access::sample> lumaTex [[texture(0)]],
                         yy + 1.8556f * cb);
     dst.write(float4(clamp(rgb, 0.0f, 1.0f), 1.0f), gid);
 }
+
+// ---------------------------------------------------------------------------
+// Video HDR Pixel: Apple Log (iPhone 15 Pro+) → HLG con la curva de Pixel.
+// 1. Y'CbCr BT.2020 10 bits rango video → R'G'B' Apple Log.
+// 2. Apple Log → lineal de escena (curva publicada por Apple, 18 % gris = 0.18).
+// 3. Lineal → HLG (BT.2100), blanco difuso 1.0 → E = 0.2646 (señal 0.75, BT.2408).
+// 4. Curva global post-LTM del video HLG de Pixel 10 (129 puntos, por canal), mezclada por BV.
+// 5. R'G'B' → Y'CbCr BT.2020 10 bits rango video.
+// ---------------------------------------------------------------------------
+struct PixelHDRParams {
+    float bvMix;    // 0 = curva de BV bajo (≤ −1), 1 = BV alto (≥ 5)
+    uint hasCurve;  // 0 = sin pack: solo Apple Log → HLG
+};
+
+static inline float appleLogToLinear(float p) {
+    const float R0 = -0.05641088f, Rt = 0.01f, c = 47.28711236f;
+    const float b = 0.00964052f, g = 0.08550479f, d = 0.69336945f;
+    const float Pt = c * (Rt - R0) * (Rt - R0);
+    if (p >= Pt) return exp2((p - d) / g) - b;
+    if (p > 0.0f) return sqrt(p / c) + R0;
+    return R0;
+}
+
+static inline float hlgOETF(float e) {
+    e = clamp(e, 0.0f, 1.0f);
+    const float a = 0.17883277f, b = 0.28466892f, c = 0.55991073f;
+    return e <= 1.0f / 12.0f ? sqrt(3.0f * e) : a * log(12.0f * e - b) + c;
+}
+
+static inline float pixelCurve(float x, constant float *lut, float mix_) {
+    float t = clamp(x, 0.0f, 1.0f) * 128.0f;
+    int i = min(int(t), 127);
+    float f = t - float(i);
+    float lo = mix(lut[i], lut[i + 1], f);                 // BV bajo, relación 1–8
+    float hi = mix(lut[258 + i], lut[258 + i + 1], f);     // BV alto, relación 1–8
+    return mix(lo, hi, mix_);
+}
+
+static inline float3 pixelHDRPixel(float y, float2 cbcr, constant PixelHDRParams &p, constant float *lut) {
+    // Rango video 10 bits en unorm16: Y 64..940, C 64..960 (sobre 1023).
+    float Y = (y * 65535.0f / 64.0f - 64.0f) / 876.0f;
+    float2 C = (cbcr * 65535.0f / 64.0f - 512.0f) / 896.0f;
+    float3 rgb = float3(Y + 1.4746f * C.y,
+                        Y - 0.16455f * C.x - 0.57135f * C.y,
+                        Y + 1.8814f * C.x);
+    float3 o;
+    for (int k = 0; k < 3; k++) {
+        float lin = max(appleLogToLinear(rgb[k]), 0.0f);
+        float h = hlgOETF(lin * 0.2646f);
+        o[k] = p.hasCurve != 0 ? pixelCurve(h, lut, p.bvMix) : h;
+    }
+    return o;
+}
+
+kernel void pixel_hdr_video(texture2d<float, access::read> srcY [[texture(0)]],
+                            texture2d<float, access::read> srcC [[texture(1)]],
+                            texture2d<float, access::write> dstY [[texture(2)]],
+                            texture2d<float, access::write> dstC [[texture(3)]],
+                            constant PixelHDRParams &p [[buffer(0)]],
+                            constant float *lut [[buffer(1)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= srcC.get_width() || gid.y >= srcC.get_height()) return;
+    float2 cbcr = srcC.read(gid).rg;
+    float3 sum = 0.0f;
+    for (uint dy = 0; dy < 2; dy++)
+        for (uint dx = 0; dx < 2; dx++) {
+            uint2 q = gid * 2 + uint2(dx, dy);
+            if (q.x >= srcY.get_width() || q.y >= srcY.get_height()) continue;
+            float3 rgb = pixelHDRPixel(srcY.read(q).r, cbcr, p, lut);
+            float Yo = 0.2627f * rgb.r + 0.6780f * rgb.g + 0.0593f * rgb.b;
+            dstY.write(float4((clamp(Yo, 0.0f, 1.0f) * 876.0f + 64.0f) * 64.0f / 65535.0f), q);
+            sum += rgb;
+        }
+    float3 m = sum * 0.25f;
+    float Ym = 0.2627f * m.r + 0.6780f * m.g + 0.0593f * m.b;
+    float Cb = (m.b - Ym) / 1.8814f, Cr = (m.r - Ym) / 1.4746f;
+    float2 co = (clamp(float2(Cb, Cr), -0.5f, 0.5f) * 896.0f + 512.0f) * 64.0f / 65535.0f;
+    dstC.write(float4(co, 0.0f, 0.0f), gid);
+}

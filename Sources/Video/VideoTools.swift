@@ -1,3 +1,4 @@
+import VideoToolbox
 import AVFoundation
 import CoreVideo
 import Metal
@@ -96,7 +97,8 @@ final class FrameRecorder {
     private var started = false
     private var startTime = CMTime.zero
 
-    init(width: Int, height: Int, hevc: Bool, withAudio: Bool, bitrate: Int = 0, stereo: Bool = false) throws {
+    init(width: Int, height: Int, hevc: Bool, withAudio: Bool, bitrate: Int = 0, stereo: Bool = false,
+         hlg: Bool = false) throws {
         url = FileManager.default.temporaryDirectory.appendingPathComponent("frames-\(UUID().uuidString).mov")
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         var video: [String: Any] = [
@@ -104,11 +106,24 @@ final class FrameRecorder {
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
         ]
-        if bitrate > 0 { video[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: bitrate * 1_000_000] }
+        var compression: [String: Any] = [:]
+        if bitrate > 0 { compression[AVVideoAverageBitRateKey] = bitrate * 1_000_000 }
+        if hlg {
+            // HDR: HEVC Main10, BT.2020 + HLG (como el video HDR de Pixel y del iPhone).
+            video[AVVideoCodecKey] = AVVideoCodecType.hevc
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
+            video[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
+            ]
+        }
+        if !compression.isEmpty { video[AVVideoCompressionPropertiesKey] = compression }
         input = AVAssetWriterInput(mediaType: .video, outputSettings: video)
         input.expectsMediaDataInRealTime = true
         adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String:
+                hlg ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
             kCVPixelBufferMetalCompatibilityKey as String: true,
@@ -168,6 +183,11 @@ struct NightVideoParams {
 
 /// Video nocturno (VIDEO_NIGHT_SIGHT) y timelapse: reciben los frames de la
 /// cámara y escriben el archivo. El nocturno pasa cada frame por `night_video`.
+struct PixelHDRParams {
+    var bvMix: Float
+    var hasCurve: UInt32
+}
+
 struct DollyParams {
     var zoom: Float
     var flip: UInt32
@@ -176,11 +196,11 @@ struct DollyParams {
 }
 
 final class FrameModeRecorder {
-    enum Kind { case timelapse(Int), night, magicZoom(MagicZoomTracker, flip: Bool) }
+    enum Kind { case timelapse(Int), night, magicZoom(MagicZoomTracker, flip: Bool), pixelHDR }
 
     private var withAudio: Bool {
         switch kind {
-        case .night, .magicZoom: return true
+        case .night, .magicZoom, .pixelHDR: return true
         case .timelapse: return false
         }
     }
@@ -222,8 +242,10 @@ final class FrameModeRecorder {
         var outW = w, outH = h
         if case .magicZoom = kind, max(w, h) > 2000 { outW = w / 2; outH = h / 2 }   // 4K → 1080p
         if recorder == nil {
+            var isHLG = false
+            if case .pixelHDR = kind { isHLG = true }
             recorder = try? FrameRecorder(width: outW, height: outH, hevc: hevc, withAudio: withAudio,
-                                          bitrate: bitrate, stereo: stereo)
+                                          bitrate: bitrate, stereo: stereo, hlg: isHLG)
         }
         guard let recorder else { return }
         frameIndex += 1
@@ -242,6 +264,13 @@ final class FrameModeRecorder {
                                      pool: recorder.adaptor.pixelBufferPool) {
                 recorder.append(out, at: t)
                 onOutput?(out, t)
+                written += 1
+            }
+        case .pixelHDR:
+            let t = CMSampleBufferGetPresentationTimeStamp(sample)
+            guard recorder.begin(at: t) else { return }
+            if let out = processPixelHDR(pb, width: w, height: h, pool: recorder.adaptor.pixelBufferPool) {
+                recorder.append(out, at: t)
                 written += 1
             }
         case .night:
@@ -294,6 +323,57 @@ final class FrameModeRecorder {
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        return outPB
+    }
+
+    /// BV de la escena (APEX) del cuadro actual; lo da la cámara.
+    var brightnessValue: (() -> Float)?
+    /// Curvas de tono HLG de Pixel (pack local): 4 × 129.
+    private lazy var pixelCurve: [Float]? = {
+        guard let u = GCamPack.url(for: .pixelHlgTone), let d = try? Data(contentsOf: u),
+              d.count == 4 * 129 * 4 else { return nil }
+        return d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    }()
+
+    private func planeTexture(_ pb: CVPixelBuffer, plane: Int, format: MTLPixelFormat) -> MTLTexture? {
+        guard let cache else { return nil }
+        var cv: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, format,
+                                                  CVPixelBufferGetWidthOfPlane(pb, plane),
+                                                  CVPixelBufferGetHeightOfPlane(pb, plane), plane, &cv)
+        return cv.flatMap(CVMetalTextureGetTexture)
+    }
+
+    /// Video HDR Pixel: Apple Log 10 bits → HLG con la curva de Pixel (shader pixel_hdr_video).
+    private func processPixelHDR(_ pb: CVPixelBuffer, width w: Int, height h: Int,
+                                 pool: CVPixelBufferPool?) -> CVPixelBuffer? {
+        guard let pool, CVPixelBufferGetPlaneCount(pb) == 2 else { return nil }
+        var outPB: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
+        guard let outPB,
+              let sy = planeTexture(pb, plane: 0, format: .r16Unorm),
+              let sc = planeTexture(pb, plane: 1, format: .rg16Unorm),
+              let dy = planeTexture(outPB, plane: 0, format: .r16Unorm),
+              let dc = planeTexture(outPB, plane: 1, format: .rg16Unorm) else { return nil }
+        // Árbol de tuning de Pixel: nodos BV ≤ −1 y BV ≥ 5, interpolado en el medio.
+        let bv = brightnessValue?() ?? 5
+        var p = PixelHDRParams(bvMix: min(max((bv + 1) / 6, 0), 1), hasCurve: pixelCurve == nil ? 0 : 1)
+        var lut = pixelCurve ?? [Float](repeating: 0, count: 4 * 129)
+        guard let cb = metal.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
+        enc.setTexture(sy, index: 0)
+        enc.setTexture(sc, index: 1)
+        enc.setTexture(dy, index: 2)
+        enc.setTexture(dc, index: 3)
+        enc.setBytes(&p, length: MemoryLayout<PixelHDRParams>.stride, index: 0)
+        enc.setBytes(&lut, length: lut.count * 4, index: 1)
+        metal.dispatch(enc, "pixel_hdr_video", width: sc.width, height: sc.height)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        CVBufferPropagateAttachments(pb, outPB)
+        CVBufferSetAttachment(outPB, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(outPB, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG, .shouldPropagate)
+        CVBufferSetAttachment(outPB, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
         return outPB
     }
 

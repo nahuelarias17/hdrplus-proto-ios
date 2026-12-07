@@ -18,12 +18,13 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     case nightVideo = "Video nocturno"    // iig.VIDEO_NIGHT_SIGHT
     case cinematicPan = "Paneo cinemático" // iig.CINEMATIC
     case magicZoom = "Zoom mágico"        // dolly zoom (Magic Zoom de Xiaomi)
+    case pixelHDR = "Video HDR Pixel"     // Apple Log → HLG con el tono de Pixel 10
 
     var id: String { rawValue }
 
     static let carousel: [CaptureMode] = [.night, .portrait, .photo, .video]
     static let more: [CaptureMode] = [.panorama, .photosphere, .slowMotion, .timelapse, .longExposure,
-                                      .highRes, .macro, .nightVideo, .cinematicPan, .magicZoom]
+                                      .highRes, .macro, .nightVideo, .cinematicPan, .magicZoom, .pixelHDR]
 
     enum Pipeline { case raw, movie, frames, stitch }
 
@@ -31,7 +32,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         switch self {
         case .night, .portrait, .photo, .longExposure, .highRes, .macro: return .raw
         case .video, .slowMotion, .cinematicPan: return .movie
-        case .timelapse, .nightVideo, .magicZoom: return .frames
+        case .timelapse, .nightVideo, .magicZoom, .pixelHDR: return .frames
         case .panorama, .photosphere: return .stitch
         }
     }
@@ -54,6 +55,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .nightVideo: return "moon.stars"
         case .cinematicPan: return "video.badge.waveform"
         case .magicZoom: return "arrow.up.left.and.arrow.down.right"
+        case .pixelHDR: return "sun.max.fill"
         }
     }
 
@@ -69,6 +71,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .nightVideo: return "Video con poca luz: exposición larga y denoise temporal."
         case .cinematicPan: return "Paneos muy suaves y a mitad de velocidad."
         case .magicZoom: return "Efecto vértigo, en horizontal y con franjas de cine: la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
+        case .pixelHDR: return "Video HDR con el tono de Pixel: graba en Apple Log (iPhone 15 Pro o posterior) y lo pasa a HDR con la curva de Pixel 10. El visor se ve plano; el video final no."
         default: return ""
         }
     }

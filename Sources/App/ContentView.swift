@@ -226,7 +226,7 @@ final class AppModel: ObservableObject {
         zoom = 1; livePortrait.update(zoom: 1)
         torch = false
         manualFocusOn = false
-        if mode.pipeline == .movie || mode == .nightVideo || mode == .magicZoom {
+        if mode.pipeline == .movie || mode == .nightVideo || mode == .magicZoom || mode == .pixelHDR {
             let v = settings.video, m = mode
             CameraController.requestMicrophone { [weak self] in
                 Task { @MainActor in self?.camera.setMode(m, video: v) }
@@ -889,11 +889,14 @@ final class AppModel: ObservableObject {
             message = "Guardando…"
             let loc = settings.saveLocation ? location.last : nil
             let aspect = settings.video.aspect, hevc = settings.video.hevc
+            // El HDR se guarda tal cual: recortar re-codifica y perdería el HLG.
+            let keepHDR = mode == .pixelHDR
             rec.stop { [weak self] url in
                 guard let url else {
                     Task { @MainActor in self?.message = "No se grabó ningún cuadro" }
                     return
                 }
+                if keepHDR { Self.saveVideo(url, location: loc, model: self); return }
                 Self.finishVideo(url, aspect: aspect, hevc: hevc, location: loc, model: self)
             }
             return
@@ -930,11 +933,17 @@ final class AppModel: ObservableObject {
             camera.setDollyLock(true)
             message = "Zoom mágico: buscando a la persona…"
             kind = .magicZoom(tracker, flip: o == .landscapeRight)
+        case .pixelHDR:
+            kind = .pixelHDR
         default:
             kind = .night
         }
         let rec = FrameModeRecorder(kind: kind, metal: pipeline.metal, tuning: tuning, hevc: settings.video.hevc,
                                     bitrate: settings.video.bitrate, stereo: settings.video.audioMode == .stereo)
+        if case .pixelHDR = kind {
+            let cam = camera
+            rec.brightnessValue = { cam.sceneBrightnessValue }
+        }
         if case .magicZoom(_, let flip) = kind {
             let sink = dollySink
             rec.onOutput = { pb, t in sink.show(pb, at: t) }

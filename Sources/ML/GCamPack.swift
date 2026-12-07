@@ -9,6 +9,7 @@ import Foundation
 /// - `portrait_depth_refine.tflite` (modelo embebido en 0x61FAAC0)
 /// - `mgc_tone_base.bin`            (curva base de tono de libgcam MGC 6.1, 4096 uint16)
 /// - `mgc_raw_sat.bin`              (curva raw de MGC 6.1 y su inversa, 2 × 4096 uint16)
+/// - `pixel_hlg_tone.bin`          (curvas de tono del video HLG de Pixel 10, 4 × 129 float32)
 /// - `mgc_dither.bin`               (tabla de dither del acabado de MGC 6.1, 16×128 bytes 0..15)
 enum GCamPack {
     enum Asset: String, CaseIterable {
@@ -17,6 +18,7 @@ enum GCamPack {
         case mgcToneBase = "mgc_tone_base.bin"
         case mgcRawSat = "mgc_raw_sat.bin"
         case mgcDither = "mgc_dither.bin"
+        case pixelHlgTone = "pixel_hlg_tone.bin"
 
         var label: String {
             switch self {
@@ -25,6 +27,7 @@ enum GCamPack {
             case .mgcToneBase: return "Tono MGC"
             case .mgcRawSat: return "Curva raw MGC"
             case .mgcDither: return "Dither MGC"
+            case .pixelHlgTone: return "Tono HDR Pixel"
             }
         }
     }
