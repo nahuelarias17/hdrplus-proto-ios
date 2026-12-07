@@ -192,7 +192,7 @@ final class CameraController: NSObject, ObservableObject {
             let target = self.virtualZoom(dev, z)
             let cur = max(dev.videoZoomFactor, 0.01)
             // La velocidad de la rampa va en potencias de 2 por segundo.
-            let rate = Float(max(abs(log2(target / cur)) / duration, 0.1))
+            let rate = Float(max(abs(log2(Double(target / cur))) / duration, 0.1))
             guard (try? dev.lockForConfiguration()) != nil else { return }
             dev.ramp(toVideoZoomFactor: target, withRate: rate)
             dev.unlockForConfiguration()
