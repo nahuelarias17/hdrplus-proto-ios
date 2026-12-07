@@ -146,7 +146,8 @@ final class MGCLtm {
     /// `lcf`: valor del lcf_lerp_map (255 = foto sin caras, como arma FinishRaw).
     @discardableResult
     func apply(source: MTLTexture, destination: MTLTexture, curves: MGCTone.Curves, raw: MGCRawSat,
-               lcf: Float = 255, faces: [Face] = [], commandBuffer cb: MTLCommandBuffer) throws -> String {
+               lcf: Float = 255, faces: [Face] = [], linear: Bool = false,
+               commandBuffer cb: MTLCommandBuffer) throws -> String {
         let nexp = min(curves.tones.count, 3)
         // Nodos: tonos 0..2 y pesos 0..1, 64 por curva (nodo j = curva[mín(65j, 4095)]).
         var nodes = [Float](repeating: 0, count: 5 * 64)
@@ -246,7 +247,8 @@ final class MGCLtm {
         enc.setBuffer(tBuf, offset: 0, index: 2)
         enc.setBuffer(fwdBuf, offset: 0, index: 3)
         enc.setBuffer(mapBuf, offset: 0, index: 4)
-        metal.dispatch(enc, "mgc_final", width: destination.width, height: destination.height)
+        // linear: salida 0..4095 entera (rgba16Uint) para el acabado MGCFinish.
+        metal.dispatch(enc, linear ? "mgc_final_lin" : "mgc_final", width: destination.width, height: destination.height)
         enc.endEncoding()
         let lcfInfo = lm.map { "caras \(faces.count) mapa \($0.w)x\($0.h)" } ?? "lcf \(Int(lcf))"
         return "niveles \(levels) [\(flagsLog.reversed().joined(separator: " "))] " + lcfInfo

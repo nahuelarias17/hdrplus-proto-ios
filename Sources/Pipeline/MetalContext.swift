@@ -34,7 +34,8 @@ final class MetalContext {
                      "merge_init", "merge_accumulate", "merge_normalize",
                      "denoise", "tonemap", "sharpen",
                      "hot_pixels", "fusion_down0", "pyr_down", "fusion_level", "fusion_apply",
-                     "mgc_down0", "mgc_down", "mgc_top", "mgc_level", "mgc_final",
+                     "mgc_down0", "mgc_down", "mgc_top", "mgc_level", "mgc_final", "mgc_final_lin",
+                     "mf_hist", "mf_tone", "mf_blur", "mf_down", "mf_ca", "mf_final",
                      "sr_quads", "sr_maps", "sr_refine", "sr_robust", "sr_dilate", "sr_accum", "sr_normalize", "sr_pairs", "sr_place",
                      "portrait_finish", "sky_finish", "look", "rn8p_match", "zoom_crop", "dolly_yuv", "night_video", "stitch_store", "stitch_render"]
         for name in names {

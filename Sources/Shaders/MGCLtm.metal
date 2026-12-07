@@ -203,3 +203,30 @@ kernel void mgc_final(texture2d<half, access::read> src [[texture(0)]],
     }
     dst.write(half4(half3(e), 1.0h), gid);
 }
+
+// Igual que mgc_final pero deja la salida lineal del LTM (0..4095, entera) para el
+// acabado de FinishRawHalide (MGCFinish.metal), que aplica dehaze y la curva raw él mismo.
+kernel void mgc_final_lin(texture2d<half, access::read> src [[texture(0)]],
+                          texture2d<float, access::read> gt1 [[texture(1)]],
+                          texture2d<float, access::read> c1 [[texture(2)]],
+                          texture2d<ushort, access::write> dst [[texture(3)]],
+                          constant MGCParams &p [[buffer(0)]],
+                          device const float *nodes [[buffer(1)]],
+                          device const float *invT [[buffer(2)]],
+                          device const uchar *lcfMap [[buffer(4)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    int x = int(gid.x), y = int(gid.y);
+    float3 c = max(float3(src.read(gid).rgb), 0.0f) * 4095.0f;
+    float xi = mgcIndex(c);
+    float3 t, wv;
+    mgcToneWeight(xi, p.nexp, nodes, t, wv);
+    float3 ut = mgcUp(gt1, x, y).rgb * 4096.0f;
+    float Y = mgcPost(dot(wv, t - ut), p, mgcLcfAt(p, lcfMap, x, y, int(dst.get_width()), int(dst.get_height()))) + mgcUp(c1, x, y).r * 4096.0f;
+    float yc = clamp(Y, 0.0f, 4499.999f);
+    int i0 = int(yc);
+    float tv = mix(invT[i0], invT[i0 + 1], yc - float(i0));
+    float gain = xi < 1.0f ? 1.0f : max(1.0f, tv / xi);
+    float3 o = min(c * gain, 4095.0f);
+    dst.write(ushort4(ushort3(rint(o)), 0), gid);
+}

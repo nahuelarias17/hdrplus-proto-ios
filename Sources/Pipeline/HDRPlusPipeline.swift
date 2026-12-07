@@ -127,6 +127,8 @@ final class HDRPlusPipeline {
     lazy var mgcCurve2: [Int32]? = MGCTone.loadCurve2()
     /// Curva raw de MGC y su inversa (pack local), leídas una vez.
     lazy var mgcRaw: MGCRawSat? = MGCRawSat.load()
+    /// Acabado final de FinishRawHalide (necesita `mgc_dither.bin` en el pack).
+    lazy var mgcFinish: MGCFinish? = MGCFinish(metal: metal)
 
     init(tuning: Tuning) throws {
         metal = try MetalContext()
@@ -406,6 +408,7 @@ final class BurstSession {
         // hdr = ganancia de restauración (exposición objetivo / capturada).
         var mgcLUT: MTLBuffer?
         var mgcDone = false
+        var mgcFinished = false
         var caras = 0
         if tuning.mgcTone, plan.kind != .astro, let t2 = p.mgcCurve2 {
             let hdr = max(restore, 1)
@@ -421,10 +424,25 @@ final class BurstSession {
                 // Con caras, BuildTonemapAndWeightCurves recibe flag = true (vector de caras no vacío).
                 let curves = MGCTone.build(hdr: hdr, flag: !faces.isEmpty, t2: t2)
                 // LTM completo de libgcam (RunHdrAndLcaRaw); sin caras el lcf vale 255.
-                let info = try p.mgcLtm.apply(source: b, destination: a, curves: curves, raw: raw,
-                                              faces: faces, commandBuffer: cb)
+                if let fin = p.mgcFinish {
+                    // Como FinishRawHalide: LTM lineal → dehaze, curva raw, nitidez, CA, chroma_lut y dither.
+                    let lin = try p.metal.makeTexture(.rgba16Uint, width: width, height: height)
+                    let info = try p.mgcLtm.apply(source: b, destination: lin, curves: curves, raw: raw,
+                                                  faces: faces, linear: true, commandBuffer: cb)
+                    ShotLog.write(String(format: "MGC LTM: hdr %.3f nexp %d ", hdr, curves.tones.count) + info)
+                    // normalized_max_exposure_ = exposición × ganancia de la toma (FinishRaw: param_2·param_3·param_4).
+                    let nme = Float(plan.durationSeconds * 1000) * plan.analogGain
+                    let r = try fin.apply(source: lin, destination: a, raw: raw, snr: snrMerged,
+                                          normalizedMaxExposure: nme, commandBuffer: cb)
+                    cb = r.0
+                    mgcFinished = true
+                    ShotLog.write(r.1)
+                } else {
+                    let info = try p.mgcLtm.apply(source: b, destination: a, curves: curves, raw: raw,
+                                                  faces: faces, commandBuffer: cb)
+                    ShotLog.write(String(format: "MGC LTM: hdr %.3f nexp %d ", hdr, curves.tones.count) + info)
+                }
                 mgcDone = true
-                ShotLog.write(String(format: "MGC LTM: hdr %.3f nexp %d ", hdr, curves.tones.count) + info)
                 report.extra = [report.extra, "MGC LTM"].filter { !$0.isEmpty }.joined(separator: " · ")
             } else {
                 let curves = MGCTone.build(hdr: hdr, t2: t2)
@@ -460,17 +478,20 @@ final class BurstSession {
         lp.extra = SIMD4(min(max(tuning.vignette, 0), 0.8), min(max(tuning.vibranceBoost, -1), 1), 0, 0)
         var curve = tuning.toneCurve ?? (0...32).map { Float($0) / 32 }
         guard let enc2 = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
-        enc2.setTexture(a, index: 0)
-        enc2.setTexture(q2, index: 1)
-        enc2.setTexture(b, index: 2)
-        enc2.setBytes(&lp, length: MemoryLayout<LookParams>.stride, index: 0)
-        enc2.setBytes(&curve, length: MemoryLayout<Float>.stride * curve.count, index: 1)
-        p.metal.dispatch(enc2, "look", width: width, height: height)
-        // Nitidez (b → a).
-        enc2.setTexture(b, index: 0)
-        enc2.setTexture(a, index: 1)
-        enc2.setBytes(&sp, length: MemoryLayout<SharpenParams>.stride, index: 0)
-        p.metal.dispatch(enc2, "sharpen", width: width, height: height)
+        if !mgcFinished {
+            // (Con el acabado MGC la foto ya sale con su nitidez y color: sin look ni nitidez propios.)
+            enc2.setTexture(a, index: 0)
+            enc2.setTexture(q2, index: 1)
+            enc2.setTexture(b, index: 2)
+            enc2.setBytes(&lp, length: MemoryLayout<LookParams>.stride, index: 0)
+            enc2.setBytes(&curve, length: MemoryLayout<Float>.stride * curve.count, index: 1)
+            p.metal.dispatch(enc2, "look", width: width, height: height)
+            // Nitidez (b → a).
+            enc2.setTexture(b, index: 0)
+            enc2.setTexture(a, index: 1)
+            enc2.setBytes(&sp, length: MemoryLayout<SharpenParams>.stride, index: 0)
+            p.metal.dispatch(enc2, "sharpen", width: width, height: height)
+        }
         // Zoom digital del RAW (a → b), antes del retrato para que coincida con la
         // profundidad y el matte, que salen de una toma procesada ya con zoom.
         var cur = a, other = b
