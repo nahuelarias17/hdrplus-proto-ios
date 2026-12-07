@@ -46,7 +46,7 @@ final class SkyProcessor {
             // analisis_rn8p/Guiado.cs: el cielo sin tratar junto al borde baja de 9,7 % a 0,7 %.
             let r = max(4, Int((Float(min(gw, gh)) * 20 / 756).rounded()))
             mask = Self.guidedFilter(guide: guide, mask: mask, width: gw, height: gh, radius: r, eps: 1e-4)
-                .map { 1 / (1 + exp(-12 * ($0 - 0.5))) }
+                .map { (v: Float) -> Float in 1 / (1 + exp(-12 * (v - 0.5))) }
             how += " + borde guiado"
         }
         // colorManaged: false → los valores llegan tal cual (antes se linealizaban y un
@@ -176,12 +176,22 @@ extension SkyProcessor {
             let a1 = (i01 * c0 + i11 * c1 + i12 * c2) * d
             let a2 = (i02 * c0 + i12 * c1 + i22 * c2) * d
             A[0][i] = a0; A[1][i] = a1; A[2][i] = a2
-            B[i] = mp[i] - a0 * mI[0][i] - a1 * mI[1][i] - a2 * mI[2][i]
+            var bi: Float = mp[i]
+            bi -= a0 * mI[0][i]
+            bi -= a1 * mI[1][i]
+            bi -= a2 * mI[2][i]
+            B[i] = bi
         }
         let mA = A.map { box($0) }
         let mB = box(B)
-        return (0..<n).map { i in
-            min(max(mA[0][i] * I[0][i] + mA[1][i] * I[1][i] + mA[2][i] * I[2][i] + mB[i], 0), 1)
+        var q = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            var v: Float = mB[i]
+            v += mA[0][i] * I[0][i]
+            v += mA[1][i] * I[1][i]
+            v += mA[2][i] * I[2][i]
+            q[i] = min(max(v, 0), 1)
         }
+        return q
     }
 }
