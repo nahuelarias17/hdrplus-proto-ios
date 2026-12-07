@@ -8,17 +8,20 @@ import Foundation
 /// - `sky_segmenter.tflite`         (modelo embebido en 0x7D85290)
 /// - `portrait_depth_refine.tflite` (modelo embebido en 0x61FAAC0)
 /// - `mgc_tone_base.bin`            (curva base de tono de libgcam MGC 6.1, 4096 uint16)
+/// - `mgc_raw_sat.bin`              (curva raw de MGC 6.1 y su inversa, 2 × 4096 uint16)
 enum GCamPack {
     enum Asset: String, CaseIterable {
         case skySegmenter = "sky_segmenter.tflite"
         case portraitDepthRefine = "portrait_depth_refine.tflite"
         case mgcToneBase = "mgc_tone_base.bin"
+        case mgcRawSat = "mgc_raw_sat.bin"
 
         var label: String {
             switch self {
             case .skySegmenter: return "Cielo (Astro)"
             case .portraitDepthRefine: return "Profundidad (Retrato)"
             case .mgcToneBase: return "Tono MGC"
+            case .mgcRawSat: return "Curva raw MGC"
             }
         }
     }

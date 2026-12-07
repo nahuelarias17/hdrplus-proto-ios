@@ -34,6 +34,7 @@ final class MetalContext {
                      "merge_init", "merge_accumulate", "merge_normalize",
                      "denoise", "tonemap", "sharpen",
                      "hot_pixels", "fusion_down0", "pyr_down", "fusion_level", "fusion_apply",
+                     "mgc_down0", "mgc_down", "mgc_top", "mgc_level", "mgc_final",
                      "portrait_finish", "sky_finish", "look", "rn8p_match", "zoom_crop", "dolly_yuv", "night_video", "stitch_store", "stitch_render"]
         for name in names {
             guard let fn = library.makeFunction(name: name) else { throw PipelineError.missingKernel(name) }

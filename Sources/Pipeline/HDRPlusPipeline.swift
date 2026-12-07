@@ -119,16 +119,20 @@ final class HDRPlusPipeline {
     let metal: MetalContext
     let decoder: RawDecoder
     let toneMapper: LocalToneMapper
+    let mgcLtm: MGCLtm
     let portrait: PortraitProcessor
     let sky: SkyProcessor
     var tuning: Tuning
     /// Curva base 2 de MGC (pack local), leída una vez.
     lazy var mgcCurve2: [Int32]? = MGCTone.loadCurve2()
+    /// Curva raw de MGC y su inversa (pack local), leídas una vez.
+    lazy var mgcRaw: MGCRawSat? = MGCRawSat.load()
 
     init(tuning: Tuning) throws {
         metal = try MetalContext()
         decoder = RawDecoder(metal: metal)
         toneMapper = LocalToneMapper(metal: metal)
+        mgcLtm = MGCLtm(metal: metal)
         portrait = PortraitProcessor(metal: metal, ciContext: decoder.ciContext)
         sky = SkyProcessor(metal: metal, ciContext: decoder.ciContext)
         self.tuning = tuning
@@ -361,15 +365,27 @@ final class BurstSession {
         // Tono real de MGC 6.1: tonos y pesos de BuildTonemapAndWeightCurves, con
         // hdr = ganancia de restauración (exposición objetivo / capturada).
         var mgcLUT: MTLBuffer?
+        var mgcDone = false
         if tuning.mgcTone, plan.kind != .astro, let t2 = p.mgcCurve2 {
             let hdr = max(restore, 1)
             let curves = MGCTone.build(hdr: hdr, t2: t2)
-            mgcLUT = MGCTone.makeBuffer(curves, device: p.metal.device)
-            ShotLog.write(String(format: "MGC tono: hdr %.3f nexp %d p2 0.70 flag 0", hdr, curves.tones.count))
-            report.extra = [report.extra, "MGC"].filter { !$0.isEmpty }.joined(separator: " · ")
+            if let raw = p.mgcRaw {
+                // LTM completo de libgcam (RunHdrAndLcaRaw); sin caras el lcf vale 255.
+                let info = try p.mgcLtm.apply(source: b, destination: a, curves: curves, raw: raw,
+                                              commandBuffer: cb)
+                mgcDone = true
+                ShotLog.write(String(format: "MGC LTM: hdr %.3f nexp %d ", hdr, curves.tones.count) + info)
+                report.extra = [report.extra, "MGC LTM"].filter { !$0.isEmpty }.joined(separator: " · ")
+            } else {
+                mgcLUT = MGCTone.makeBuffer(curves, device: p.metal.device)
+                ShotLog.write(String(format: "MGC tono: hdr %.3f nexp %d p2 0.70 flag 0 (falta mgc_raw_sat.bin)", hdr, curves.tones.count))
+                report.extra = [report.extra, "MGC"].filter { !$0.isEmpty }.joined(separator: " · ")
+            }
         }
-        try p.toneMapper.apply(source: b, destination: a, gain: restore,
-                               style: style, mgc: mgcLUT, commandBuffer: cb)
+        if !mgcDone {
+            try p.toneMapper.apply(source: b, destination: a, gain: restore,
+                                   style: style, mgc: mgcLUT, commandBuffer: cb)
+        }
 
         // Look de GCam: claridad + saturación por luminancia (a → b), con la luma
         // desenfocada a 1/4 de resolución como referencia de contraste local.
@@ -437,7 +453,7 @@ final class BurstSession {
         }
 
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        if tuning.matchRN8P, mgcLUT == nil, plan.kind != .astro,
+        if tuning.matchRN8P, mgcLUT == nil, !mgcDone, plan.kind != .astro,
            let measured = CIImage(mtlTexture: final, options: [.colorSpace: srgb]),
            let stats = RN8PLook.measure(measured, context: p.decoder.ciContext) {
             progress("Look RN8P…")
