@@ -618,6 +618,7 @@ final class AppModel: ObservableObject {
     private func startBurst(depth: CIImage?, matte: CIImage?) {
         guard let pipeline else { endFlash(); busy = false; return }
         var t = tuning
+        t.mgcTone = settings.mgcTone
         if mode == .portrait {
             t.burstCount = t.portraitFrameCount
             t.matchRN8P = settings.rn8pLook
@@ -1532,6 +1533,7 @@ struct SettingsView: View {
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
                     Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
                     Toggle("Noche automática en Foto y Retrato", isOn: $model.settings.nightAuto)
+                    Toggle("Tono real de MGC (pack)", isOn: $model.settings.mgcTone)
                     Toggle("Look RN8P en Retrato", isOn: $model.settings.rn8pLook)
                     Toggle("Obturador silencioso", isOn: $model.settings.shutterMuted)
                         .disabled(!model.camera.canMuteShutter)

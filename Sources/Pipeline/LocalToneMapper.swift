@@ -9,6 +9,7 @@ struct FusionParams {
     var saturation: Float
     var blackLevel: Float
     var contrast: Float
+    var useLUT: UInt32 = 0
 }
 
 struct FusionLevelParams {
@@ -25,11 +26,22 @@ final class LocalToneMapper {
         self.metal = metal
     }
 
+    private lazy var dummy: MTLBuffer? = metal.device.makeBuffer(length: 16, options: .storageModeShared)
+
+    /// `mgc`: tabla de MGCTone.makeBuffer. Con ella, las exposiciones sintéticas y sus
+    /// pesos son los de libgcam y no se agregan la curva S ni el negro propios.
     func apply(source: MTLTexture, destination: MTLTexture, gain: Float, style: ToneStyle,
-               commandBuffer cb: MTLCommandBuffer) throws {
+               mgc: MTLBuffer? = nil, commandBuffer cb: MTLCommandBuffer) throws {
         var p = FusionParams(gain: gain, ev0: style.ev.0, ev1: style.ev.1, ev2: style.ev.2,
                              sigma: style.sigma, saturation: style.saturation,
                              blackLevel: style.blackLevel, contrast: style.contrast)
+        if mgc != nil {
+            p.useLUT = 1
+            p.contrast = 0
+            p.blackLevel = 0
+            p.saturation = 1
+        }
+        let lut = mgc ?? dummy
 
         // Niveles 1..n hasta que el lado menor quede en ~8 px.
         var sizes: [(Int, Int)] = []
@@ -49,6 +61,7 @@ final class LocalToneMapper {
         enc.setTexture(e[0], index: 1)
         enc.setTexture(wt[0], index: 2)
         enc.setBytes(&p, length: MemoryLayout<FusionParams>.stride, index: 0)
+        enc.setBuffer(lut, offset: 0, index: 1)
         metal.dispatch(enc, "fusion_down0", width: sizes[0].0, height: sizes[0].1)
 
         for i in 1..<sizes.count {
@@ -78,6 +91,7 @@ final class LocalToneMapper {
         enc.setTexture(c[0], index: 2)
         enc.setTexture(destination, index: 3)
         enc.setBytes(&p, length: MemoryLayout<FusionParams>.stride, index: 0)
+        enc.setBuffer(lut, offset: 0, index: 1)
         metal.dispatch(enc, "fusion_apply", width: destination.width, height: destination.height)
         enc.endEncoding()
     }

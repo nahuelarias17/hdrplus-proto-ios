@@ -53,6 +53,12 @@ struct AppSettings: Codable, Equatable {
     /// Noche automática en Foto y Retrato (opcional para no perder lo guardado).
     var autoNight: Bool?
     /// Retrato llevado al look medido en las fotos del Redmi Note 8 Pro con MGC.
+    /// Tono local con las curvas de libgcam MGC 6.1 (necesita mgc_tone_base.bin del pack).
+    var mgcToneReal: Bool?
+    var mgcTone: Bool {
+        get { mgcToneReal ?? true }
+        set { mgcToneReal = newValue }
+    }
     var matchRN8P: Bool?
     var rn8pLook: Bool {
         get { matchRN8P ?? true }

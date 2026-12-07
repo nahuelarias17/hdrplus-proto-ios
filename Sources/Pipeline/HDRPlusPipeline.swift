@@ -122,6 +122,8 @@ final class HDRPlusPipeline {
     let portrait: PortraitProcessor
     let sky: SkyProcessor
     var tuning: Tuning
+    /// Curva base 2 de MGC (pack local), leída una vez.
+    lazy var mgcCurve2: [Int32]? = MGCTone.loadCurve2()
 
     init(tuning: Tuning) throws {
         metal = try MetalContext()
@@ -356,8 +358,18 @@ final class BurstSession {
         // así lo que se subexpuso para proteger las luces se recupera entero.
         var style = tuning.toneStyle(for: plan.kind)
         if plan.kind != .astro { style.ev.0 = min(style.ev.0, -log2(max(restore, 1))) }
+        // Tono real de MGC 6.1: tonos y pesos de BuildTonemapAndWeightCurves, con
+        // hdr = ganancia de restauración (exposición objetivo / capturada).
+        var mgcLUT: MTLBuffer?
+        if tuning.mgcTone, plan.kind != .astro, let t2 = p.mgcCurve2 {
+            let hdr = max(restore, 1)
+            let curves = MGCTone.build(hdr: hdr, t2: t2)
+            mgcLUT = MGCTone.makeBuffer(curves, device: p.metal.device)
+            ShotLog.write(String(format: "MGC tono: hdr %.3f nexp %d p2 0.70 flag 0", hdr, curves.tones.count))
+            report.extra = [report.extra, "MGC"].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
         try p.toneMapper.apply(source: b, destination: a, gain: restore,
-                               style: style, commandBuffer: cb)
+                               style: style, mgc: mgcLUT, commandBuffer: cb)
 
         // Look de GCam: claridad + saturación por luminancia (a → b), con la luma
         // desenfocada a 1/4 de resolución como referencia de contraste local.
@@ -425,7 +437,7 @@ final class BurstSession {
         }
 
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        if tuning.matchRN8P, plan.kind != .astro,
+        if tuning.matchRN8P, mgcLUT == nil, plan.kind != .astro,
            let measured = CIImage(mtlTexture: final, options: [.colorSpace: srgb]),
            let stats = RN8PLook.measure(measured, context: p.decoder.ciContext) {
             progress("Look RN8P…")

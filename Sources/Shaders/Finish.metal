@@ -99,6 +99,7 @@ struct FusionParams {
     float saturation;
     float blackLevel;  // oscurece un poco el negro (noche/astro)
     float contrast;    // mezcla con una curva S global al final
+    uint useLUT;       // 1 = curvas de tono y peso reales de MGC (buffer 1)
 };
 
 static inline float softClip(float e) {
@@ -117,12 +118,33 @@ static inline float3 synthWeights(float3 t, constant FusionParams &p) {
     return wv / (wv.x + wv.y + wv.z);
 }
 
+// Curvas de tono y peso reales de libgcam (MGC 6.1): 4096 entradas indexadas por
+// la luma lineal de la captura (blanco = 1). lut[i] = tonos, lut[4096 + i] = pesos.
+static inline void mgcLookup(float y, device const float4 *lut, thread float3 &t, thread float3 &w) {
+    float x = clamp(y, 0.0f, 1.0f) * 4095.0f;
+    int i0 = min(int(x), 4095), i1 = min(i0 + 1, 4095);
+    float f = x - float(i0);
+    t = mix(lut[i0].xyz, lut[i1].xyz, f);
+    w = mix(lut[4096 + i0].xyz, lut[4096 + i1].xyz, f);
+}
+
+static inline void toneAndWeight(float y, constant FusionParams &p, device const float4 *lut,
+                                 thread float3 &t, thread float3 &w) {
+    if (p.useLUT != 0) {
+        mgcLookup(y, lut, t, w);
+    } else {
+        t = synthTones(y, p);
+        w = synthWeights(t, p);
+    }
+}
+
 // Imagen lineal (completa) -> nivel 1 de las pirámides de exposiciones y pesos.
 // Filtro binomial 4x4 [1 3 3 1]/8 separable.
 kernel void fusion_down0(texture2d<half, access::read> src [[texture(0)]],
                          texture2d<float, access::write> e1 [[texture(1)]],
                          texture2d<float, access::write> w1 [[texture(2)]],
                          constant FusionParams &p [[buffer(0)]],
+                         device const float4 *lut [[buffer(1)]],
                          uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= e1.get_width() || gid.y >= e1.get_height()) return;
     int w = src.get_width(), h = src.get_height();
@@ -133,9 +155,10 @@ kernel void fusion_down0(texture2d<half, access::read> src [[texture(0)]],
         for (int dx = 0; dx < 4; dx++) {
             float kk = k[dx] * k[dy] / 64.0f;
             float y = dot(float3(src.read(uint2(clampXY(base + int2(dx, dy), w, h))).rgb), kLumaF);
-            float3 t = synthTones(max(y, 0.0f), p);
+            float3 t, wv;
+            toneAndWeight(max(y, 0.0f), p, lut, t, wv);
             es += kk * t;
-            ws += kk * synthWeights(t, p);
+            ws += kk * wv;
         }
     }
     e1.write(float4(es, 0.0f), gid);
@@ -191,13 +214,14 @@ kernel void fusion_apply(texture2d<half, access::read> src [[texture(0)]],
                          texture2d<float, access::sample> c1 [[texture(2)]],
                          texture2d<half, access::write> dst [[texture(3)]],
                          constant FusionParams &p [[buffer(0)]],
+                         device const float4 *lut [[buffer(1)]],
                          uint2 gid [[thread_position_in_grid]]) {
     uint w = dst.get_width(), h = dst.get_height();
     if (gid.x >= w || gid.y >= h) return;
     float3 lin = max(float3(src.read(gid).rgb), 0.0f) * p.gain;
     float y = dot(lin, kLumaF);
-    float3 t = synthTones(y / p.gain, p);
-    float3 wv = synthWeights(t, p);
+    float3 t, wv;
+    toneAndWeight(y / p.gain, p, lut, t, wv);
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     float3 lap = t - e1.sample(kLinear, uv).rgb;
     float yf = clamp(dot(wv, lap) + c1.sample(kLinear, uv).r, 0.0f, 1.0f);

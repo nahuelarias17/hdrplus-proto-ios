@@ -170,6 +170,8 @@ struct Tuning {
     /// Retrato: medir la foto terminada y llevarla al look del RN8P (piel, tono,
     /// blancos, saturación), con los valores medidos en 575 retratos de MGC 6.1.
     var matchRN8P = false
+    /// Tono local con las curvas reales de libgcam MGC 6.1 (MGCTone, pack local).
+    var mgcTone = false
     /// Botón Upscale: factor de agrandado final (1 = nada).
     var upscale: Float = 1
 
