@@ -35,10 +35,24 @@ final class SkyProcessor {
             prob = Self.estimate(rgb, n: n)
             how = "estimado"
         }
-        guard let prob, prob.reduce(0, +) / Float(prob.count) > 0.02,
-              let maskImg = bridge.ciImage(map: prob, width: n, height: n) else { return nil }
-        let maskTex = try bridge.texture(from: maskImg, width: max(source.width / 4, 1),
-                                         height: max(source.height / 4, 1), metal: metal)
+        guard let prob, prob.reduce(0, +) / Float(prob.count) > 0.02 else { return nil }
+        // Refinado del borde (GCam: SkyMaskGuidedFilter en mask_refinement.cc): filtro
+        // guiado por el color de la foto a 1/4 de resolución, así la máscara sigue el
+        // contorno real de árboles y techos en vez del escalón de la máscara de 256 px.
+        let gw = max(source.width / 4, 1), gh = max(source.height / 4, 1)
+        var mask = Self.upsample(prob, n: n, width: gw, height: gh)
+        if let guide = bridge.rgb(image, width: gw, height: gh) {
+            // Radio ≈ 20 px a 1/4 de 3024 px de ancho y afinado sigmoide (k = 12), medidos en
+            // analisis_rn8p/Guiado.cs: el cielo sin tratar junto al borde baja de 9,7 % a 0,7 %.
+            let r = max(4, Int((Float(min(gw, gh)) * 20 / 756).rounded()))
+            mask = Self.guidedFilter(guide: guide, mask: mask, width: gw, height: gh, radius: r, eps: 1e-4)
+                .map { 1 / (1 + exp(-12 * ($0 - 0.5))) }
+            how += " + borde guiado"
+        }
+        // colorManaged: false → los valores llegan tal cual (antes se linealizaban y un
+        // 50 % de cielo quedaba en ~21 %, dejando sin tratar la franja junto a los bordes).
+        guard let maskImg = bridge.ciImage(map: mask, width: gw, height: gh, colorManaged: false) else { return nil }
+        let maskTex = try bridge.texture(from: maskImg, width: gw, height: gh, metal: metal)
         var p = kind == .astro
             ? SkyParams(darken: tuning.astroSkyDarken, denoise: 0.035, desaturate: 0.6)
             : SkyParams(darken: tuning.astroSkyDarken * 0.5, denoise: 0.025, desaturate: 0.35)
@@ -85,5 +99,89 @@ final class SkyProcessor {
             }
         }
         return m
+    }
+}
+
+extension SkyProcessor {
+    /// Máscara n×n → w×h, bilineal.
+    static func upsample(_ m: [Float], n: Int, width w: Int, height h: Int) -> [Float] {
+        var out = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            let fy = min(max((Float(y) + 0.5) * Float(n) / Float(h) - 0.5, 0), Float(n - 1))
+            let y0 = Int(fy), y1 = min(y0 + 1, n - 1), ay = fy - Float(y0)
+            for x in 0..<w {
+                let fx = min(max((Float(x) + 0.5) * Float(n) / Float(w) - 0.5, 0), Float(n - 1))
+                let x0 = Int(fx), x1 = min(x0 + 1, n - 1), ax = fx - Float(x0)
+                let a = m[y0 * n + x0] * (1 - ax) + m[y0 * n + x1] * ax
+                let b = m[y1 * n + x0] * (1 - ax) + m[y1 * n + x1] * ax
+                out[y * w + x] = a * (1 - ay) + b * ay
+            }
+        }
+        return out
+    }
+
+    /// Media en ventana (2r+1)² con imagen integral (bordes recortados).
+    private static func boxMean(_ v: [Float], width w: Int, height h: Int, radius r: Int) -> [Float] {
+        var s = [Double](repeating: 0, count: (w + 1) * (h + 1))
+        for y in 0..<h {
+            var row = 0.0
+            for x in 0..<w {
+                row += Double(v[y * w + x])
+                s[(y + 1) * (w + 1) + x + 1] = s[y * (w + 1) + x + 1] + row
+            }
+        }
+        var out = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            let y0 = max(y - r, 0), y1 = min(y + r + 1, h)
+            for x in 0..<w {
+                let x0 = max(x - r, 0), x1 = min(x + r + 1, w)
+                let sum = s[y1 * (w + 1) + x1] - s[y0 * (w + 1) + x1] - s[y1 * (w + 1) + x0] + s[y0 * (w + 1) + x0]
+                out[y * w + x] = Float(sum / Double((y1 - y0) * (x1 - x0)))
+            }
+        }
+        return out
+    }
+
+    /// Filtro guiado con guía de color (He, Sun y Tang 2010): q = a·I + b por ventana.
+    static func guidedFilter(guide rgb: [Float], mask p: [Float], width w: Int, height h: Int,
+                             radius r: Int, eps: Float) -> [Float] {
+        let n = w * h
+        var I = [[Float]](repeating: [Float](repeating: 0, count: n), count: 3)
+        for i in 0..<n { for c in 0..<3 { I[c][i] = rgb[i * 3 + c] } }
+        func box(_ v: [Float]) -> [Float] { boxMean(v, width: w, height: h, radius: r) }
+        func mul(_ a: [Float], _ b: [Float]) -> [Float] { (0..<n).map { a[$0] * b[$0] } }
+        let mI = I.map { box($0) }
+        let mp = box(p)
+        let mIp = (0..<3).map { box(mul(I[$0], p)) }
+        // Covarianzas de la guía: rr rg rb gg gb bb
+        let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
+        let cov = pairs.map { (a, b) -> [Float] in
+            let m = box(mul(I[a], I[b]))
+            return (0..<n).map { m[$0] - mI[a][$0] * mI[b][$0] }
+        }
+        var A = [[Float]](repeating: [Float](repeating: 0, count: n), count: 3)
+        var B = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let s00 = cov[0][i] + eps, s01 = cov[1][i], s02 = cov[2][i]
+            let s11 = cov[3][i] + eps, s12 = cov[4][i], s22 = cov[5][i] + eps
+            let c0 = mIp[0][i] - mI[0][i] * mp[i]
+            let c1 = mIp[1][i] - mI[1][i] * mp[i]
+            let c2 = mIp[2][i] - mI[2][i] * mp[i]
+            // Inversa de la 3×3 simétrica.
+            let i00 = s11 * s22 - s12 * s12, i01 = s02 * s12 - s01 * s22, i02 = s01 * s12 - s02 * s11
+            let i11 = s00 * s22 - s02 * s02, i12 = s01 * s02 - s00 * s12, i22 = s00 * s11 - s01 * s01
+            let det = s00 * i00 + s01 * i01 + s02 * i02
+            let d = abs(det) > 1e-12 ? 1 / det : 0
+            let a0 = (i00 * c0 + i01 * c1 + i02 * c2) * d
+            let a1 = (i01 * c0 + i11 * c1 + i12 * c2) * d
+            let a2 = (i02 * c0 + i12 * c1 + i22 * c2) * d
+            A[0][i] = a0; A[1][i] = a1; A[2][i] = a2
+            B[i] = mp[i] - a0 * mI[0][i] - a1 * mI[1][i] - a2 * mI[2][i]
+        }
+        let mA = A.map { box($0) }
+        let mB = box(B)
+        return (0..<n).map { i in
+            min(max(mA[0][i] * I[0][i] + mA[1][i] * I[1][i] + mA[2][i] * I[2][i] + mB[i], 0), 1)
+        }
     }
 }
