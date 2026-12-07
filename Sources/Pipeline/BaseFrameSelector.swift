@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// Elige el frame base como el más nítido entre los primeros candidatos
@@ -8,30 +9,59 @@ enum BaseFrameSelector {
         let n = min(max(candidates, 1), frames.count)
         var scores: [Float] = []
         for i in 0..<n {
-            guard let thumb = decoder.lumaThumbnail(frames[i].dng) else {
-                scores.append(0)
-                continue
+            // Cada miniatura (CIRAWFilter + bitmap) se suelta antes de la siguiente.
+            let score: Float = autoreleasepool {
+                guard let thumb = decoder.lumaThumbnail(frames[i].dng) else { return 0 }
+                return sharpness(thumb.values, width: thumb.width, height: thumb.height)
             }
-            scores.append(sharpness(thumb.values, width: thumb.width, height: thumb.height))
+            scores.append(score)
         }
         let best = scores.indices.max(by: { scores[$0] < scores[$1] }) ?? 0
         return (best, scores)
     }
 
+    /// Misma métrica que antes (gradiente central de √luma sobre el interior),
+    /// vectorizada con vDSP: √ de toda la imagen una vez y, por fila, restas
+    /// desplazadas y suma de cuadrados.
     static func sharpness(_ y: [Float], width w: Int, height h: Int) -> Float {
-        var energy: Double = 0
-        var mean: Double = 0
-        for row in 1..<(h - 1) {
-            for col in 1..<(w - 1) {
-                let i = row * w + col
-                let v = sqrt(max(y[i], 0))
-                let gx = sqrt(max(y[i + 1], 0)) - sqrt(max(y[i - 1], 0))
-                let gy = sqrt(max(y[i + w], 0)) - sqrt(max(y[i - w], 0))
-                energy += Double(gx * gx + gy * gy)
-                mean += Double(v)
+        guard w > 2, h > 2, y.count >= w * h else { return 0 }
+        let n = w * h
+        // s = √max(y, 0)
+        var s = [Float](repeating: 0, count: n)
+        y.withUnsafeBufferPointer { src in
+            s.withUnsafeMutableBufferPointer { dst in
+                var lo: Float = 0
+                vDSP_vthr(src.baseAddress!, 1, &lo, dst.baseAddress!, 1, vDSP_Length(n))
+                var count = Int32(n)
+                vvsqrtf(dst.baseAddress!, dst.baseAddress!, &count)
             }
         }
-        let count = Double((w - 2) * (h - 2))
+        let inner = w - 2
+        var gx = [Float](repeating: 0, count: inner)
+        var gy = [Float](repeating: 0, count: inner)
+        var energy: Double = 0
+        var mean: Double = 0
+        s.withUnsafeBufferPointer { sp in
+            gx.withUnsafeMutableBufferPointer { gxp in
+                gy.withUnsafeMutableBufferPointer { gyp in
+                    let base = sp.baseAddress!
+                    let len = vDSP_Length(inner)
+                    for row in 1..<(h - 1) {
+                        let c = base + row * w + 1          // primer píxel interior de la fila
+                        // vDSP_vsub(B, A) = A − B
+                        vDSP_vsub(c - 1, 1, c + 1, 1, gxp.baseAddress!, 1, len)
+                        vDSP_vsub(c - w, 1, c + w, 1, gyp.baseAddress!, 1, len)
+                        var ex: Float = 0, ey: Float = 0, sum: Float = 0
+                        vDSP_svesq(gxp.baseAddress!, 1, &ex, len)
+                        vDSP_svesq(gyp.baseAddress!, 1, &ey, len)
+                        vDSP_sve(c, 1, &sum, len)
+                        energy += Double(ex) + Double(ey)
+                        mean += Double(sum)
+                    }
+                }
+            }
+        }
+        let count = Double(inner * (h - 2))
         mean /= count
         return Float(energy / count / max(mean * mean, 1e-9))
     }

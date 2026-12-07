@@ -1,3 +1,4 @@
+import Accelerate
 import CoreImage
 import Metal
 
@@ -47,33 +48,57 @@ final class RawDecoder {
     }
 
     func decode(_ data: Data) throws -> MTLTexture {
-        guard let image = image(data) else { throw PipelineError.rawDecode }
-        let extent = image.extent.integral
-        let shifted = image.transformed(by: CGAffineTransform(translationX: -extent.origin.x,
-                                                              y: -extent.origin.y))
-        let tex = try metal.makeTexture(.rgba16Float, width: Int(extent.width), height: Int(extent.height))
         guard let cb = metal.queue.makeCommandBuffer() else { throw PipelineError.rawDecode }
-        ciContext.render(shifted, to: tex, commandBuffer: cb,
-                         bounds: CGRect(x: 0, y: 0, width: extent.width, height: extent.height),
-                         colorSpace: linearSpace)
+        let tex = try decode(data, into: cb)
         cb.commit()
         cb.waitUntilCompleted()
         return tex
     }
 
+    /// Encola el decodificado en `cb` sin enviarlo, así el que llama suma sus etapas
+    /// (hot pixels, alineado, fusión) en el mismo command buffer y espera una sola vez.
+    /// `pool`: textura reciclada del disparo; `usage`: uso extra (p. ej. `.pixelFormatView`).
+    func decode(_ data: Data, into cb: MTLCommandBuffer, pool: TexturePool? = nil,
+                usage: MTLTextureUsage = [.shaderRead, .shaderWrite]) throws -> MTLTexture {
+        // El filtro RAW y sus objetos autoreleased se sueltan acá y no al final del frame.
+        try autoreleasepool {
+            guard let image = image(data) else { throw PipelineError.rawDecode }
+            let extent = image.extent.integral
+            let shifted = image.transformed(by: CGAffineTransform(translationX: -extent.origin.x,
+                                                                  y: -extent.origin.y))
+            let w = Int(extent.width), h = Int(extent.height)
+            let tex = try pool?.take(.rgba16Float, width: w, height: h, usage: usage)
+                ?? metal.makeTexture(.rgba16Float, width: w, height: h, usage: usage)
+            ciContext.render(shifted, to: tex, commandBuffer: cb,
+                             bounds: CGRect(x: 0, y: 0, width: extent.width, height: extent.height),
+                             colorSpace: linearSpace)
+            return tex
+        }
+    }
+
     /// Luma lineal a baja resolución en memoria de CPU (para elegir el frame base).
     func lumaThumbnail(_ data: Data, scale: Float = 0.25) -> (values: [Float], width: Int, height: Int)? {
-        guard let image = image(data, scale: scale) else { return nil }
-        let extent = image.extent.integral
-        let w = Int(extent.width), h = Int(extent.height)
-        guard w > 2, h > 2 else { return nil }
-        var rgba = [Float](repeating: 0, count: w * h * 4)
-        ciContext.render(image, toBitmap: &rgba, rowBytes: w * 16, bounds: extent,
-                         format: .RGBAf, colorSpace: linearSpace)
-        var luma = [Float](repeating: 0, count: w * h)
-        for i in 0..<(w * h) {
-            luma[i] = 0.2126 * rgba[i * 4] + 0.7152 * rgba[i * 4 + 1] + 0.0722 * rgba[i * 4 + 2]
+        autoreleasepool {
+            guard let image = image(data, scale: scale) else { return nil }
+            let extent = image.extent.integral
+            let w = Int(extent.width), h = Int(extent.height)
+            guard w > 2, h > 2 else { return nil }
+            let n = w * h
+            var rgba = [Float](repeating: 0, count: n * 4)
+            ciContext.render(image, toBitmap: &rgba, rowBytes: w * 16, bounds: extent,
+                             format: .RGBAf, colorSpace: linearSpace)
+            // Luma Rec.709 vectorizada: tres multiplicaciones-suma con paso 4 (vDSP).
+            var luma = [Float](repeating: 0, count: n)
+            rgba.withUnsafeBufferPointer { src in
+                luma.withUnsafeMutableBufferPointer { dst in
+                    let s = src.baseAddress!, d = dst.baseAddress!
+                    var kr: Float = 0.2126, kg: Float = 0.7152, kb: Float = 0.0722
+                    vDSP_vsmul(s, 4, &kr, d, 1, vDSP_Length(n))
+                    vDSP_vsma(s + 1, 4, &kg, d, 1, d, 1, vDSP_Length(n))
+                    vDSP_vsma(s + 2, 4, &kb, d, 1, d, 1, vDSP_Length(n))
+                }
+            }
+            return (luma, w, h)
         }
-        return (luma, w, h)
     }
 }

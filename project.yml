@@ -19,6 +19,14 @@ targets:
     scheme: {}
     sources:
       - path: Sources
+    # Frameworks del pipeline enlazados explícitamente (además del autolink de Swift).
+    # `os` (Logger, OSSignposter, os_proc_available_memory) es parte de libSystem: no se enlaza aparte.
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalPerformanceShaders.framework
+      - sdk: CoreImage.framework
+      - sdk: Accelerate.framework
+      - sdk: AVFoundation.framework
     info:
       path: Support/Info.plist
       properties:

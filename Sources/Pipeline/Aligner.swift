@@ -32,10 +32,16 @@ final class Aligner {
         dummy = try metal.makeBuffer(length: 16, label: "dummy offsets")
     }
 
-    func buildPyramid(from rgb: MTLTexture, commandBuffer cb: MTLCommandBuffer) throws -> LumaPyramid {
+    /// `pool`: con él, los niveles salen del reciclador del disparo (devolverlos con
+    /// `pool.recycle(pyr.levels)` cuando la GPU terminó).
+    func buildPyramid(from rgb: MTLTexture, commandBuffer cb: MTLCommandBuffer,
+                      pool: TexturePool? = nil) throws -> LumaPyramid {
+        func tex(_ w: Int, _ h: Int) throws -> MTLTexture {
+            try pool?.take(.r32Float, width: w, height: h) ?? metal.makeTexture(.r32Float, width: w, height: h)
+        }
         var levels: [MTLTexture] = []
         let w0 = (rgb.width + 1) / 2, h0 = (rgb.height + 1) / 2
-        let l0 = try metal.makeTexture(.r32Float, width: w0, height: h0)
+        let l0 = try tex(w0, h0)
         guard let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
         enc.setTexture(rgb, index: 0)
         enc.setTexture(l0, index: 1)
@@ -45,7 +51,7 @@ final class Aligner {
         var prev = l0
         for f in LumaPyramid.factors {
             let w = max(1, (prev.width + f - 1) / f), h = max(1, (prev.height + f - 1) / f)
-            let lv = try metal.makeTexture(.r32Float, width: w, height: h)
+            let lv = try tex(w, h)
             var factor = UInt32(f)
             enc.setTexture(prev, index: 0)
             enc.setTexture(lv, index: 1)
