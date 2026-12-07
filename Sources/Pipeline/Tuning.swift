@@ -167,6 +167,9 @@ struct Tuning {
     /// Botón AWB de LMC (ShotParams.recompute_wb_on_base_frame): el balance de
     /// blancos se vuelve a medir sobre la foto fusionada.
     var recomputeWB = false
+    /// Retrato: medir la foto terminada y llevarla al look del RN8P (piel, tono,
+    /// blancos, saturación), con los valores medidos en 575 retratos de MGC 6.1.
+    var matchRN8P = false
     /// Botón Upscale: factor de agrandado final (1 = nada).
     var upscale: Float = 1
 

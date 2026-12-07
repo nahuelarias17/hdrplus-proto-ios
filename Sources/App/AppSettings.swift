@@ -52,6 +52,12 @@ struct AppSettings: Codable, Equatable {
     var muteShutter: Bool?
     /// Noche automática en Foto y Retrato (opcional para no perder lo guardado).
     var autoNight: Bool?
+    /// Retrato llevado al look medido en las fotos del Redmi Note 8 Pro con MGC.
+    var matchRN8P: Bool?
+    var rn8pLook: Bool {
+        get { matchRN8P ?? true }
+        set { matchRN8P = newValue }
+    }
     var nightAuto: Bool {
         get { autoNight ?? true }
         set { autoNight = newValue }

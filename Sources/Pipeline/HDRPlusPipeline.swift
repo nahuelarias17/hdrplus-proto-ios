@@ -424,8 +424,28 @@ final class BurstSession {
             }
         }
 
-        progress("Codificando HEIC…")
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        if tuning.matchRN8P, plan.kind != .astro,
+           let measured = CIImage(mtlTexture: final, options: [.colorSpace: srgb]),
+           let stats = RN8PLook.measure(measured, context: p.decoder.ciContext) {
+            progress("Look RN8P…")
+            var rp = RN8PLook.params(stats)
+            let dst = final === cur ? other : cur
+            guard let cb3 = p.metal.queue.makeCommandBuffer(),
+                  let enc3 = cb3.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
+            enc3.setTexture(final, index: 0)
+            enc3.setTexture(dst, index: 1)
+            enc3.setBytes(&rp, length: MemoryLayout<RN8PParams>.stride, index: 0)
+            p.metal.dispatch(enc3, "rn8p_match", width: width, height: height)
+            enc3.endEncoding()
+            cb3.commit()
+            cb3.waitUntilCompleted()
+            final = dst
+            report.extra = [report.extra, "RN8P"].filter { !$0.isEmpty }.joined(separator: " · ")
+            ShotLog.write(RN8PLook.describe(stats, rp))
+        }
+
+        progress("Codificando HEIC…")
         guard var out = CIImage(mtlTexture: final, options: [.colorSpace: srgb]) else { throw PipelineError.output }
         out = output.apply(to: out)
         if tuning.recomputeWB {

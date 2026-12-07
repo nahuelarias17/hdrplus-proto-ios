@@ -456,3 +456,40 @@ kernel void zoom_crop(texture2d<half, access::sample> src [[texture(0)]],
     uv = 0.5f + (uv - 0.5f) / p.zoom;
     dst.write(src.sample(kLinear, uv), gid);
 }
+
+// Look RN8P (retrato): tono, blancos, color de piel y saturación hacia lo medido
+// en los retratos de MGC 6.1. Trabaja en sRGB con Y/Cb/Cr como el analizador.
+struct RN8PParams {
+    float toneK;
+    float whiteCb, whiteCr;
+    float skinCb, skinCr;
+    float satGlobal, satSkin;
+};
+
+kernel void rn8p_match(texture2d<half, access::read> src [[texture(0)]],
+                       texture2d<half, access::write> dst [[texture(1)]],
+                       constant RN8PParams& p [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    half4 h = src.read(gid);
+    float3 c = clamp(float3(h.rgb), 0.0f, 1.0f);
+    float sk = skinLikelihood(c);
+    float y = dot(c, kLumaF);
+    float cb = (c.b - y) * 0.564f, cr = (c.r - y) * 0.713f;
+    // Blancos: corrimiento que crece con la luma (los negros quedan negros).
+    float wy = clamp(y / 0.83f, 0.0f, 1.0f);
+    cb += p.whiteCb * wy;
+    cr += p.whiteCr * wy;
+    // Piel.
+    cb += p.skinCb * sk;
+    cr += p.skinCr * sk;
+    // Saturación (croma).
+    float s = mix(p.satGlobal, p.satSkin, sk);
+    cb *= s; cr *= s;
+    // Tono sobre la luma.
+    float yn = pow(max(y, 0.0f), p.toneK);
+    float r = yn + cr / 0.713f;
+    float b = yn + cb / 0.564f;
+    float g = (yn - 0.2126f * r - 0.0722f * b) / 0.7152f;
+    dst.write(half4(half3(clamp(float3(r, g, b), 0.0f, 1.0f)), h.a), gid);
+}

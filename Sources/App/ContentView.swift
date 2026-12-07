@@ -618,7 +618,10 @@ final class AppModel: ObservableObject {
     private func startBurst(depth: CIImage?, matte: CIImage?) {
         guard let pipeline else { endFlash(); busy = false; return }
         var t = tuning
-        if mode == .portrait { t.burstCount = t.portraitFrameCount }
+        if mode == .portrait {
+            t.burstCount = t.portraitFrameCount
+            t.matchRN8P = settings.rn8pLook
+        }
         // Botones rápidos de LMC.
         let bs = settings.buttons
         if bs.frames > 0 { t.burstCount = bs.frames; t.nightFrameCount = bs.frames }
@@ -1528,8 +1531,9 @@ struct SettingsView: View {
                     Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
                     Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
-                    Toggle("Obturador silencioso", isOn: $model.settings.shutterMuted)
                     Toggle("Noche automática en Foto y Retrato", isOn: $model.settings.nightAuto)
+                    Toggle("Look RN8P en Retrato", isOn: $model.settings.rn8pLook)
+                    Toggle("Obturador silencioso", isOn: $model.settings.shutterMuted)
                         .disabled(!model.camera.canMuteShutter)
                     if !model.camera.canMuteShutter {
                         Text("Este iPhone o su región no permiten silenciar el obturador (hace falta iOS 18; en Japón y Corea es obligatorio).")
