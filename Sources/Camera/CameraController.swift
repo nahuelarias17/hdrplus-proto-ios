@@ -859,6 +859,19 @@ final class CameraController: NSObject, ObservableObject {
     /// blancos quedan fijos mientras se graba (si no, al alejarse cambian la luz
     /// y el color del fondo y se nota como parpadeo). El foco sigue en continuo,
     /// pero suave, porque la persona cambia de distancia.
+    /// Zoom mágico en vertical u horizontal: rota los cuadros de la salida.
+    func setDollyPortrait(_ portrait: Bool) {
+        sessionQueue.async {
+            guard let c = self.videoDataOutput.connection(with: .video) else { return }
+            if #available(iOS 17.0, *) {
+                let a: CGFloat = portrait ? 90 : 0
+                if c.isVideoRotationAngleSupported(a) { c.videoRotationAngle = a }
+            } else if c.isVideoOrientationSupported {
+                c.videoOrientation = portrait ? .portrait : .landscapeRight
+            }
+        }
+    }
+
     func setDollyLock(_ on: Bool) {
         sessionQueue.async {
             guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }

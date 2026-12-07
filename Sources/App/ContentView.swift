@@ -54,6 +54,9 @@ final class AppModel: ObservableObject {
     @Published var zoom: CGFloat = 1
     /// Zoom mágico grabando: se muestra el resultado real (no nil = activo; true = dado vuelta).
     @Published var dollyFlip: Bool?
+    /// Zoom mágico grabando en vertical (cuadro ya derecho, sin franjas).
+    @Published var dollyUpright = false
+    private var dollyPortrait = false
     let dollySink = DollyPreviewSink()
     /// Retrato: el visor muestra el desenfoque en vivo.
     let livePortrait = LivePortrait()
@@ -894,7 +897,9 @@ final class AppModel: ObservableObject {
             camera.setRecordingFlag(false)
             if mode == .magicZoom {
                 camera.setDollyLock(false)
+                if dollyPortrait { camera.setDollyPortrait(false) }
                 dollyFlip = nil
+                dollyUpright = false
                 dollySink.clear()
             }
             message = "Guardando…"
@@ -918,14 +923,15 @@ final class AppModel: ObservableObject {
         case .timelapse:
             kind = .timelapse(settings.video.timelapseSpeed.rawValue)
         case .magicZoom:
-            // Como Xiaomi: solo en horizontal (cuadro de cine 2.39:1).
+            // Como Xiaomi (SetRotation con la orientación del teléfono): horizontal con franjas
+            // de cine 2.39:1, o vertical sin franjas.
             let o = UIDevice.current.orientation
-            guard o == .landscapeLeft || o == .landscapeRight else {
-                message = "Zoom mágico se graba en horizontal: girá el teléfono"
-                return
-            }
+            let landscape = o == .landscapeLeft || o == .landscapeRight
+            dollyPortrait = !landscape
+            camera.setDollyPortrait(!landscape)
             var shown: CGFloat = zoom
             let tracker = MagicZoomTracker(startZoom: zoom, maxZoom: 4, upsideDown: o == .landscapeRight,
+                                           portrait: !landscape,
                                            onZoom: { z in
                 if abs(z - shown) >= 0.02 {
                     shown = z
@@ -977,7 +983,10 @@ final class AppModel: ObservableObject {
         if case .magicZoom(_, let flip) = kind {
             let sink = dollySink
             rec.onOutput = { pb, t in sink.show(pb, at: t) }
-            dollyFlip = flip
+            rec.expectPortrait = dollyPortrait
+            if dollyPortrait { rec.cinemaBand = 1 }
+            dollyUpright = dollyPortrait
+            dollyFlip = dollyPortrait ? false : flip
         }
         frameRecorder = rec
         camera.frameHandler = { rec.handle($0) }
@@ -1082,7 +1091,7 @@ struct ContentView: View {
                     .allowsHitTesting(false)
             }
             if let flip = model.dollyFlip {
-                DollyPreviewView(sink: model.dollySink, flip: flip)
+                DollyPreviewView(sink: model.dollySink, flip: flip, upright: model.dollyUpright)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }

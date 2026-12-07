@@ -38,6 +38,9 @@ final class MagicZoomTracker {
 
     /// Caja guía de Xiaomi en horizontal (L 0.4, R 0.6, T 0.17, B 0.87).
     static let referBox = CGRect(x: 0.4, y: 0.17, width: 0.2, height: 0.70)
+    /// En vertical (Xiaomi rota el cuadro con SetRotation): la misma guía, más ancha.
+    static let referBoxPortrait = CGRect(x: 0.3, y: 0.15, width: 0.4, height: 0.6)
+    private let guideBox: CGRect
     /// `cut margin` (0x878 = 0.1 en el constructor de DollyZoomPipeline).
     static let cutMargin: CGFloat = 0.1
     /// smoothTransParams, modo 1.
@@ -84,13 +87,14 @@ final class MagicZoomTracker {
     private var cut: DollyCut
     private var velocity = (z: CGFloat(0), x: CGFloat(0), y: CGFloat(0))
 
-    init(startZoom: CGFloat, maxZoom: CGFloat, upsideDown: Bool,
+    init(startZoom: CGFloat, maxZoom: CGFloat, upsideDown: Bool, portrait: Bool = false,
          onZoom: @escaping (CGFloat) -> Void,
          onStatus: @escaping (String) -> Void,
          onState: @escaping (State) -> Void = { _ in }) {
         self.startZoom = max(startZoom, 1 / (1 - Self.cutMargin))
         self.maxZoom = max(maxZoom, self.startZoom)
         orientation = upsideDown ? .down : .up
+        guideBox = portrait ? Self.referBoxPortrait : Self.referBox
         cut = DollyCut(zoom: self.startZoom, center: CGPoint(x: 0.5, y: 0.5))
         target = cut
         self.onZoom = onZoom
@@ -196,7 +200,7 @@ final class MagicZoomTracker {
         if let near {
             face = faceBoxes.min { dist($0.center, near) < dist($1.center, near) }
         } else {
-            let guide = Self.referBox.insetBy(dx: -0.1, dy: -0.05)
+            let guide = guideBox.insetBy(dx: -0.1, dy: -0.05)
             let inGuide = faceBoxes.filter { guide.contains($0.center) }
             face = (inGuide.isEmpty ? faceBoxes : inGuide).max { $0.area < $1.area }
         }
@@ -211,7 +215,7 @@ final class MagicZoomTracker {
             return r.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
         }
         // Sin cara (de espaldas o lejos): el torso más cercano al centro / a la última posición.
-        let anchor = near ?? CGPoint(x: Self.referBox.midX, y: Self.referBox.midY)
+        let anchor = near ?? CGPoint(x: guideBox.midX, y: guideBox.midY)
         return bodyBoxes.min { dist($0.center, anchor) < dist($1.center, anchor) }
     }
 

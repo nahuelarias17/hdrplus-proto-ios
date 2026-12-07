@@ -231,7 +231,10 @@ final class FrameModeRecorder {
     /// Cada cuadro ya procesado (vista previa del Zoom mágico). Cola de video.
     var onOutput: ((CVPixelBuffer, CMTime) -> Void)?
     /// Franjas de cine del Zoom mágico (2.39:1 dentro de 16:9), como Xiaomi.
-    private let cinemaBand: Float = Float((16.0 / 9.0) / 2.39)
+    var cinemaBand: Float = Float((16.0 / 9.0) / 2.39)
+    /// Zoom mágico: orientación esperada de los cuadros (la rotación de la conexión cambia
+    /// en vivo; los primeros cuadros pueden venir todavía con la anterior).
+    var expectPortrait: Bool?
 
     private let kind: Kind
     private let metal: MetalContext
@@ -264,6 +267,7 @@ final class FrameModeRecorder {
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         var outW = w, outH = h
         if case .magicZoom = kind, max(w, h) > 2000 { outW = w / 2; outH = h / 2 }   // 4K → 1080p
+        if recorder == nil, let p = expectPortrait, (h > w) != p { return }
         if recorder == nil {
             var isHLG = false
             if case .pixelHDR = kind { isHLG = true }

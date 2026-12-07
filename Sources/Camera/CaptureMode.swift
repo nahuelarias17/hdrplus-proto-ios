@@ -75,7 +75,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .macro: return "Enfoque cercano con la ultra gran angular."
         case .nightVideo: return "Video con poca luz: exposición larga y denoise temporal."
         case .cinematicPan: return "Paneos muy suaves y a mitad de velocidad."
-        case .magicZoom: return "Efecto vértigo, en horizontal y con franjas de cine: la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
+        case .magicZoom: return "Efecto vértigo, en horizontal (con franjas de cine) o en vertical: la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
         case .pixelHDR: return "Video HDR con el tono de Pixel: graba en Apple Log (iPhone 15 Pro o posterior) y lo pasa a HDR con la curva de Pixel 10. El visor se ve plano; el video final no."
         case .pixelStable: return "Estabilización de Pixel 10: usa el giroscopio y mira unos cuadros hacia adelante para que la imagen quede quieta y los paneos salgan suaves. Recorta un poco el borde."
         case .pixelBokeh: return "Fondo desenfocado en video, como el de Pixel 10: usa la profundidad de la cámara y sigue el foco con suavidad."
