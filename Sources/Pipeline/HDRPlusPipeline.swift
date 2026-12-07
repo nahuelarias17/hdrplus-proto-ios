@@ -129,6 +129,7 @@ final class HDRPlusPipeline {
     lazy var mgcRaw: MGCRawSat? = MGCRawSat.load()
     /// Acabado final de FinishRawHalide (necesita `mgc_dither.bin` en el pack).
     lazy var mgcFinish: MGCFinish? = MGCFinish(metal: metal)
+    lazy var mgcDenoise = MGCDenoise(metal: metal)
 
     init(tuning: Tuning) throws {
         metal = try MetalContext()
@@ -380,6 +381,7 @@ final class BurstSession {
         guard let cb0 = p.metal.queue.makeCommandBuffer(),
               let enc = cb0.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
         var cb = cb0
+        var dnSrc: MTLTexture = a
         if srDone {
             enc.setTexture(a, index: 0)
         } else if let accum {
@@ -393,11 +395,19 @@ final class BurstSession {
             dn.lumaStrength *= 0.5
             dn.chromaMultiplier *= 0.5
             enc.setTexture(refTex, index: 0)
+            dnSrc = refTex
         }
-        enc.setTexture(b, index: 1)
-        enc.setBytes(&dn, length: MemoryLayout<DenoiseParams>.stride, index: 0)
-        p.metal.dispatch(enc, "denoise", width: width, height: height)
-        enc.endEncoding()
+        // Camino MGC completo: denoise de libgcam (etapas 1-2 de FinishRawHalide).
+        if tuning.mgcTone, plan.kind != .astro, p.mgcCurve2 != nil, p.mgcRaw != nil, p.mgcFinish != nil {
+            enc.endEncoding()
+            ShotLog.write(try p.mgcDenoise.apply(source: dnSrc, destination: b, shot: dn.shot, read: dn.read,
+                                                 snr: snrMerged, commandBuffer: cb))
+        } else {
+            enc.setTexture(b, index: 1)
+            enc.setBytes(&dn, length: MemoryLayout<DenoiseParams>.stride, index: 0)
+            p.metal.dispatch(enc, "denoise", width: width, height: height)
+            enc.endEncoding()
+        }
 
         // Tono local (exposure fusion): b (lineal) → a (sRGB).
         // Como HDR+: la exposición corta sintética llega hasta la que se capturó,
