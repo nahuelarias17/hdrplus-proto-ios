@@ -957,6 +957,10 @@ final class AppModel: ObservableObject {
             let cam = camera
             rec.brightnessValue = { cam.sceneBrightnessValue }
         }
+        if case .night = kind {
+            let cam = camera
+            rec.isoValue = { cam.currentISO }
+        }
         if case .magicZoom(_, let flip) = kind {
             let sink = dollySink
             rec.onOutput = { pb, t in sink.show(pb, at: t) }

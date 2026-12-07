@@ -184,6 +184,17 @@ struct NightVideoParams {
 
 /// Video nocturno (VIDEO_NIGHT_SIGHT) y timelapse: reciben los frames de la
 /// cámara y escriben el archivo. El nocturno pasa cada frame por `night_video`.
+struct LLVLevelParams {
+    var sigma2: Float
+    var sigma2uv: Float
+    var minCur: Float
+    var minCurUV: Float
+    var boost: Float
+    var first: UInt32
+}
+
+struct LLVOutParams { var gain: Float }
+
 struct PixelBokehParams {
     var maxRadius: Float
     var samples: UInt32
@@ -491,29 +502,75 @@ final class FrameModeRecorder {
         return cv.flatMap(CVMetalTextureGetTexture)
     }
 
+    // MARK: - Video nocturno de Pixel (LLV)
+
+    /// ISO actual de la cámara (la "ganancia" del árbol de LLV).
+    var isoValue: (() -> Float)?
+    private var llvCur: [MTLTexture] = []
+    private var llvOut: [[MTLTexture]] = []      // dos juegos (anterior / actual)
+    private var llvFirst = true
+
+    /// Defaults de LLV de Pixel 10 (lib_llv_node, FUN_00bcb6c8): 3 niveles.
+    private static let llvNoiseVar: Float = 1024
+    private static let llvNoiseMin: [Float] = [0.35, 0.15, 0.1]
+    private static let llvNoiseDelta: [Float] = [0.65, 0.35, 0.4]
+    private static let llvNoiseUV: Float = 0.25
+    private static let llvMinCur: Float = 0.3, llvMinCurUV: Float = 0.2
+    private static let llvBoost: Float = 1.15
+    private static let llvBoostScale: [Float] = [1, 0.95, 0.875]
+
     private func processNight(_ pb: CVPixelBuffer, width w: Int, height h: Int,
                               pool: CVPixelBufferPool?) -> CVPixelBuffer? {
         guard let pool, let src = texture(pb, w: w, h: h) else { return nil }
         var outPB: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
         guard let outPB, let dst = texture(outPB, w: w, h: h) else { return nil }
-        if history.count != 2 {
-            history = (0..<2).compactMap { _ in try? metal.makeTexture(.rgba16Float, width: w, height: h) }
-            guard history.count == 2 else { return nil }
+        let sizes = [(w, h), ((w + 1) / 2, (h + 1) / 2), ((w + 3) / 4, (h + 3) / 4)]
+        if llvCur.count != 3 {
+            func make(_ s: (Int, Int)) -> MTLTexture? { try? metal.makeTexture(.rgba16Float, width: s.0, height: s.1) }
+            llvCur = sizes.compactMap(make)
+            llvOut = (0..<2).map { _ in sizes.compactMap(make) }
+            guard llvCur.count == 3, llvOut.allSatisfy({ $0.count == 3 }) else { return nil }
+            llvFirst = true
         }
-        let readHist = history[frameIndex % 2], writeHist = history[(frameIndex + 1) % 2]
-        var p = NightVideoParams(temporal: tuning.nightVideoTemporal, gain: tuning.nightVideoGain,
-                                 noise: 0.04, first: frameIndex <= 1 ? 1 : 0)
+        let prev = llvOut[frameIndex % 2], out = llvOut[(frameIndex + 1) % 2]
+        // Ganancia normalizada 0…1 por ISO (100 → 0, 3200 → 1): noise_factor = min + delta·g.
+        let iso = isoValue?() ?? 800
+        let g = min(max(log2(iso / 100) / 5, 0), 1)
+        func params(_ l: Int) -> LLVLevelParams {
+            let f = Self.llvNoiseMin[l] + Self.llvNoiseDelta[l] * g
+            let s2 = Self.llvNoiseVar * f / (1023 * 1023)
+            return LLVLevelParams(sigma2: s2, sigma2uv: s2 * Self.llvNoiseUV, minCur: Self.llvMinCur,
+                                  minCurUV: Self.llvMinCurUV, boost: Self.llvBoost * Self.llvBoostScale[l],
+                                  first: llvFirst ? 1 : 0)
+        }
         guard let cb = metal.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return nil }
-        enc.setTexture(src, index: 0)
-        enc.setTexture(readHist, index: 1)
-        enc.setTexture(writeHist, index: 2)
-        enc.setTexture(dst, index: 3)
-        enc.setBytes(&p, length: MemoryLayout<NightVideoParams>.stride, index: 0)
-        metal.dispatch(enc, "night_video", width: w, height: h)
+        enc.setTexture(src, index: 0); enc.setTexture(llvCur[0], index: 1)
+        metal.dispatch(enc, "llv_to_ycc", width: w, height: h)
+        for l in 1..<3 {
+            enc.setTexture(llvCur[l - 1], index: 0); enc.setTexture(llvCur[l], index: 1)
+            metal.dispatch(enc, "llv_down", width: sizes[l].0, height: sizes[l].1)
+        }
+        var p2 = params(2)
+        enc.setTexture(llvCur[2], index: 0); enc.setTexture(prev[2], index: 1); enc.setTexture(out[2], index: 2)
+        enc.setBytes(&p2, length: MemoryLayout<LLVLevelParams>.stride, index: 0)
+        metal.dispatch(enc, "llv_base", width: sizes[2].0, height: sizes[2].1)
+        for l in stride(from: 1, through: 0, by: -1) {
+            var p = params(l)
+            enc.setTexture(llvCur[l], index: 0); enc.setTexture(llvCur[l + 1], index: 1)
+            enc.setTexture(prev[l], index: 2); enc.setTexture(prev[l + 1], index: 3)
+            enc.setTexture(out[l + 1], index: 4); enc.setTexture(out[l], index: 5)
+            enc.setBytes(&p, length: MemoryLayout<LLVLevelParams>.stride, index: 0)
+            metal.dispatch(enc, "llv_level", width: sizes[l].0, height: sizes[l].1)
+        }
+        var op = LLVOutParams(gain: tuning.nightVideoGain)
+        enc.setTexture(out[0], index: 0); enc.setTexture(dst, index: 1)
+        enc.setBytes(&op, length: MemoryLayout<LLVOutParams>.stride, index: 0)
+        metal.dispatch(enc, "llv_out", width: w, height: h)
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        llvFirst = false
         return outPB
     }
 }

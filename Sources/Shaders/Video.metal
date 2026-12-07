@@ -310,3 +310,97 @@ kernel void pixel_bokeh_gather(texture2d<float, access::sample> src [[texture(0)
     }
     dst.write(float4(enc3(acc / wsum), 1.0f), gid);
 }
+
+// ---------------------------------------------------------------------------
+// Video nocturno de Pixel (LLV, lib_llv_node): pirámide de 3 niveles con filtro
+// temporal tipo Wiener por banda. Defaults de Pixel 10 (FUN_00bcb6c8):
+// noise_var 1024 (escala de 10 bits), noise_factor = min + delta·ganancia
+// (min 0.35/0.15/0.1, delta 0.65/0.35/0.4), noise_factor_uv 0.25,
+// min_current_weight 0.3 (uv 0.2), contrast_boost 1.15 × (1, 0.95, 0.875).
+// ---------------------------------------------------------------------------
+struct LLVLevelParams {
+    float sigma2;      // varianza de ruido de luma de la banda (0..1)
+    float sigma2uv;    // varianza de croma
+    float minCur;      // peso mínimo del cuadro actual (luma)
+    float minCurUV;
+    float boost;       // realce de contraste de la banda
+    uint first;
+};
+
+kernel void llv_to_ycc(texture2d<float, access::read> src [[texture(0)]],
+                       texture2d<float, access::write> dst [[texture(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float3 c = src.read(gid).rgb;
+    float y = dot(c, float3(0.299f, 0.587f, 0.114f));
+    dst.write(float4(y, c.b - y, c.r - y, 1.0f), gid);
+}
+
+kernel void llv_down(texture2d<float, access::sample> src [[texture(0)]],
+                     texture2d<float, access::write> dst [[texture(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float2 inv = 1.0f / float2(src.get_width(), src.get_height());
+    float2 c = (float2(gid) * 2.0f + 1.0f) * inv;
+    // 4 muestras bilineales = filtro 4×4 separable [1 3 3 1].
+    float4 s = src.sample(kLin, c + float2(-0.5f, -0.5f) * inv) + src.sample(kLin, c + float2(0.5f, -0.5f) * inv)
+             + src.sample(kLin, c + float2(-0.5f, 0.5f) * inv) + src.sample(kLin, c + float2(0.5f, 0.5f) * inv);
+    dst.write(s * 0.25f, gid);
+}
+
+static inline float4 llvWiener(float4 cur, float4 prev, constant LLVLevelParams &p) {
+    float4 d = cur - prev;
+    float wy = max(d.x * d.x / (d.x * d.x + p.sigma2), p.minCur);
+    float duv = 0.5f * (d.y * d.y + d.z * d.z);
+    float wuv = max(duv / (duv + p.sigma2uv), p.minCurUV);
+    return float4(mix(prev.x, cur.x, wy), mix(prev.yz, cur.yz, wuv), 1.0f);
+}
+
+// Nivel más grueso: solo filtro temporal.
+kernel void llv_base(texture2d<float, access::read> cur [[texture(0)]],
+                     texture2d<float, access::read> prev [[texture(1)]],
+                     texture2d<float, access::write> out [[texture(2)]],
+                     constant LLVLevelParams &p [[buffer(0)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+    float4 c = cur.read(gid);
+    out.write(p.first != 0 ? c : llvWiener(c, prev.read(gid), p), gid);
+}
+
+// Nivel l: banda = G_l − sube(G_{l+1}); se filtra contra la banda del resultado anterior
+// y se suma al nivel grueso ya filtrado, con el realce de contraste de Pixel.
+kernel void llv_level(texture2d<float, access::read> cur [[texture(0)]],
+                      texture2d<float, access::sample> curCoarse [[texture(1)]],
+                      texture2d<float, access::read> prev [[texture(2)]],
+                      texture2d<float, access::sample> prevCoarse [[texture(3)]],
+                      texture2d<float, access::sample> outCoarse [[texture(4)]],
+                      texture2d<float, access::write> out [[texture(5)]],
+                      constant LLVLevelParams &p [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(out.get_width(), out.get_height());
+    float4 bc = cur.read(gid) - curCoarse.sample(kLin, uv);
+    float4 band = bc;
+    if (p.first == 0) {
+        float4 bp = prev.read(gid) - prevCoarse.sample(kLin, uv);
+        band = llvWiener(bc, bp, p);
+    }
+    float4 o = outCoarse.sample(kLin, uv);
+    out.write(float4(o.xyz + band.xyz * p.boost, 1.0f), gid);
+}
+
+struct LLVOutParams { float gain; };
+
+kernel void llv_out(texture2d<float, access::read> src [[texture(0)]],
+                    texture2d<float, access::write> dst [[texture(1)]],
+                    constant LLVOutParams &p [[buffer(0)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float4 v = src.read(gid);
+    float y = v.x;
+    float3 c = float3(v.z + y, 0.0f, v.y + y);
+    c.g = (y - 0.299f * c.r - 0.114f * c.b) / 0.587f;   // y = 0.299 r + 0.587 g + 0.114 b
+    // Ganancia en lineal y vuelta a la codificación del cuadro.
+    c = enc3(dec3(c) * p.gain);
+    dst.write(float4(c, 1.0f), gid);
+}

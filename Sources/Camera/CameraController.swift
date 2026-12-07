@@ -234,6 +234,7 @@ final class CameraController: NSObject, ObservableObject {
 
     /// Campo visual horizontal del formato activo y zoom del dispositivo (estabilización de Pixel).
     var videoFieldOfView: Double { Double(device?.activeFormat.videoFieldOfView ?? 70) }
+    var currentISO: Float { device?.iso ?? 100 }
     var deviceZoomFactor: Double { Double(device?.videoZoomFactor ?? 1) }
 
     /// Formato 1080p/30 con profundidad y salida de disparidad filtrada (sin huecos).
