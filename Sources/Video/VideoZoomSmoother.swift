@@ -17,7 +17,8 @@ final class VideoZoomSmoother {
     private var filtered = 1.0
     private var speed = 0.0
 
-    private let omega = (200.0).squareRoot()
+    // Rigidez 200 de Pixel → 450: misma curva sin rebote, ~1,5× más rápida (pedido del usuario).
+    private let omega = (450.0).squareRoot()
     /// Fin de la animación: cambio mínimo visible (escala de AndroidX: 1/500) y su velocidad ×62.5.
     private let minChange = 1.0 / 500.0
     private var pos = 1.0, vel = 0.0, target = 1.0

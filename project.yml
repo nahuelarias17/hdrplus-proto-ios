@@ -23,6 +23,7 @@ targets:
       path: Support/Info.plist
       properties:
         CFBundleDisplayName: iCam
+        CADisableMinimumFrameDurationOnPhone: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]

@@ -37,6 +37,8 @@ final class AppModel: ObservableObject {
     @Published var isRecording = false
     @Published var onTripod = false
     @Published var roll: Double = 0
+    /// Configuración abierta: se pausan las actualizaciones continuas del visor.
+    var settingsOpen = false
     @Published var recordSeconds = 0
     @Published var countdown: Int?
     @Published var stitchCount = 0
@@ -163,8 +165,14 @@ final class AppModel: ObservableObject {
             .sink { [weak self] in self?.recordingChanged($0) }.store(in: &subscriptions)
         motion.$onTripod.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.onTripod = $0 }.store(in: &subscriptions)
-        motion.$roll.receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.roll = $0 }.store(in: &subscriptions)
+        // El nivel se publica solo si cambia ≥ 0,5° y no con la configuración abierta:
+        // cada publicación redibuja todas las vistas del modelo (tirones al deslizar).
+        motion.$roll.map { ($0 / 0.00873).rounded() * 0.00873 }.removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] v in
+                guard let self, !self.settingsOpen else { return }
+                self.roll = v
+            }.store(in: &subscriptions)
         motion.threshold = tuning.tripodSpeedRadPerSec
         do {
             var t = tuning
@@ -544,11 +552,12 @@ final class AppModel: ObservableObject {
         zoom = z
         pinchBase = z
         if camera.smoothVideoZoom {
-            // Botones de zoom en video: animación de 700 ms (camera.video_zoom_animation_duration).
+            // Botones de zoom en video: animación corta (Pixel usa 700 ms; se pidió más rápida).
+            // Sin salto de EV por lente: la cámara virtual de Apple ya empareja la exposición
+            // y aplicarlo antes del cambio físico de lente se veía como un parpadeo.
             videoZoom.reset(to: z)
-            camera.rampZoomFactor(z, duration: 0.7)
+            camera.rampZoomFactor(z, duration: 0.4)
             camera.setAudioZoom(z)
-            if isOn(.exp) && xmlLens != lensBefore { exposureBias = autoEV }
             return
         }
         camera.setZoomFactor(z)
@@ -1117,6 +1126,7 @@ struct ContentView: View {
             }
         }
         .onAppear { model.start() }
+        .onChange(of: showSettings) { model.settingsOpen = $0 }
         .sheet(isPresented: $showSettings) {
             SettingsView(model: model)
         }
@@ -1211,7 +1221,7 @@ struct ContentView: View {
     // MARK: - Botones rápidos de LMC
 
     @ViewBuilder private var quickButtons: some View {
-        let list = model.settings.buttons.visible.filter { model.mode.isPhoto || !$0.photoOnly }
+        let list = model.settings.buttons.visible.filter { $0.applies(to: model.mode) }
         if !list.isEmpty && model.mode.pipeline != .stitch {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -1590,16 +1600,9 @@ struct SettingsView: View {
                     Picker("Relación de aspecto", selection: $model.settings.aspect) {
                         ForEach(AppSettings.Aspect.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    Toggle("Guardar también el RAW (DNG)", isOn: $model.settings.saveRAW)
                     Toggle("Guardar ubicación", isOn: $model.settings.saveLocation)
                     Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
-                    Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
                     Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
-                    Toggle("Noche automática en Foto y Retrato", isOn: $model.settings.nightAuto)
-                    Toggle("Macro con teleobjetivo", isOn: $model.settings.macroTele)
-                    Toggle("Macro: desenfocar el fondo", isOn: $model.settings.macroBokeh)
-                    Toggle("Tono real de MGC (pack)", isOn: $model.settings.mgcTone)
-                    Toggle("Look RN8P en Retrato", isOn: $model.settings.rn8pLook)
                     Toggle("Obturador silencioso", isOn: $model.settings.shutterMuted)
                         .disabled(!model.camera.canMuteShutter)
                     if !model.camera.canMuteShutter {
@@ -1632,6 +1635,12 @@ struct SettingsView: View {
                     Text("Aparecen debajo de la barra de arriba. Al elegir una config de LMC se muestran los que esa config tiene activados (pref_show_button_*) y quedan como ella los deja.")
                 }
                 Section("Foto (HDR+)") {
+                    Toggle("Guardar también el RAW (DNG)", isOn: $model.settings.saveRAW)
+                    Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
+                    Toggle("Noche automática en Foto y Retrato", isOn: $model.settings.nightAuto)
+                    Toggle("Tono real de MGC (pack)", isOn: $model.settings.mgcTone)
+                    Toggle("Macro con teleobjetivo", isOn: $model.settings.macroTele)
+                    Toggle("Macro: desenfocar el fondo", isOn: $model.settings.macroBokeh)
                     Stepper("Frames: \(model.tuning.burstCount)", value: $model.tuning.burstCount, in: 2...30)
                     slider("Exposición", $model.tuning.evPhoto, -2...2, "%+.1f EV")
                     qualityPicker("Calidad HEIC", $model.tuning.qualityPhoto)
@@ -1666,6 +1675,7 @@ struct SettingsView: View {
                     slider("Oscurecer cielo", $model.tuning.astroSkyDarken, 0...0.8, "%.2f")
                 }
                 Section("Retrato") {
+                    Toggle("Look RN8P en Retrato", isOn: $model.settings.rn8pLook)
                     Stepper("Frames: \(model.tuning.portraitFrameCount)", value: $model.tuning.portraitFrameCount, in: 2...30)
                     slider("Exposición", $model.tuning.evPortrait, -2...2, "%+.1f EV")
                     qualityPicker("Calidad HEIC", $model.tuning.qualityPortrait)
@@ -1673,39 +1683,6 @@ struct SettingsView: View {
                     slider("Realce de caras", $model.tuning.portraitBrighten, 0...0.6, "%.2f")
                     slider("Caída con la profundidad", $model.tuning.portraitDepthGain, 1...8, "%.1f")
                     slider("Desenfoque mínimo del fondo", $model.tuning.portraitMinBlur, 0...1, "%.2f")
-                }
-                Section {
-                    Picker("Antibanding", selection: $model.tuning.antibanding) {
-                        ForEach(Antibanding.allCases) { a in
-                            Text(a == .auto ? "Automático (\(Antibanding.regionUses60Hz ? "60" : "50") Hz)" : a.rawValue).tag(a)
-                        }
-                    }
-                    slider("Modelo de ruido (escala)", $model.tuning.noiseScale, 0.25...4, "×%.2f")
-                    Toggle("Modelo de ruido manual", isOn: Binding(
-                        get: { model.tuning.manualNoise != nil },
-                        set: { model.tuning.manualNoise = $0 ? (model.tuning.manualNoise ?? ManualNoise()) : nil }))
-                    if model.tuning.manualNoise != nil {
-                        noiseField("a (disparo · ISO)", \.a)
-                        noiseField("b (disparo, fijo)", \.b)
-                        noiseField("c (lectura · ISO²)", \.c)
-                        noiseField("d (lectura, fijo)", \.d)
-                    }
-                    Button("Restablecer procesado", role: .destructive) { model.resetProcessing() }
-                } header: {
-                    Text("Procesado avanzado")
-                } footer: {
-                    Text("Antibanding: ajusta los tiempos de la ráfaga al parpadeo de las luces de la red (50 Hz en Argentina) para que no queden franjas. Modelo de ruido: más escala = más reducción de ruido. Restablecer procesado: vuelve cuadros, exposición, saturación, contraste, nitidez y botones a los de fábrica y vuelve a aplicar la config elegida limpia. El manual usa los mismos valores que LMC (opción 118, en unidades de Android): escribilos o cargá una config que los traiga.")
-                }
-                Section {
-                    Button("Restaurar todo de fábrica", role: .destructive) { confirmReset = true }
-                        .confirmationDialog("¿Restaurar todo de fábrica?", isPresented: $confirmReset, titleVisibility: .visible) {
-                            Button("Restaurar todo", role: .destructive) { model.resetAll() }
-                            Button("Cancelar", role: .cancel) {}
-                        } message: {
-                            Text("Vuelven a fábrica todas las opciones, el procesado, los botones, el video, el audio y la marca de agua, y se deja de usar la config elegida. Las configs, LUTs y el logo importados no se borran.")
-                        }
-                } header: {
-                    Text("Fábrica")
                 }
                 Section("Larga exposición") {
                     VStack(alignment: .leading) {
@@ -1742,7 +1719,6 @@ struct SettingsView: View {
                     Picker("Timelapse", selection: $model.settings.video.timelapseSpeed) {
                         ForEach(TimelapseSpeed.allCases) { Text($0.label).tag($0) }
                     }
-                    slider("Video nocturno: denoise temporal", $model.tuning.nightVideoTemporal, 0...0.95, "%.2f")
                     slider("Video nocturno: ganancia", $model.tuning.nightVideoGain, 1...4, "×%.1f")
                 } header: {
                     Text("Video")
@@ -1762,6 +1738,55 @@ struct SettingsView: View {
                     Text("Audio del video")
                 } footer: {
                     Text("Externo: USB-C, auriculares con micrófono o Bluetooth. Si no hay ninguno conectado se usa el del iPhone. Con un micrófono externo el sonido es el que da ese micrófono.")
+                }
+                Section {
+                    TextField("Prefijo de fotos (vacío = el de iOS)", text: $model.settings.output.photoPrefix)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    TextField("Prefijo de videos (vacío = el de iOS)", text: $model.settings.output.videoPrefix)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    Toggle("Vibrar al disparar", isOn: $model.settings.output.hapticShutter)
+                    Toggle("Vibrar con los botones rápidos", isOn: $model.settings.output.hapticButtons)
+                    Picker("Marca de agua", selection: $model.settings.output.watermark) {
+                        ForEach(WatermarkStyle.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    if model.settings.output.watermark != .none {
+                        TextField("Título (vacío = iCam)", text: $model.settings.output.watermarkTitle)
+                        Toggle("Datos de la toma (ISO, tiempo, cuadros)", isOn: $model.settings.output.watermarkInfo)
+                        Toggle("Logo", isOn: $model.settings.output.watermarkLogo)
+                        Button("Elegir logo (PNG)…") { importTarget = .logo; showImporter = true }
+                        if !logoResult.isEmpty { Text(logoResult).font(.caption).foregroundColor(.secondary) }
+                    }
+                } header: {
+                    Text("Archivos y marca de agua")
+                } footer: {
+                    Text("El nombre queda como prefijo + fecha y hora (por ejemplo AGC_20261206_193512.HEIC). La marca de agua va en las fotos procesadas por iCam.")
+                }
+                Section {
+                    Picker("Antibanding", selection: $model.tuning.antibanding) {
+                        ForEach(Antibanding.allCases) { a in
+                            Text(a == .auto ? "Automático (\(Antibanding.regionUses60Hz ? "60" : "50") Hz)" : a.rawValue).tag(a)
+                        }
+                    }
+                    slider("Modelo de ruido (escala)", $model.tuning.noiseScale, 0.25...4, "×%.2f")
+                    Toggle("Modelo de ruido manual", isOn: Binding(
+                        get: { model.tuning.manualNoise != nil },
+                        set: { model.tuning.manualNoise = $0 ? (model.tuning.manualNoise ?? ManualNoise()) : nil }))
+                    if model.tuning.manualNoise != nil {
+                        noiseField("a (disparo · ISO)", \.a)
+                        noiseField("b (disparo, fijo)", \.b)
+                        noiseField("c (lectura · ISO²)", \.c)
+                        noiseField("d (lectura, fijo)", \.d)
+                    }
+                    Button("Restablecer procesado", role: .destructive) { model.resetProcessing() }
+                } header: {
+                    Text("Procesado avanzado")
+                } footer: {
+                    Text("Antibanding: ajusta los tiempos de la ráfaga al parpadeo de las luces de la red (50 Hz en Argentina) para que no queden franjas. Modelo de ruido: más escala = más reducción de ruido. Restablecer procesado: vuelve cuadros, exposición, saturación, contraste, nitidez y botones a los de fábrica y vuelve a aplicar la config elegida limpia. El manual usa los mismos valores que LMC (opción 118, en unidades de Android): escribilos o cargá una config que los traiga.")
+                }
+                Section("Avanzado") {
+                    slider("Robustez del merge", $model.tuning.mergeRobustness, 0.5...20, "%.1f")
+                    slider("Denoise de croma", $model.tuning.chromaDenoiseMultiplier, 0.5...4, "×%.1f")
+                    slider("Nitidez", $model.tuning.sharpenGlobalScale, 0...1, "×%.2f")
                 }
                 Section {
                     Text(model.packSummary).font(.caption)
@@ -1808,17 +1833,6 @@ struct SettingsView: View {
                     Text("Config XML de GCam")
                 }
                 Section {
-                    Button("Preparar logs para compartir") { logsURL = ShotLog.bundle() }
-                    if let url = logsURL {
-                        ShareLink(item: url) { Label("Compartir logs", systemImage: "square.and.arrow.up") }
-                    }
-                    Button("Borrar logs", role: .destructive) { ShotLog.clear(); logsURL = nil }
-                } header: {
-                    Text("Logs")
-                } footer: {
-                    Text("Cada toma queda anotada: exposición del visor y de la captura, cuadros, ganancia, modo, flash, noche automática y config, más los toques y los errores al guardar. También están en Archivos → iCam → logs.")
-                }
-                Section {
                     TextField("Nombre", text: $exportName)
                     Button("Guardar mi config como XML") {
                         exportURL = model.exportConfig(name: exportName)
@@ -1832,31 +1846,26 @@ struct SettingsView: View {
                     Text("Guarda tus opciones con las claves de LMC y AGC (cuadros, exposición, calidad, antibanding, ruido, botones, archivos, marca de agua) y las propias de iCam. Queda en la lista de configs y la podés compartir o volver a importar.")
                 }
                 Section {
-                    TextField("Prefijo de fotos (vacío = el de iOS)", text: $model.settings.output.photoPrefix)
-                        .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    TextField("Prefijo de videos (vacío = el de iOS)", text: $model.settings.output.videoPrefix)
-                        .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Toggle("Vibrar al disparar", isOn: $model.settings.output.hapticShutter)
-                    Toggle("Vibrar con los botones rápidos", isOn: $model.settings.output.hapticButtons)
-                    Picker("Marca de agua", selection: $model.settings.output.watermark) {
-                        ForEach(WatermarkStyle.allCases) { Text($0.rawValue).tag($0) }
+                    Button("Preparar logs para compartir") { logsURL = ShotLog.bundle() }
+                    if let url = logsURL {
+                        ShareLink(item: url) { Label("Compartir logs", systemImage: "square.and.arrow.up") }
                     }
-                    if model.settings.output.watermark != .none {
-                        TextField("Título (vacío = iCam)", text: $model.settings.output.watermarkTitle)
-                        Toggle("Datos de la toma (ISO, tiempo, cuadros)", isOn: $model.settings.output.watermarkInfo)
-                        Toggle("Logo", isOn: $model.settings.output.watermarkLogo)
-                        Button("Elegir logo (PNG)…") { importTarget = .logo; showImporter = true }
-                        if !logoResult.isEmpty { Text(logoResult).font(.caption).foregroundColor(.secondary) }
-                    }
+                    Button("Borrar logs", role: .destructive) { ShotLog.clear(); logsURL = nil }
                 } header: {
-                    Text("Archivos y marca de agua")
+                    Text("Logs")
                 } footer: {
-                    Text("El nombre queda como prefijo + fecha y hora (por ejemplo AGC_20261206_193512.HEIC). La marca de agua va en las fotos procesadas por iCam.")
+                    Text("Cada toma queda anotada: exposición del visor y de la captura, cuadros, ganancia, modo, flash, noche automática y config, más los toques y los errores al guardar. También están en Archivos → iCam → logs.")
                 }
-                Section("Avanzado") {
-                    slider("Robustez del merge", $model.tuning.mergeRobustness, 0.5...20, "%.1f")
-                    slider("Denoise de croma", $model.tuning.chromaDenoiseMultiplier, 0.5...4, "×%.1f")
-                    slider("Nitidez", $model.tuning.sharpenGlobalScale, 0...1, "×%.2f")
+                Section {
+                    Button("Restaurar todo de fábrica", role: .destructive) { confirmReset = true }
+                        .confirmationDialog("¿Restaurar todo de fábrica?", isPresented: $confirmReset, titleVisibility: .visible) {
+                            Button("Restaurar todo", role: .destructive) { model.resetAll() }
+                            Button("Cancelar", role: .cancel) {}
+                        } message: {
+                            Text("Vuelven a fábrica todas las opciones, el procesado, los botones, el video, el audio y la marca de agua, y se deja de usar la config elegida. Las configs, LUTs y el logo importados no se borran.")
+                        }
+                } header: {
+                    Text("Fábrica")
                 }
             }
             .navigationTitle("Configuración")

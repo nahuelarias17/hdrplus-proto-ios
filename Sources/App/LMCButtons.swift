@@ -94,6 +94,16 @@ enum LMCButton: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    /// Si el botón tiene sentido en este modo: la estabilización solo en video,
+    /// los de procesado de foto solo en foto, el resto en todos.
+    func applies(to mode: CaptureMode) -> Bool {
+        switch self {
+        case .ois: return mode.pipeline == .movie
+        case .af, .expSlide, .exp, .hdrnet: return true
+        default: return mode.isPhoto
+        }
+    }
+
     /// Solo tienen sentido en los modos de foto.
     var photoOnly: Bool {
         switch self {
