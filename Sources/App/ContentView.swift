@@ -1421,6 +1421,7 @@ struct ContentView: View {
                             .chip(highlight: model.astroActive)
                     }
                 }
+                modeChips
                 }
                 }
             }
@@ -1433,6 +1434,119 @@ struct ContentView: View {
         .padding(.horizontal)
         .padding(.top, 8)
     }
+
+    // MARK: - Opciones propias de cada modo (lo que antes estaba solo en Ajustes)
+
+    private static let videoAudioModes: [CaptureMode] = [.video, .slowMotion, .cinematicPan, .nightVideo,
+                                                         .magicZoom, .pixelHDR, .pixelStable, .pixelBokeh]
+
+    @ViewBuilder private var modeChips: some View {
+        let m = model.mode
+        // Fotos: RAW junto con el HEIC.
+        if m.pipeline == .raw && m != .longExposure && model.camera.hasRaw {
+            Button { model.settings.saveRAW.toggle() } label: {
+                Text("RAW").chip(highlight: model.settings.saveRAW)
+            }
+        }
+        if m == .night {
+            if model.astroActive {
+                Menu {
+                    Picker("Duración Astro", selection: $model.tuning.astroDuration) {
+                        ForEach(AstroDuration.allCases) { Text($0.label).tag($0) }
+                    }
+                } label: { Label(model.tuning.astroDuration.label, systemImage: "hourglass").chip() }
+            } else {
+                Menu {
+                    Picker("Cuadros a mano", selection: $model.tuning.nightFrameCount) {
+                        ForEach([6, 9, 12, 15, 20, 30, 45, 60], id: \.self) { Text("\($0) cuadros").tag($0) }
+                    }
+                } label: { Label("\(model.tuning.nightFrameCount)", systemImage: "square.stack.3d.up").chip() }
+            }
+        }
+        if m == .photo || m == .highRes {
+            Menu {
+                Picker("Cuadros", selection: $model.tuning.burstCount) {
+                    ForEach([4, 6, 8, 10, 12, 15, 20, 30], id: \.self) { Text("\($0) cuadros").tag($0) }
+                }
+            } label: { Label("\(model.tuning.burstCount)", systemImage: "square.stack.3d.up").chip() }
+        }
+        if m == .portrait {
+            Button { model.settings.rn8pLook.toggle() } label: {
+                Text("RN8P").chip(highlight: model.settings.rn8pLook)
+            }
+        }
+        if m == .macro {
+            if model.camera.hasTelephoto {
+                Button { model.settings.macroTele.toggle() } label: {
+                    Label(model.settings.macroTele ? "Tele" : "Ultra", systemImage: "camera.macro").chip()
+                }
+            }
+            Button { model.settings.macroBokeh.toggle() } label: {
+                Label("Fondo", systemImage: "camera.aperture").chip(highlight: model.settings.macroBokeh)
+            }
+        }
+        if m == .longExposure {
+            Menu {
+                Picker("Duración", selection: $model.tuning.longExposureSeconds) {
+                    ForEach([1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0], id: \.self) { Text(String(format: "%.1f s", $0)).tag($0) }
+                }
+            } label: { Label(String(format: "%.1f s", model.tuning.longExposureSeconds), systemImage: "timer").chip() }
+        }
+        if m == .pixelHDR {
+            Menu {
+                Picker("Resolución", selection: $model.settings.video.resolution) {
+                    ForEach(VideoResolution.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Picker("FPS", selection: $model.settings.video.fps) {
+                    Text("24 fps").tag(24); Text("30 fps").tag(30)
+                }
+            } label: {
+                Text("\(model.settings.video.resolution.rawValue) · \(min(model.settings.video.fps, 30))").chip()
+            }
+        }
+        if m == .nightVideo {
+            Menu {
+                Picker("Brillo", selection: $model.tuning.nightVideoGain) {
+                    ForEach([Float(1), 1.5, 2, 3, 4], id: \.self) { Text(String(format: "×%.1f", $0)).tag($0) }
+                }
+            } label: { Label(String(format: "×%.1f", model.tuning.nightVideoGain), systemImage: "sun.max").chip() }
+        }
+        if m == .video || m == .cinematicPan {
+            Menu {
+                Picker("Formato", selection: $model.settings.video.aspect) {
+                    ForEach(VideoAspect.allCases) { Text($0.rawValue).tag($0) }
+                }
+            } label: { Text(model.settings.video.aspect.rawValue).chip(highlight: model.settings.video.aspect != .native) }
+        }
+        if [CaptureMode.video, .slowMotion, .cinematicPan, .pixelHDR].contains(m) {
+            Menu {
+                Toggle("HEVC (H.265)", isOn: $model.settings.video.hevc)
+                Picker("Bitrate", selection: $model.settings.video.bitrate) {
+                    ForEach(VideoSettings.bitrateSteps, id: \.self) { Text($0 == 0 ? "Automático" : "\($0) Mbps").tag($0) }
+                }
+            } label: {
+                Text((model.settings.video.hevc ? "HEVC" : "H.264")
+                     + (model.settings.video.bitrate == 0 ? "" : " · \(model.settings.video.bitrate)M")).chip()
+            }
+        }
+        if Self.videoAudioModes.contains(m) {
+            Menu {
+                Picker("Micrófono", selection: $model.settings.video.mic) {
+                    ForEach(MicInput.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Picker("Sonido", selection: $model.settings.video.audioMode) {
+                    ForEach(AudioMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                if #available(iOS 18.0, *) {
+                    Toggle("Reducir ruido de viento", isOn: $model.settings.video.windReduction)
+                }
+            } label: {
+                Image(systemName: model.settings.video.mic == .external ? "mic.badge.plus"
+                      : (model.settings.video.audioMode == .stereo ? "mic.and.signal.meter" : "mic")).chip()
+            }
+        }
+    }
+
 
     // MARK: - Botones rápidos de LMC
 

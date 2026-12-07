@@ -62,6 +62,7 @@ final class CameraController: NSObject, ObservableObject {
     private var dual: AVCaptureDevice?
     private var ultraWide: AVCaptureDevice?
     private var telephoto: AVCaptureDevice?
+    var hasTelephoto: Bool { telephoto != nil }
     private var front: AVCaptureDevice?
     /// Cámara virtual de Apple (triple / doble): en video cambia de lente sin cortar la imagen.
     private var virtualBack: AVCaptureDevice?
