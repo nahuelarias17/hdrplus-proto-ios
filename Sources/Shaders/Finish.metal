@@ -6,6 +6,15 @@ using namespace metal;
 // documentado en gcam-ios/MAPA_PIPELINE.md (secciones 5.10 y 5.11).
 
 constant float3 kLumaF = float3(0.2126f, 0.7152f, 0.0722f);
+
+// Probabilidad de piel (0…1) en sRGB: zona de piel en Cb/Cr (todas las pieles,
+// también con luz cálida), sin negros ni blancos.
+static inline float skinLikelihood(float3 c) {
+    float y = dot(c, kLumaF);
+    float cb = (c.b - y) * 0.564f, cr = (c.r - y) * 0.713f;
+    float d = (cr - 0.095f) * (cr - 0.095f) / (0.065f * 0.065f) + (cb + 0.085f) * (cb + 0.085f) / (0.07f * 0.07f);
+    return exp(-0.5f * d) * smoothstep(0.08f, 0.2f, y) * (1.0f - smoothstep(0.9f, 0.98f, y));
+}
 constexpr sampler kLinear(coord::normalized, filter::linear, address::clamp_to_edge);
 
 static inline int2 clampXY(int2 p, int w, int h) {
@@ -418,13 +427,16 @@ kernel void look(texture2d<half, access::read> src [[texture(0)]],
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     float yb = dot(blur.sample(kLinear, uv).rgb, kLumaF);
     float mid = 4.0f * y * (1.0f - y);
-    float yn = clamp(y + p.clarity * mid * (y - yb), 0.0f, 1.0f);
+    // Piel protegida (como GCam): menos contraste local y sin saturación extra.
+    float sk = skinLikelihood(c);
+    float yn = clamp(y + p.clarity * (1.0f - 0.65f * sk) * mid * (y - yb), 0.0f, 1.0f);
     c += yn - y;
 
     float mx = max(max(c.r, c.g), c.b), mn = min(min(c.r, c.g), c.b);
     float s = mx > 1e-4f ? (mx - mn) / mx : 0.0f;
     float sat = mix(p.satShadows, p.satHighlights, smoothstep(0.2f, 0.8f, yn));
     sat = 1.0f + (sat - 1.0f) * (1.0f - p.vibrance * s);
+    sat = mix(sat, min(sat, 1.0f), 0.85f * sk);
     float y2 = dot(c, kLumaF);
     c = clamp(mix(float3(y2), c, sat), 0.0f, 1.0f);
     dst.write(half4(half3(c), 1.0h), gid);

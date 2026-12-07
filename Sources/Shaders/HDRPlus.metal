@@ -6,6 +6,15 @@ using namespace metal;
 
 constant float3 kLuma = float3(0.2126f, 0.7152f, 0.0722f);
 
+// Probabilidad de piel (0…1) en sRGB: zona de piel en Cb/Cr (todas las pieles,
+// también con luz cálida), sin negros ni blancos.
+static inline float skinLikelihood(float3 c) {
+    float y = dot(c, kLuma);
+    float cb = (c.b - y) * 0.564f, cr = (c.r - y) * 0.713f;
+    float d = (cr - 0.095f) * (cr - 0.095f) / (0.065f * 0.065f) + (cb + 0.085f) * (cb + 0.085f) / (0.07f * 0.07f);
+    return exp(-0.5f * d) * smoothstep(0.08f, 0.2f, y) * (1.0f - smoothstep(0.9f, 0.98f, y));
+}
+
 static inline int2 clampCoord(int2 p, int w, int h) {
     return clamp(p, int2(0), int2(w - 1, h - 1));
 }
@@ -329,7 +338,9 @@ kernel void sharpen(texture2d<half, access::read> src [[texture(0)]],
     }
     blur /= ws;
     float detail = y - blur;
-    float yNew = blur + sharpenCurve(detail, p.strength, p.threshold);
+    // En la piel, nitidez suave: textura sí, pero sin marcar poros y pecas.
+    float strength = mix(p.strength, 1.0f + (p.strength - 1.0f) * 0.35f, skinLikelihood(c));
+    float yNew = blur + sharpenCurve(detail, strength, p.threshold);
     float3 o = clamp(c + (yNew - y), 0.0f, 1.0f);
     dst.write(half4(half3(o), 1.0h), gid);
 }
