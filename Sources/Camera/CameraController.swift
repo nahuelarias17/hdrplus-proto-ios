@@ -693,6 +693,10 @@ final class CameraController: NSObject, ObservableObject {
 
     /// Formato de 10 bits con Apple Log (iPhone 15 Pro+) y espacio de color Apple Log.
     private func applyAppleLog(_ vs: VideoSettings) {
+        guard #available(iOS 17.0, *) else {
+            publishAudio("Apple Log necesita iOS 17 o posterior")
+            return
+        }
         guard let dev = device else { return }
         let logFormats = dev.formats.filter { f in
             f.supportedColorSpaces.contains(.appleLog)
