@@ -127,6 +127,19 @@ final class AppModel: ObservableObject {
 
     /// Noche automática (como la sugerencia de Night Sight de GCam): con poca
     /// luz, Foto y Retrato usan la ráfaga de Noche. No con el flash prendido.
+    /// El visor está oscuro (lo que dispara la noche automática).
+    @Published var darkNow = false
+
+    /// Para el chip: la próxima foto de Foto/Retrato va a salir con la ráfaga de Noche.
+    var nightWillApply: Bool { settings.nightAuto && !useFlashNow && darkNow }
+
+    func toggleNightAuto() {
+        settings.nightAuto.toggle()
+        message = settings.nightAuto
+            ? "Noche automática: con poca luz, Foto y Retrato usan la ráfaga de Noche (más cuadros y más tiempo). No se usa con el flash prendido."
+            : "Noche automática apagada: Foto y Retrato disparan siempre normal"
+    }
+
     var autoNightNow: Bool {
         settings.nightAuto && !useFlashNow && camera.isDark
     }
@@ -171,6 +184,12 @@ final class AppModel: ObservableObject {
             .sink { [weak self] in self?.cameraReady = $0 }.store(in: &subscriptions)
         camera.$isRecording.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.recordingChanged($0) }.store(in: &subscriptions)
+        // Poca luz en el visor (noche automática de Foto y Retrato): se mira dos veces por
+        // segundo y solo se publica cuando cambia, para mostrarlo en el chip de Noche.
+        Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+            .compactMap { [weak self] _ in self.map { $0.camera.isDark } }
+            .removeDuplicates()
+            .sink { [weak self] in self?.darkNow = $0 }.store(in: &subscriptions)
         motion.$onTripod.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.onTripod = $0 }.store(in: &subscriptions)
         // El nivel se publica solo si cambia ≥ 0,5° y no con la configuración abierta:
@@ -1461,6 +1480,14 @@ struct ContentView: View {
                         ForEach([6, 9, 12, 15, 20, 30, 45, 60], id: \.self) { Text("\($0) cuadros").tag($0) }
                     }
                 } label: { Label("\(model.tuning.nightFrameCount)", systemImage: "square.stack.3d.up").chip() }
+            }
+        }
+        if m == .photo || m == .portrait {
+            // Noche automática: "Noche" resaltado = la próxima foto sale con la ráfaga de Noche.
+            Button { model.toggleNightAuto() } label: {
+                Label(!model.settings.nightAuto ? "Noche no" : (model.nightWillApply ? "Noche" : "Noche auto"),
+                      systemImage: model.settings.nightAuto ? "moon.fill" : "moon")
+                    .chip(highlight: model.nightWillApply)
             }
         }
         if m == .photo || m == .highRes {
