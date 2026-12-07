@@ -1038,6 +1038,13 @@ final class CameraController: NSObject, ObservableObject {
                                     clipped: lastClipped)
     }
 
+    /// Plan estimado para mostrar la duración en el obturador (sin tocar el estado del disparo).
+    func estimatePlan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
+        guard let dev = device else { return nil }
+        return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
+                                    astroSeconds: tuning.astroDuration.rawValue, clipped: highlights.clippedFraction)
+    }
+
     var hasRaw: Bool { rawFormat != 0 }
 
     /// Captura `plan.frameCount` frames RAW y entrega cada uno apenas llega

@@ -12,7 +12,15 @@ final class ShotState: @unchecked Sendable {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var busy = false
+    @Published var busy = false {
+        didSet { if !busy { capturePreview = nil; captureLeft = nil } }
+    }
+    /// Astro/Noche: lo fusionado hasta ahora, que se va mostrando mientras captura (como GCam).
+    @Published var capturePreview: UIImage?
+    /// Duración estimada de la toma de Noche/Astro para el obturador (jbq.o → sjq.s(duration)).
+    @Published var shotSeconds: Double?
+    /// Durante la captura: segundos que faltan y avance 0…1 (jbq.p(duration, progreso)).
+    @Published var captureLeft: (seconds: Double, progress: Double)?
     @Published var message = ""
     @Published var lastImage: UIImage?
     @Published var report = ""
@@ -133,6 +141,16 @@ final class AppModel: ObservableObject {
     /// Para el chip: la próxima foto de Foto/Retrato va a salir con la ráfaga de Noche.
     var nightWillApply: Bool { settings.nightAuto && !useFlashNow && darkNow }
 
+    private func updateShotSeconds() {
+        guard !busy, mode == .night || nightWillApply,
+              let plan = camera.estimatePlan(tuning: tuning, kind: shotKind) else {
+            if shotSeconds != nil { shotSeconds = nil }
+            return
+        }
+        let total = (Double(plan.frameCount) * plan.durationSeconds).rounded()
+        if shotSeconds != total { shotSeconds = total }
+    }
+
     func toggleNightAuto() {
         settings.nightAuto.toggle()
         message = settings.nightAuto
@@ -218,6 +236,9 @@ final class AppModel: ObservableObject {
             .compactMap { [weak self] _ in self.map { $0.camera.isDark } }
             .removeDuplicates()
             .sink { [weak self] in self?.darkNow = $0 }.store(in: &subscriptions)
+        // Duración de la toma nocturna para el obturador, una vez por segundo.
+        Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in self?.updateShotSeconds() }.store(in: &subscriptions)
         motion.$onTripod.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.onTripod = $0 }.store(in: &subscriptions)
         // El nivel se publica solo si cambia ≥ 0,5° y no con la configuración abierta:
@@ -905,6 +926,12 @@ final class AppModel: ObservableObject {
                                            output: output) { text in
             Task { @MainActor [weak self] in self?.message = text }
         }
+        if kind == .astro || kind == .night {
+            session.onPreview = { cg in
+                let img = UIImage(cgImage: cg)
+                Task { @MainActor [weak self] in if self?.busy == true { self?.capturePreview = img } }
+            }
+        }
         let total = plan.frameCount
         let perFrame = plan.durationSeconds
         let keepRAW = settings.saveRAW && camera.hasRaw
@@ -922,6 +949,7 @@ final class AppModel: ObservableObject {
             }
             let left = Double(total - n) * perFrame
             Task { @MainActor in
+                self?.captureLeft = (left, Double(n) / Double(max(total, 1)))
                 self?.message = left >= 1
                     ? String(format: "Capturando %d/%d · quedan %.0f s", n, total, left)
                     : "Capturando \(n)/\(total)…"
@@ -1290,6 +1318,14 @@ struct ContentView: View {
             }
             if let flip = model.dollyFlip {
                 DollyPreviewView(sink: model.dollySink, flip: flip, upright: model.dollyUpright)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            if let img = model.capturePreview {
+                // Astro/Noche: lo fusionado hasta ahora va reemplazando al visor.
+                Image(uiImage: img).resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
@@ -1934,24 +1970,41 @@ struct ContentView: View {
                 Image(systemName: model.isRecording ? "checkmark" : model.mode.icon)
                     .foregroundColor(model.isRecording ? .white : .black)
             case .raw:
-                if model.mode == .night {
+                // Como GCam (jbq): en Noche, y en Foto/Retrato con poca luz, el obturador es el de
+                // Noche con la duración de la toma; mientras captura, la cuenta regresiva y el avance.
+                let night = model.mode == .night
+                    || ((model.mode == .photo || model.mode == .portrait) && model.nightWillApply)
+                if let c = model.captureLeft, model.busy {
+                    Circle().fill(Color(white: 0.15)).frame(width: 64, height: 64)
+                    Circle().trim(from: 0, to: c.progress)
+                        .stroke(Color.yellow, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: 78, height: 78)
+                    Text(Self.durationText(c.seconds)).font(.caption.bold().monospacedDigit()).foregroundColor(.yellow)
+                } else if night {
                     Circle().fill(model.busy ? Color.gray : Color(white: 0.15)).frame(width: 64, height: 64)
-                    Image(systemName: model.astroActive ? "sparkles" : "moon.fill").foregroundColor(.yellow).font(.title2)
+                    VStack(spacing: 1) {
+                        Image(systemName: model.mode == .night && model.astroActive ? "sparkles" : "moon.fill")
+                            .foregroundColor(.yellow).font(model.shotSeconds == nil ? .title2 : .body)
+                        if let s = model.shotSeconds, !model.busy {
+                            Text(Self.durationText(s)).font(.caption2.bold().monospacedDigit()).foregroundColor(.yellow)
+                        }
+                    }
                 } else {
-                    // Como GCam: con poca luz, Foto y Retrato pasan solos a Noche y el
-                    // obturador lo muestra con la luna.
-                    let night = (model.mode == .photo || model.mode == .portrait) && model.nightWillApply
-                    Circle().fill(model.busy ? Color.gray : (night ? Color(white: 0.15) : Color.white))
-                        .frame(width: 64, height: 64)
-                    if night {
-                        Image(systemName: "moon.fill").foregroundColor(.yellow).font(.title2)
-                    } else if model.mode != .photo {
+                    Circle().fill(model.busy ? Color.gray : Color.white).frame(width: 64, height: 64)
+                    if model.mode != .photo {
                         Image(systemName: model.mode.icon).foregroundColor(.black.opacity(0.5))
                     }
                 }
             }
-            if model.busy && !model.isRecording { ProgressView().tint(.white) }
+            if model.busy && !model.isRecording && model.captureLeft == nil { ProgressView().tint(.white) }
         }
+    }
+
+    /// "3 s", "45 s", "2:00" (como el contador del obturador de GCam).
+    static func durationText(_ s: Double) -> String {
+        let t = max(Int(s.rounded()), 0)
+        return t >= 60 ? String(format: "%d:%02d", t / 60, t % 60) : "\(t) s"
     }
 }
 

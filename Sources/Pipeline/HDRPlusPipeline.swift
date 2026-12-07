@@ -186,6 +186,11 @@ final class BurstSession {
 
     private var cleansHotPixels: Bool { plan.kind == .night || plan.kind == .astro }
 
+    /// Vista previa de lo fusionado hasta ahora (Astro y Noche), como el visor de GCam que
+    /// se va "revelando" mientras captura. Se llama en la cola de procesado.
+    var onPreview: ((CGImage) -> Void)?
+    private var previewTex: MTLTexture?
+
     init(pipeline: HDRPlusPipeline, tuning: Tuning, plan: ExposurePlan, portraitMode: Bool,
          depth: CIImage?, matte: CIImage?, output: OutputOptions, progress: @escaping (String) -> Void) {
         self.depth = depth
@@ -331,6 +336,39 @@ final class BurstSession {
             cb.commit()
             cb.waitUntilCompleted()
             mergedCount += 1
+            // Astro: cada cuadro; Noche: cada 3 (son cortos).
+            if onPreview != nil, plan.kind == .astro || (plan.kind == .night && mergedCount % 3 == 0) {
+                makePreview()
+            }
+        }
+    }
+
+    /// Acumulador normalizado → ganancia de la toma → sRGB a ~1080 px.
+    private func makePreview() {
+        guard let accum, var mp, let onPreview else { return }
+        let w = Int(mp.width), h = Int(mp.height)
+        if previewTex == nil { previewTex = try? p.metal.makeTexture(.rgba16Float, width: w, height: h) }
+        guard let tex = previewTex, let cb = p.metal.queue.makeCommandBuffer(),
+              let enc = cb.makeComputeCommandEncoder() else { return }
+        enc.setBuffer(accum, offset: 0, index: 0)
+        enc.setTexture(tex, index: 0)
+        enc.setBytes(&mp, length: MemoryLayout<MergeParams>.stride, index: 1)
+        p.metal.dispatch(enc, "merge_normalize", width: w, height: h)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        guard var img = CIImage(mtlTexture: tex, options: [.colorSpace: p.decoder.linearSpace]) else { return }
+        let g = CGFloat(max(plan.restoreGain, 1))
+        img = img.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: g, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: g, w: 0),
+        ])
+        let k = min(1080 / CGFloat(max(w, h)), 1)
+        img = img.transformed(by: CGAffineTransform(scaleX: k, y: k))
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        if let cg = p.decoder.ciContext.createCGImage(img, from: img.extent, format: .RGBA8, colorSpace: srgb) {
+            onPreview(cg)
         }
     }
 
