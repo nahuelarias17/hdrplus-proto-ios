@@ -64,6 +64,17 @@ struct AppSettings: Codable, Equatable {
         get { matchRN8P ?? true }
         set { matchRN8P = newValue }
     }
+    /// Macro: teleobjetivo (fondo desenfocado de verdad) y desenfoque del fondo por software.
+    var macroTeleLens: Bool?
+    var macroBlur: Bool?
+    var macroTele: Bool {
+        get { macroTeleLens ?? true }
+        set { macroTeleLens = newValue }
+    }
+    var macroBokeh: Bool {
+        get { macroBlur ?? true }
+        set { macroBlur = newValue }
+    }
     var nightAuto: Bool {
         get { autoNight ?? true }
         set { autoNight = newValue }

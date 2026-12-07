@@ -117,6 +117,9 @@ final class CameraController: NSObject, ObservableObject {
     private var rawFormat: OSType = 0
     private(set) var proRAW = false
     private(set) var macroCrop: Float = 1
+    /// Macro con teleobjetivo: menos aumento pero fondo mucho más desenfocado.
+    var macroTele = false
+    private(set) var macroUsesTele = false
     private var activeBurst: BurstCaptureDelegate?
     private var recordingDelegate: RecordingDelegate?
     private var singleDelegate: SinglePhotoDelegate?
@@ -359,9 +362,13 @@ final class CameraController: NSObject, ObservableObject {
         session.beginConfiguration()
         detachAll(keepAudio: false)
         macroCrop = 1
+        macroUsesTele = false
         switch m {
         case _ where useFront: use(front)
         case .portrait: use(dual ?? wide)
+        case .macro where macroTele && telephoto != nil:
+            use(telephoto)
+            macroUsesTele = true
         case .macro:
             if let uw = ultraWide, uw.minimumFocusDistance > 0, uw.minimumFocusDistance < (wide?.minimumFocusDistance ?? 1000) {
                 use(uw)

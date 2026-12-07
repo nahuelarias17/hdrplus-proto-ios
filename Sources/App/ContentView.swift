@@ -186,6 +186,7 @@ final class AppModel: ObservableObject {
             Task { @MainActor in self?.tracked(p) }
         }
         if settings.saveLocation { location.start() }
+        camera.macroTele = settings.macroTele
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
         camera.muteShutter = settings.shutterMuted
         PhotoSaver.photoPrefix = settings.output.photoPrefix
@@ -207,6 +208,10 @@ final class AppModel: ObservableObject {
         PhotoSaver.videoPrefix = settings.output.videoPrefix
         if settings.saveLocation != old.saveLocation {
             if settings.saveLocation { location.start() } else { location.stop() }
+        }
+        camera.macroTele = settings.macroTele
+        if settings.macroTele != old.macroTele, mode == .macro {
+            camera.setMode(mode, video: settings.video)
         }
         if settings.useFront != old.useFront {
             camera.setFront(settings.useFront, mode: mode, video: settings.video)
@@ -441,6 +446,7 @@ final class AppModel: ObservableObject {
     var xmlLens: GCamXMLConfig.Lens {
         if settings.useFront { return .front }
         if mode == .highRes { return .mp48 }
+        if mode == .macro && camera.macroUsesTele { return .tele }
         if mode == .macro && camera.macroCrop > 1 { return .wide }
         switch camera.lens(for: zoom, mode: mode) {
         case .ultraWide: return .wide
@@ -678,7 +684,7 @@ final class AppModel: ObservableObject {
         // Recorte al final (después del retrato): profundidad y matte salen de una
         // toma a 1×, con el mismo campo que el RAW.
         output.cropDoneInPipeline = false
-        let session = pipeline.makeSession(plan: plan, portraitMode: mode == .portrait, depth: depth, matte: matte,
+        let session = pipeline.makeSession(plan: plan, portraitMode: mode == .portrait || (mode == .macro && settings.macroBokeh), depth: depth, matte: matte,
                                            output: output) { text in
             Task { @MainActor [weak self] in self?.message = text }
         }
@@ -1536,6 +1542,8 @@ struct SettingsView: View {
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
                     Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
                     Toggle("Noche automática en Foto y Retrato", isOn: $model.settings.nightAuto)
+                    Toggle("Macro con teleobjetivo", isOn: $model.settings.macroTele)
+                    Toggle("Macro: desenfocar el fondo", isOn: $model.settings.macroBokeh)
                     Toggle("Tono real de MGC (pack)", isOn: $model.settings.mgcTone)
                     Toggle("Look RN8P en Retrato", isOn: $model.settings.rn8pLook)
                     Toggle("Obturador silencioso", isOn: $model.settings.shutterMuted)
