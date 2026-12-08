@@ -404,3 +404,115 @@ kernel void llv_out(texture2d<float, access::read> src [[texture(0)]],
     c = enc3(dec3(c) * p.gain);
     dst.write(float4(c, 1.0f), gid);
 }
+
+// ---------------------------------------------------------------------------
+// Modos de Xiaomi (MIUI Camera): Exposición prolongada (AmbilightEngine), Obturador
+// lento, Exposición retardada, Mundo paralelo, Congelar tiempo y Clon. Los algoritmos
+// de Xiaomi son nativos del sistema (libcamera_mialgo_ambilight, FenShenCam); acá van
+// las mismas operaciones por escena sobre los cuadros del visor, en lineal.
+// ---------------------------------------------------------------------------
+struct XMParams {
+    float a;      // peso / paso / ganancia según el kernel
+    float b;
+    uint n;       // cuadros acumulados (1 = el primero)
+    uint mode;    // escena (AmbilightEngine.SCENE_MODE_*) o variante
+};
+
+// Obturador lento: promedio exponencial (estela de movimiento).
+kernel void xm_ema(texture2d<half, access::read> cur [[texture(0)]],
+                   texture2d<float, access::read> prev [[texture(1)]],
+                   texture2d<float, access::write> next [[texture(2)]],
+                   texture2d<half, access::write> outT [[texture(3)]],
+                   constant XMParams &p [[buffer(0)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= cur.get_width() || gid.y >= cur.get_height()) return;
+    float3 c = dec3(float3(cur.read(gid).rgb));
+    float3 v = p.n <= 1 ? c : mix(prev.read(gid).rgb, c, p.a);
+    next.write(float4(v, 1), gid);
+    outT.write(half4(half3(enc3(v)), 1), gid);
+}
+
+// Exposición prolongada / retardada: media, máximo (aclarar) y mediana aproximada
+// (paso hacia el valor nuevo: lo que pasa de largo no la mueve).
+kernel void xm_accum(texture2d<half, access::read> cur [[texture(0)]],
+                     texture2d<float, access::read> meanP [[texture(1)]],
+                     texture2d<float, access::read> maxP [[texture(2)]],
+                     texture2d<float, access::read> medP [[texture(3)]],
+                     texture2d<float, access::write> meanN [[texture(4)]],
+                     texture2d<float, access::write> maxN [[texture(5)]],
+                     texture2d<float, access::write> medN [[texture(6)]],
+                     constant XMParams &p [[buffer(0)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= cur.get_width() || gid.y >= cur.get_height()) return;
+    float3 c = dec3(float3(cur.read(gid).rgb));
+    if (p.n <= 1) {
+        meanN.write(float4(c, 1), gid); maxN.write(float4(c, 1), gid); medN.write(float4(c, 1), gid);
+        return;
+    }
+    float3 m = meanP.read(gid).rgb;
+    meanN.write(float4(m + (c - m) / float(p.n), 1), gid);
+    maxN.write(float4(max(maxP.read(gid).rgb, c), 1), gid);
+    float3 md = medP.read(gid).rgb;
+    medN.write(float4(md + p.a * sign(c - md), 1), gid);
+}
+
+// Resultado por escena: 0 tráfico, 1 agua sedosa, 2 estelas de luz, 3 rastro de
+// estrellas, 4 gente en movimiento, 5 cielo mágico. a = ganancia.
+kernel void xm_ambi_out(texture2d<float, access::read> meanT [[texture(0)]],
+                        texture2d<float, access::read> maxT [[texture(1)]],
+                        texture2d<float, access::read> medT [[texture(2)]],
+                        texture2d<half, access::write> outT [[texture(3)]],
+                        constant XMParams &p [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= outT.get_width() || gid.y >= outT.get_height()) return;
+    float3 mean = meanT.read(gid).rgb, mx = maxT.read(gid).rgb;
+    float3 v;
+    switch (p.mode) {
+        case 0: {   // el fondo promediado y las luces que pasan, enteras
+            float w = smoothstep(0.35f, 0.8f, dot(mx, kLumaV));
+            v = mix(mean, max(mean, mx), w);
+            break;
+        }
+        case 2: case 3: v = max(mean, mx); break;
+        case 4: v = medT.read(gid).rgb; break;
+        case 5: v = mean * p.a; break;
+        default: v = mean; break;
+    }
+    outT.write(half4(half3(enc3(v)), 1), gid);
+}
+
+// Mundo paralelo: la mitad de arriba (o la izquierda) reflejada en la otra.
+kernel void xm_mirror(texture2d<half, access::read> src [[texture(0)]],
+                      texture2d<half, access::write> outT [[texture(1)]],
+                      constant XMParams &p [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    uint2 s = gid;
+    if (p.mode == 0) { if (gid.y >= h / 2) s.y = h - 1 - gid.y; }
+    else { if (gid.x >= w / 2) s.x = w - 1 - gid.x; }
+    outT.write(src.read(s), gid);
+}
+
+// Capa recortada por la silueta: out = mezcla(base, capa, máscara). La máscara de Vision
+// es más chica: se muestrea normalizada.
+kernel void xm_layer(texture2d<half, access::read> base [[texture(0)]],
+                     texture2d<half, access::sample> layer [[texture(1)]],
+                     texture2d<half, access::sample> mask [[texture(2)]],
+                     texture2d<half, access::write> outT [[texture(3)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    uint w = outT.get_width(), h = outT.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    half m = mask.sample(kLin, uv).r;
+    outT.write(mix(base.read(gid), layer.sample(kLin, uv), m), gid);
+}
+
+// Copia escalada (los cuadros que el Clon de video guarda para repetir, a media resolución).
+kernel void xm_scale(texture2d<half, access::sample> src [[texture(0)]],
+                     texture2d<half, access::write> dst [[texture(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    uint w = dst.get_width(), h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    dst.write(src.sample(kLin, (float2(gid) + 0.5f) / float2(w, h)), gid);
+}

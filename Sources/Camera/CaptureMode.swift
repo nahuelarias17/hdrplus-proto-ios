@@ -21,21 +21,38 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     case pixelHDR = "Video HDR Pixel"     // Apple Log → HLG con el tono de Pixel 10
     case pixelStable = "Video estable Pixel" // lib_eis de Pixel 10 (giroscopio + anticipación)
     case pixelBokeh = "Video retrato Pixel"  // real_time_bokeh de Pixel 10
+    // De la cámara de Xiaomi (MIUI Camera, ModeConstant)
+    case ambilight = "Exposición prolongada"  // MODE_AMBILIGHT (AmbilightModule)
+    case slowShutter = "Obturador lento"      // MODE_FILM_SLOWSHUTTER (207)
+    case exposureDelay = "Exposición retardada" // MODE_FILM_EXPOSUREDELAY (208)
+    case parallelWorld = "Mundo paralelo"     // MODE_FILM_PARALLELDREAM (212)
+    case timeFreeze = "Congelar tiempo"       // MODE_FILM_TIME_FREEZE (213, FenShenCam TIMEFREEZE)
+    case clone = "Clon"                       // CloneModule (FenShenCam PHOTO/VIDEO)
+    case superMoon = "Superluna"              // SuperMoonModule
+    case dualVideo = "Video doble"            // dualvideo/DualVideoRecordModule
+    case vlog = "Vlog"                        // VlogViewModel / FilmDream
 
     var id: String { rawValue }
 
     static let carousel: [CaptureMode] = [.night, .portrait, .photo, .video]
     static let more: [CaptureMode] = [.panorama, .photosphere, .slowMotion, .timelapse, .longExposure,
                                       .highRes, .macro, .nightVideo, .cinematicPan, .magicZoom, .pixelHDR,
-                                      .pixelStable, .pixelBokeh]
+                                      .pixelStable, .pixelBokeh, .ambilight, .slowShutter, .exposureDelay,
+                                      .parallelWorld, .timeFreeze, .clone, .superMoon, .dualVideo, .vlog]
+
+    /// Modos de Xiaomi que procesa XiaomiEngine (visor con el efecto en vivo).
+    var isXiaomiEffect: Bool {
+        [.ambilight, .slowShutter, .exposureDelay, .parallelWorld, .timeFreeze, .clone, .vlog].contains(self)
+    }
 
     enum Pipeline { case raw, movie, frames, stitch }
 
     var pipeline: Pipeline {
         switch self {
-        case .night, .portrait, .photo, .longExposure, .highRes, .macro: return .raw
+        case .night, .portrait, .photo, .longExposure, .highRes, .macro, .superMoon: return .raw
         case .video, .slowMotion, .cinematicPan: return .movie
-        case .timelapse, .nightVideo, .magicZoom, .pixelHDR, .pixelStable, .pixelBokeh: return .frames
+        case .timelapse, .nightVideo, .magicZoom, .pixelHDR, .pixelStable, .pixelBokeh, .ambilight, .slowShutter,
+             .exposureDelay, .parallelWorld, .timeFreeze, .clone, .dualVideo, .vlog: return .frames
         case .panorama, .photosphere: return .stitch
         }
     }
@@ -61,6 +78,15 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .pixelHDR: return "sun.max.fill"
         case .pixelStable: return "gyroscope"
         case .pixelBokeh: return "camera.aperture"
+        case .ambilight: return "sparkles"
+        case .slowShutter: return "figure.run"
+        case .exposureDelay: return "car.rear.and.tire.marks"
+        case .parallelWorld: return "rectangle.split.1x2"
+        case .timeFreeze: return "pause.circle"
+        case .clone: return "person.2"
+        case .superMoon: return "moon.circle"
+        case .dualVideo: return "rectangle.inset.topright.filled"
+        case .vlog: return "film.stack"
         }
     }
 
@@ -69,7 +95,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .panorama: return "Girá despacio de izquierda a derecha."
         case .photosphere: return "Apuntá en todas direcciones: se captura sola."
         case .slowMotion: return "Graba a 120/240 fps y guarda el video ralentizado."
-        case .timelapse: return "Acelera la escena ×5 a ×120."
+        case .timelapse: return "Cámara rápida (Xiaomi): ×4 a ×1800, con tope de duración opcional."
         case .longExposure: return "Desenfoca lo que se mueve (agua, autos) con el fondo nítido."
         case .highRes: return "Foto de máxima resolución del sensor."
         case .macro: return "Enfoque cercano con la ultra gran angular."
@@ -79,14 +105,76 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .pixelHDR: return "Video HDR con el tono de Pixel: graba en Apple Log (iPhone 15 Pro o posterior) y lo pasa a HDR con la curva de Pixel 10. El visor se ve plano; el video final no."
         case .pixelStable: return "Estabilización de Pixel 10: usa el giroscopio y mira unos cuadros hacia adelante para que la imagen quede quieta y los paneos salgan suaves. Recorta un poco el borde."
         case .pixelBokeh: return "Fondo desenfocado en video, como el de Pixel 10: usa la profundidad de la cámara (o la silueta de la persona) y sigue el foco con suavidad. Se ve en vivo; arriba elegís la intensidad y ves qué detecta; tocá la pantalla para elegir qué queda nítido."
+        case .ambilight: return "Exposición prolongada de Xiaomi: elegí la escena arriba (gente en movimiento, tráfico, agua sedosa, estelas de luz, cielo mágico o rastro de estrellas). Tocá para empezar y otra vez para terminar; se ve cómo se va formando. Mejor con trípode."
+        case .slowShutter: return "Obturador lento: lo que se mueve deja estela en el video. Filmá algo que cruce toda la pantalla."
+        case .exposureDelay: return "Exposición retardada: timelapse de exposición larga (un cuadro cada 10 s, ×300). Las luces de los autos quedan como estelas. Usá trípode."
+        case .parallelWorld: return "Mundo paralelo: la escena se refleja como en un espejo. Arriba elegís si el reflejo es vertical u horizontal."
+        case .timeFreeze: return "Congelar tiempo: tocá «Congelar» para dejar quieta a la persona en ese momento (hasta 4) mientras el video sigue, o congelá el fondo y que solo se mueva la persona."
+        case .clone: return "Clon: en foto, cada toque del obturador agrega a la persona donde esté (hasta 4) y «Guardar» une todo. En video, la persona aparece repetida con retraso."
+        case .superMoon: return "Superluna: zoom al máximo y exposición para la luna (como la escena Luna de Xiaomi), con ráfaga HDR+. Apoyá el teléfono."
+        case .dualVideo: return "Video doble: graba con la cámara de atrás y la frontal a la vez (la frontal en un recuadro)."
+        case .vlog: return "Vlog: cada toque graba un clip corto; con «Unir» se juntan con fundidos en un solo video."
         default: return ""
         }
     }
 }
 
+/// Escenas de Exposición prolongada de Xiaomi (AmbilightEngine.SCENE_MODE_*), en el orden
+/// de la lista (ComponentConfigAmbilight.getSceneModeByIndex) y con la exposición de
+/// AmbilightModule.updateExposureParameters (tiempo fijo, compensación y fps máximos).
+enum AmbilightScene: Int, CaseIterable, Identifiable, Codable {
+    case crowdMoving = 4, trafficLight = 0, silkyWater = 1, lightTrack = 2, magicStar = 5, starTrack = 3
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .crowdMoving: return "Gente en movimiento"
+        case .trafficLight: return "Tráfico"
+        case .silkyWater: return "Agua sedosa"
+        case .lightTrack: return "Estelas de luz"
+        case .magicStar: return "Cielo mágico"
+        case .starTrack: return "Rastro de estrellas"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .crowdMoving: return "person.3"
+        case .trafficLight: return "car"
+        case .silkyWater: return "water.waves"
+        case .lightTrack: return "scribble"
+        case .magicStar: return "sparkles"
+        case .starTrack: return "moon.stars"
+        }
+    }
+    /// Tiempo de exposición fijo (s) o nil = automático.
+    var exposure: Double? {
+        switch self {
+        case .trafficLight: return 0.05
+        case .lightTrack: return 1.0 / 3.0
+        default: return nil
+        }
+    }
+    /// ISO fijo de Xiaomi (0 = automático).
+    var iso: Float { self == .lightTrack ? 50 : 0 }
+    /// Compensación de exposición (EV).
+    var ev: Float { self == .trafficLight ? -1.5 : 0 }
+    /// fps máximo del rango que pide Xiaomi (lo bajo deja exponer más con poca luz).
+    var fps: Int {
+        switch self {
+        case .trafficLight: return 2
+        case .silkyWater: return 3
+        case .lightTrack: return 4
+        case .starTrack: return 6
+        case .crowdMoving: return 1
+        case .magicStar: return 5
+        }
+    }
+}
+
 /// Velocidad del timelapse (GCam: auto, 5×, 10×, 30×, 120×).
+/// Con las de Cámara rápida de Xiaomi (FastMotionConstant: intervalo en ms = velocidad × 33,3).
 enum TimelapseSpeed: Int, CaseIterable, Identifiable, Codable {
-    case x5 = 5, x10 = 10, x30 = 30, x120 = 120
+    case x4 = 4, x5 = 5, x10 = 10, x15 = 15, x30 = 30, x60 = 60, x90 = 90, x120 = 120, x150 = 150,
+         x300 = 300, x450 = 450, x600 = 600, x900 = 900, x1800 = 1800
     var id: Int { rawValue }
     var label: String { "\(rawValue)×" }
 }
@@ -155,6 +243,18 @@ struct VideoSettings: Equatable, Codable {
     var cinemaBars = true
     /// Retrato de video: intensidad del desenfoque (1 = la de Pixel).
     var bokehStrength: Double = 1
+    /// Cámara rápida: tope de duración en minutos (0 = sin tope; FAST_MOTION_DURATION_*).
+    var timelapseMinutes = 0
+    /// Escena de Exposición prolongada.
+    var ambilightScene: AmbilightScene = .crowdMoving
+    /// Congelar tiempo: congela el fondo (true) o a la persona (false).
+    var freezeBackground = false
+    /// Clon: video (true) o foto (false).
+    var cloneVideo = false
+    /// Mundo paralelo: espejo horizontal (izquierda/derecha) en vez de vertical.
+    var mirrorHorizontal = false
+
+    static let timelapseMinuteSteps = [0, 10, 20, 30, 40, 50, 60, 80, 100, 120, 160, 200, 240]
 
     static let bitrateSteps = [0, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 120]
 }
@@ -177,6 +277,11 @@ extension VideoSettings {
         windReduction = (try? c.decodeIfPresent(Bool.self, forKey: .windReduction)) ?? windReduction
         cinemaBars = (try? c.decodeIfPresent(Bool.self, forKey: .cinemaBars)) ?? cinemaBars
         bokehStrength = (try? c.decodeIfPresent(Double.self, forKey: .bokehStrength)) ?? bokehStrength
+        timelapseMinutes = (try? c.decodeIfPresent(Int.self, forKey: .timelapseMinutes)) ?? timelapseMinutes
+        ambilightScene = (try? c.decodeIfPresent(AmbilightScene.self, forKey: .ambilightScene)) ?? ambilightScene
+        freezeBackground = (try? c.decodeIfPresent(Bool.self, forKey: .freezeBackground)) ?? freezeBackground
+        cloneVideo = (try? c.decodeIfPresent(Bool.self, forKey: .cloneVideo)) ?? cloneVideo
+        mirrorHorizontal = (try? c.decodeIfPresent(Bool.self, forKey: .mirrorHorizontal)) ?? mirrorHorizontal
     }
 }
 

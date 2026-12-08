@@ -79,7 +79,7 @@ final class CameraController: NSObject, ObservableObject {
 
     /// Modos que cambian de lente con el zoom (el resto usa una lente fija).
     func switchesLens(_ m: CaptureMode) -> Bool {
-        !useFront && [.photo, .night, .longExposure, .video].contains(m)
+        !useFront && [.photo, .night, .longExposure, .video, .superMoon].contains(m)
     }
 
     /// Lente para un zoom (en aumentos de la principal).
@@ -672,6 +672,7 @@ final class CameraController: NSObject, ObservableObject {
         }
         session.beginConfiguration()
         let withAudio = m == .nightVideo || m == .magicZoom || m == .pixelHDR || m == .pixelStable || m == .pixelBokeh
+            || [.slowShutter, .parallelWorld, .timeFreeze, .clone, .vlog].contains(m)
         // Apple Log: la sesión no debe elegir sola el espacio de color.
         session.automaticallyConfiguresCaptureDeviceForWideColor = m != .pixelHDR
         detachAll(keepAudio: withAudio)
@@ -897,15 +898,60 @@ final class CameraController: NSObject, ObservableObject {
             if on {
                 if dev.isExposureModeSupported(.locked) { dev.exposureMode = .locked }
                 if dev.isWhiteBalanceModeSupported(.locked) { dev.whiteBalanceMode = .locked }
-                if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
-                if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+                // Xiaomi graba el dolly con el foco fijo (DollyZoomModule.FIXED_AF_DISTANCE): si el foco
+                // se mueve, la imagen cambia de tamaño (focus breathing) y el seguimiento lo toma como
+                // zoom, que era el salto que se veía. Queda donde estaba la persona al empezar.
+                if dev.isFocusModeSupported(.locked) { dev.focusMode = .locked }
             } else {
                 if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
                 if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                     dev.whiteBalanceMode = .continuousAutoWhiteBalance
                 }
-                if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = false }
+                if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
             }
+        }
+    }
+
+    /// Exposición prolongada: la exposición de cada escena de Xiaomi
+    /// (AmbilightModule.updateExposureParameters): tiempo e ISO fijos donde los fija, la
+    /// compensación, y el fps máximo bajo para que con poca luz cada cuadro exponga más.
+    /// nil vuelve a la exposición automática y a 30 fps.
+    func applyAmbilight(_ scene: AmbilightScene?) {
+        sessionQueue.async {
+            guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            defer { dev.unlockForConfiguration() }
+            let f = dev.activeFormat
+            let minFps = f.videoSupportedFrameRateRanges.map { $0.minFrameRate }.min() ?? 30
+            guard let scene else {
+                if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+                dev.setExposureTargetBias(0)
+                dev.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+                return
+            }
+            let fps = max(Double(scene.fps), minFps)
+            dev.activeVideoMaxFrameDuration = CMTime(seconds: 1 / fps, preferredTimescale: 1_000_000)
+            if let secs = scene.exposure {
+                let longest = min(CMTimeGetSeconds(f.maxExposureDuration), 1 / minFps)
+                let dur = min(max(secs, CMTimeGetSeconds(f.minExposureDuration)), longest)
+                // ISO: el de Xiaomi si lo fija; si no, el que mantiene la exposición actual con la compensación.
+                let tet = CMTimeGetSeconds(dev.exposureDuration) * Double(dev.iso) * pow(2, Double(scene.ev))
+                let iso = scene.iso > 0 ? scene.iso : Float(tet / dur)
+                if dur > 1 / 30 { dev.activeVideoMaxFrameDuration = CMTime(seconds: dur, preferredTimescale: 1_000_000) }
+                dev.setExposureModeCustom(duration: CMTime(seconds: dur, preferredTimescale: 1_000_000),
+                                          iso: min(max(iso, f.minISO), f.maxISO), completionHandler: nil)
+            } else {
+                if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+                dev.setExposureTargetBias(max(min(scene.ev, dev.maxExposureTargetBias), dev.minExposureTargetBias))
+            }
+        }
+    }
+
+    /// Video doble usa su propia sesión de dos cámaras: la principal se apaga mientras tanto.
+    func pauseSession(_ paused: Bool, then: (() -> Void)? = nil) {
+        sessionQueue.async {
+            if paused { if self.session.isRunning { self.session.stopRunning() } }
+            else if !self.session.isRunning { self.session.startRunning() }
+            then?()
         }
     }
 

@@ -293,6 +293,7 @@ final class AppModel: ObservableObject {
         }
         if settings.video.stabilization != old.video.stabilization { message = settings.video.stabilization.detail }
         if settings.video.audioMode != old.video.audioMode { message = settings.video.audioMode.detail }
+        if mode.isXiaomiEffect && settings.video != old.video { updateLivePortrait() }
     }
 
     private func modeChanged() {
@@ -301,7 +302,8 @@ final class AppModel: ObservableObject {
         torch = false
         manualFocusOn = false
         if mode.pipeline == .movie || mode == .nightVideo || mode == .magicZoom || mode == .pixelHDR
-            || mode == .pixelStable || mode == .pixelBokeh {
+            || mode == .pixelStable || mode == .pixelBokeh
+            || (mode.isXiaomiEffect && mode != .ambilight && mode != .exposureDelay) {
             let v = settings.video, m = mode
             CameraController.requestMicrophone { [weak self] in
                 Task { @MainActor in self?.camera.setMode(m, video: v) }
@@ -312,6 +314,185 @@ final class AppModel: ObservableObject {
         if !mode.detail.isEmpty { message = mode.detail }
         trackBase = nil
         if isOn(.exp) { exposureBias = autoEV }
+        // Video doble: su propia sesión de dos cámaras.
+        if mode == .dualVideo { startDual() } else { stopDual() }
+        // Superluna (SuperMoonModule): zoom al máximo y la exposición para la luna, que es
+        // mucho más brillante que el cielo (Xiaomi lo hace con la escena AI MOON del ISP).
+        if mode == .superMoon {
+            setZoom(camera.maxZoomFactor)
+            exposureBias = Self.moonBias
+        } else if exposureBias == Self.moonBias {
+            exposureBias = 0
+        }
+    }
+
+    static let moonBias: Float = -2
+
+    // MARK: - Modos de Xiaomi
+
+    @Published var xiaomiOn = false
+    /// Sujetos congelados, clones de la foto o clips del Vlog.
+    @Published var xiaomiCount = 0
+    private(set) var xiaomi: XiaomiEngine?
+    @Published var dualOn = false
+    private var dualVideo: DualVideoController?
+    var dualSink: DollyPreviewSink? { dualVideo?.sink }
+
+    private var xiaomiEffect: XiaomiEngine.Effect {
+        let v = settings.video
+        switch mode {
+        case .ambilight: return .ambilight(v.ambilightScene)
+        case .slowShutter: return .slowShutter
+        case .exposureDelay: return .exposureDelay
+        case .parallelWorld: return .parallelWorld(horizontal: v.mirrorHorizontal)
+        case .timeFreeze: return .timeFreeze(background: v.freezeBackground)
+        case .clone: return v.cloneVideo ? .cloneVideo : .clonePhoto
+        default: return .vlog
+        }
+    }
+
+    private func startXiaomi(_ metal: MetalContext) {
+        let effect = xiaomiEffect
+        if case .ambilight(let s) = effect { camera.applyAmbilight(s) } else { camera.applyAmbilight(nil) }
+        if let x = xiaomi {
+            if x.effect == effect || x.isRecording || x.isCapturing { return }
+            x.clear()
+        }
+        let v = settings.video
+        let x = XiaomiEngine(effect: effect, metal: metal, hevc: v.hevc, bitrate: v.bitrate, stereo: v.audioMode == .stereo)
+        x.onStatus = { [weak self] t in DispatchQueue.main.async { self?.message = t } }
+        x.onCount = { [weak self] c in DispatchQueue.main.async { self?.xiaomiCount = c } }
+        x.onAutoStop = { [weak self, weak x] in
+            guard let self, let x, self.xiaomi === x, x.isRecording else { return }
+            self.toggleFrames()
+        }
+        x.onPhoto = { [weak self] data, img in DispatchQueue.main.async { self?.saveXiaomiPhoto(data, image: img) } }
+        xiaomi = x
+        xiaomiCount = 0
+        xiaomiOn = true
+        camera.portraitPreviewHandler = { x.handle($0) }
+        camera.audioHandler = { x.handleAudio($0) }
+    }
+
+    private func stopXiaomi() {
+        guard let x = xiaomi else { return }
+        if x.isRecording { x.stopRecording { _ in }; camera.setRecordingFlag(false) }
+        camera.audioHandler = nil
+        x.clear()
+        if case .ambilight = x.effect { camera.applyAmbilight(nil) }
+        xiaomi = nil
+        xiaomiOn = false
+        xiaomiCount = 0
+    }
+
+    private func toggleXiaomi(_ x: XiaomiEngine) {
+        let loc = settings.saveLocation ? location.last : nil
+        switch x.effect {
+        case .ambilight:
+            if x.isCapturing {
+                camera.setRecordingFlag(false)
+                message = "Guardando…"
+                x.stopCapture()
+            } else {
+                x.startCapture()
+                camera.setRecordingFlag(true)
+                message = "Capturando: tocá otra vez para terminar"
+            }
+        case .clonePhoto:
+            x.addClone()
+        default:
+            if x.isRecording {
+                camera.setRecordingFlag(false)
+                let isVlog = x.effect == .vlog
+                message = isVlog ? "Clip agregado" : "Guardando…"
+                x.stopRecording { [weak self] url in
+                    guard let url else { return }
+                    Self.saveVideo(url, location: loc, model: self)
+                }
+            } else {
+                x.startRecording()
+                camera.setRecordingFlag(true)
+            }
+        }
+    }
+
+    private func saveXiaomiPhoto(_ data: Data, image: UIImage?) {
+        let loc = settings.saveLocation ? location.last : nil
+        PhotoSaver.saveImage(data, location: loc) { [weak self] r in
+            Task { @MainActor in
+                switch r {
+                case .success:
+                    self?.lastImage = image
+                    self?.message = "Foto guardada en Fotos"
+                case .failure(let e):
+                    self?.message = e.localizedDescription
+                }
+            }
+        }
+    }
+
+    func xiaomiFreeze() { xiaomi?.freeze() }
+    func xiaomiReset() { xiaomi?.resetLayers() }
+    func cloneSave() { xiaomi?.saveClone(); xiaomi?.resetLayers() }
+    func cloneUndo() { xiaomi?.undoClone() }
+
+    /// Vlog: une los clips con fundidos y guarda el video.
+    func joinVlog() {
+        guard let clips = xiaomi?.takeClips(), !clips.isEmpty else { message = "Grabá al menos un clip"; return }
+        xiaomiCount = 0
+        message = "Uniendo \(clips.count) clip\(clips.count == 1 ? "" : "s")…"
+        let loc = settings.saveLocation ? location.last : nil
+        VlogJoiner.join(clips) { [weak self] url in
+            guard let url else {
+                Task { @MainActor in self?.message = "No se pudieron unir los clips" }
+                return
+            }
+            Self.saveVideo(url, location: loc, model: self)
+        }
+    }
+
+    private func startDual() {
+        guard dualVideo == nil else { return }
+        guard DualVideoController.isSupported else {
+            message = "Este iPhone no graba con dos cámaras a la vez"
+            return
+        }
+        let d = DualVideoController(hevc: settings.video.hevc)
+        dualVideo = d
+        dualOn = true
+        let cam = camera
+        CameraController.requestMicrophone { [weak self] in
+            cam.pauseSession(true) {
+                d.start { err in
+                    if let err { Task { @MainActor in self?.message = err } }
+                }
+            }
+        }
+    }
+
+    private func stopDual() {
+        guard let d = dualVideo else { return }
+        dualVideo = nil
+        dualOn = false
+        if d.isRecording { d.stopRecording { _ in } }
+        let cam = camera
+        d.stop { cam.pauseSession(false) }
+    }
+
+    private func toggleDual() {
+        guard let d = dualVideo else { return }
+        if d.isRecording {
+            camera.setRecordingFlag(false)
+            message = "Guardando…"
+            let loc = settings.saveLocation ? location.last : nil
+            d.stopRecording { [weak self] url in
+                guard let url else { return }
+                Self.saveVideo(url, location: loc, model: self)
+            }
+        } else {
+            d.startRecording()
+            camera.setRecordingFlag(true)
+        }
     }
 
     func refreshPack() {
@@ -549,6 +730,7 @@ final class AppModel: ObservableObject {
     }
 
     private func updateLivePortrait() {
+        if !mode.isXiaomiEffect { stopXiaomi() }
         if mode == .pixelBokeh, let metal = pipeline?.metal {
             livePortrait.clear(); livePortraitOn = false
             let live = bokehLive ?? PixelBokehLive(metal: metal)
@@ -564,6 +746,11 @@ final class AppModel: ObservableObject {
             camera.depthHandler = nil
             bokehLive?.clear()
             bokehLiveOn = false; bokehState = nil; bokehManualFocus = false
+        }
+        if mode.isXiaomiEffect, let metal = pipeline?.metal {
+            livePortrait.clear(); livePortraitOn = false
+            startXiaomi(metal)
+            return
         }
         if mode == .portrait {
             let lp = livePortrait
@@ -1092,6 +1279,11 @@ final class AppModel: ObservableObject {
     // MARK: - Timelapse y video nocturno
 
     private func toggleFrames() {
+        if mode == .dualVideo { toggleDual(); return }
+        if mode.isXiaomiEffect {
+            if let x = xiaomi { toggleXiaomi(x) } else { message = "El efecto todavía no está listo" }
+            return
+        }
         if let rec = frameRecorder {
             camera.frameHandler = nil
             camera.audioHandler = nil
@@ -1143,10 +1335,14 @@ final class AppModel: ObservableObject {
             }, onStatus: { text in
                 Task { @MainActor [weak self] in self?.message = text }
             }, onState: { state in
-                // NORMAL_END de Xiaomi: al llegar al zoom máximo la grabación se corta sola.
-                guard state == .normalEnd else { return }
+                // NORMAL_END de Xiaomi: al llegar al zoom máximo (ZOOM_SCALE_STOP_RECORD = 4) la
+                // grabación se corta sola. Si se pierde a la persona con el zoom ya en 2×
+                // (ZOOM_SCALE_FORCE_SAVE) se corta y se guarda lo bueno; antes, sigue buscándola.
+                let lost = state == .badAlgo || state == .moveOutFrame
+                guard state == .normalEnd || lost else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.frameRecorder != nil, self.mode == .magicZoom else { return }
+                    if lost && self.zoom < 2 { return }
                     self.toggleFrames()
                 }
             })
@@ -1195,6 +1391,13 @@ final class AppModel: ObservableObject {
             rec.onOutput = { pb, t in sink.show(pb, at: t) }
         }
         frameRecorder = rec
+        // Cámara rápida de Xiaomi: tope de duración (FAST_MOTION_DURATION, en minutos).
+        if mode == .timelapse, settings.video.timelapseMinutes > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(settings.video.timelapseMinutes) * 60) { [weak self] in
+                guard let self, self.frameRecorder === rec else { return }
+                self.toggleFrames()
+            }
+        }
         camera.frameHandler = { rec.handle($0) }
         camera.audioHandler = { rec.handleAudio($0) }
         camera.setRecordingFlag(true)
@@ -1300,6 +1503,17 @@ struct ContentView: View {
             }
             if model.bokehLiveOn && model.mode == .pixelBokeh, let live = model.bokehLive {
                 DollyPreviewView(sink: live.sink, flip: false, upright: true)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            if model.xiaomiOn && model.mode.isXiaomiEffect, let x = model.xiaomi {
+                // Modos de Xiaomi: el visor muestra el efecto en vivo (como updatePreview de MIUI).
+                DollyPreviewView(sink: x.sink, flip: false, upright: true)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            if model.dualOn && model.mode == .dualVideo, let sink = model.dualSink {
+                DollyPreviewView(sink: sink, flip: false, upright: true)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
@@ -1521,7 +1735,53 @@ struct ContentView: View {
                 Label(model.bokehStateText, systemImage: model.bokehStateIcon)
                     .chip(highlight: model.bokehState == .person || model.bokehState == .depth)
             }
-        case .panorama, .photosphere:
+        case .ambilight:
+            Menu {
+                Picker("Escena", selection: $model.settings.video.ambilightScene) {
+                    ForEach(AmbilightScene.allCases) { Label($0.label, systemImage: $0.icon).tag($0) }
+                }
+            } label: {
+                Label(model.settings.video.ambilightScene.label, systemImage: model.settings.video.ambilightScene.icon).chip()
+            }
+            .disabled(model.isRecording)
+        case .parallelWorld:
+            Button { model.settings.video.mirrorHorizontal.toggle() } label: {
+                Label(model.settings.video.mirrorHorizontal ? "Horizontal" : "Vertical",
+                      systemImage: model.settings.video.mirrorHorizontal ? "rectangle.split.2x1" : "rectangle.split.1x2").chip()
+            }
+            .disabled(model.isRecording)
+        case .timeFreeze:
+            Button { model.xiaomiFreeze() } label: {
+                Label("Congelar", systemImage: "snowflake").chip(highlight: model.xiaomiCount > 0)
+            }
+            Button { model.settings.video.freezeBackground.toggle() } label: {
+                Text(model.settings.video.freezeBackground ? "Fondo" : "Persona").chip()
+            }
+            .disabled(model.isRecording)
+            if model.xiaomiCount > 0 {
+                Button { model.xiaomiReset() } label: { Image(systemName: "arrow.counterclockwise").chip() }
+            }
+        case .clone:
+            Button { model.settings.video.cloneVideo.toggle() } label: {
+                Label(model.settings.video.cloneVideo ? "Video" : "Foto",
+                      systemImage: model.settings.video.cloneVideo ? "video" : "camera").chip()
+            }
+            .disabled(model.isRecording)
+            if !model.settings.video.cloneVideo && model.xiaomiCount > 0 {
+                Button { model.cloneSave() } label: {
+                    Label("Guardar \(model.xiaomiCount)", systemImage: "square.and.arrow.down").chip(highlight: true)
+                }
+                Button { model.cloneUndo() } label: { Image(systemName: "arrow.uturn.backward").chip() }
+            }
+        case .superMoon:
+            lookChip
+            rawChip
+        case .vlog:
+            Button { model.joinVlog() } label: {
+                Label("Unir \(model.xiaomiCount)", systemImage: "film.stack").chip(highlight: model.xiaomiCount > 1)
+            }
+            .disabled(model.isRecording || model.xiaomiCount == 0)
+        case .slowShutter, .exposureDelay, .dualVideo, .panorama, .photosphere:
             EmptyView()
         }
     }
@@ -1529,7 +1789,8 @@ struct ContentView: View {
     // MARK: - Panel "•••": el resto de las opciones del modo
 
     private static let videoAudioModes: [CaptureMode] = [.video, .slowMotion, .cinematicPan, .nightVideo,
-                                                         .magicZoom, .pixelHDR, .pixelStable, .pixelBokeh]
+                                                         .magicZoom, .pixelHDR, .pixelStable, .pixelBokeh,
+                                                         .slowShutter, .parallelWorld, .timeFreeze, .vlog]
 
     private var trayPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1578,6 +1839,17 @@ struct ContentView: View {
         if m == .macro {
             Button { model.settings.macroBokeh.toggle() } label: {
                 Label("Fondo", systemImage: "camera.aperture").chip(highlight: model.settings.macroBokeh)
+            }
+        }
+        if m == .timelapse {
+            // Cámara rápida de Xiaomi: tope de duración (FAST_MOTION_DURATION_*, minutos).
+            Menu {
+                Picker("Duración", selection: $model.settings.video.timelapseMinutes) {
+                    ForEach(VideoSettings.timelapseMinuteSteps, id: \.self) { Text($0 == 0 ? "Sin tope" : "\($0) min").tag($0) }
+                }
+            } label: {
+                Label(model.settings.video.timelapseMinutes == 0 ? "Sin tope" : "\(model.settings.video.timelapseMinutes) min",
+                      systemImage: "hourglass").chip(highlight: model.settings.video.timelapseMinutes > 0)
             }
         }
         if m == .video || m == .cinematicPan {
@@ -1945,10 +2217,12 @@ struct ContentView: View {
             Circle().stroke(Color.white, lineWidth: 4).frame(width: 78, height: 78)
             switch model.mode.pipeline {
             case .movie, .frames:
+                // Exposición prolongada y Clon foto dan una foto: obturador blanco, como en MIUI.
+                let photoLike = model.mode == .ambilight || (model.mode == .clone && !model.settings.video.cloneVideo)
                 if model.isRecording {
                     RoundedRectangle(cornerRadius: 6).fill(Color.red).frame(width: 30, height: 30)
                 } else {
-                    Circle().fill(Color.red).frame(width: 62, height: 62)
+                    Circle().fill(photoLike ? Color.white : Color.red).frame(width: 62, height: 62)
                 }
             case .stitch:
                 Circle().fill(model.isRecording ? Color.red : Color.white).frame(width: 62, height: 62)
