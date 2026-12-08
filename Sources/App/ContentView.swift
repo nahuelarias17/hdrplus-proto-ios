@@ -151,13 +151,6 @@ final class AppModel: ObservableObject {
         if shotSeconds != total { shotSeconds = total }
     }
 
-    func toggleNightAuto() {
-        settings.nightAuto.toggle()
-        message = settings.nightAuto
-            ? "Noche automática: con poca luz, Foto y Retrato usan la ráfaga de Noche (más cuadros y más tiempo). No se usa con el flash prendido."
-            : "Noche automática apagada: Foto y Retrato disparan siempre normal"
-    }
-
     var autoNightNow: Bool {
         settings.nightAuto && !useFlashNow && camera.isDark
     }
@@ -202,15 +195,6 @@ final class AppModel: ObservableObject {
         case .auto: return "bolt.badge.a.fill"
         case .on: return "bolt.fill"
         }
-    }
-
-    func cycleFlash() {
-        switch portraitFlash {
-        case .off: portraitFlash = .auto
-        case .auto: portraitFlash = .on
-        case .on: portraitFlash = .off
-        }
-        message = portraitFlash.rawValue
     }
 
     private var flashing = false
@@ -305,6 +289,8 @@ final class AppModel: ObservableObject {
         } else if settings.video != old.video, mode.pipeline != .raw {
             camera.setMode(mode, video: settings.video)
         }
+        if settings.video.stabilization != old.video.stabilization { message = settings.video.stabilization.detail }
+        if settings.video.audioMode != old.video.audioMode { message = settings.video.audioMode.detail }
     }
 
     private func modeChanged() {
@@ -371,10 +357,8 @@ final class AppModel: ObservableObject {
     // MARK: - Botones rápidos de LMC
 
     private func adoptButtons(from cfg: GCamXMLConfig, settings s: inout AppSettings) {
-        let state = cfg.lmcButtonState
         var b = s.buttons
-        if let v = state.visible { b.visible = LMCButton.allCases.filter { v.contains($0) } }
-        for (btn, on) in state.on {
+        for (btn, on) in cfg.lmcButtonState {
             switch btn {
             case .af: s.manualFocusControl = on
             case .ldr: if on { s.xmlProfile = 2 }
@@ -388,23 +372,17 @@ final class AppModel: ObservableObject {
     func isOn(_ b: LMCButton) -> Bool {
         switch b {
         case .af: return settings.manualFocusControl
-        case .ldr: return xmlConfig?.selectedProfile == 2
-        case .pro: return xmlConfig?.selectedProfile == 3
-        case .frames: return settings.buttons.frames > 0
-        case .ois: return settings.video.stabilization != .off
         default: return settings.buttons.on.contains(b)
         }
     }
 
-    func buttonText(_ b: LMCButton) -> String {
-        switch b {
-        case .frames:
-            let n = settings.buttons.frames
-            return n == 0 ? "Cuadros Auto" : "Cuadros \(n)"
-        case .upscale where isOn(b): return String(format: "Upscale ×%.2g", settings.buttons.upscale)
-        case .exp where isOn(b): return String(format: "EXP %+.1f", autoEV)
-        default: return b.title
-        }
+    /// Interruptor de Configuración: prende o apaga sin pasar por un botón del visor.
+    func setButton(_ b: LMCButton, on: Bool) {
+        guard isOn(b) != on else { return }
+        var bs = settings.buttons
+        if on { bs.on.insert(b) } else { bs.on.remove(b) }
+        settings.buttons = bs
+        applyButtonEffect(b)
     }
 
     func toggle(_ b: LMCButton) {
@@ -414,23 +392,6 @@ final class AppModel: ObservableObject {
         case .af:
             settings.manualFocusControl.toggle()
             if !settings.manualFocusControl { setManualFocus(nil) }
-        case .ldr, .pro:
-            let id = b == .ldr ? 2 : 3
-            guard let cfg = xmlConfig, cfg.styleProfiles.contains(where: { $0.id == id }) else {
-                message = xmlConfig == nil ? "\(b.title): elegí una config XML de LMC en Configuración"
-                    : "\(b.title): la config activa no trae ajustes \(b.title)"
-                return
-            }
-            selectXMLProfile(cfg.selectedProfile == id ? 0 : id)
-        case .frames:
-            let steps = LMCButtons.frameSteps
-            let i = steps.firstIndex(of: bs.frames) ?? 0
-            bs.frames = steps[(i + 1) % steps.count]
-            settings.buttons = bs
-            message = bs.frames == 0 ? "Cuadros: automático" : "Cuadros: \(bs.frames) por toma"
-            return
-        case .ois:
-            settings.video.stabilization = settings.video.stabilization == .off ? .standard : .off
         default:
             if bs.on.contains(b) { bs.on.remove(b) } else { bs.on.insert(b) }
             settings.buttons = bs
@@ -488,7 +449,6 @@ final class AppModel: ObservableObject {
         var s = settings
         var b = s.buttons
         b.on = LMCButtons().on
-        b.frames = 0
         s.buttons = b
         settings = s
         if let name = settings.xmlConfig {
@@ -638,7 +598,7 @@ final class AppModel: ObservableObject {
         let b = UIScreen.main.bounds
         let s = previewScale
         let screen = CGPoint(x: b.midX + (viewPoint.x - b.midX) * s, y: b.midY + (viewPoint.y - b.midY) * s)
-        guard screen.y > (settings.buttons.visible.isEmpty ? 110 : 150), screen.y < b.height - 280 else { return }
+        guard screen.y > 110, screen.y < b.height - 280 else { return }
         focusPoint = screen
         scheduleFocusHide()
         exposureBias = autoEV
@@ -861,9 +821,8 @@ final class AppModel: ObservableObject {
             t.burstCount = t.portraitFrameCount
             t.matchRN8P = settings.rn8pLook
         }
-        // Botones rápidos de LMC.
+        // Interruptores de procesado de LMC.
         let bs = settings.buttons
-        if bs.frames > 0 { t.burstCount = bs.frames; t.nightFrameCount = bs.frames }
         if bs.on.contains(.pat) { xmlConfig?.apply(to: &t, lens: xmlLens) }
         if bs.on.contains(.awb) { t.recomputeWB = true }
         if bs.on.contains(.leica) { t.vignette = max(t.vignette, 0.4) }
@@ -1360,7 +1319,6 @@ struct ContentView: View {
 
             VStack(spacing: 8) {
                 topBar
-                if !model.isRecording { quickButtons }
                 // Lo del medio (deslizadores y panel de ajustes) va superpuesto: si no entra,
                 // tapa el visor en vez de empujar la barra de arriba debajo del reloj.
                 Color.clear
@@ -1551,6 +1509,11 @@ struct ContentView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], alignment: .leading, spacing: 10) {
                 trayChips
             }
+            if model.mode == .video {
+                // Clip de referencia de la estabilización elegida (GCam lo muestra al elegirla).
+                StabilizationPreview(mode: model.settings.video.stabilization)
+                Text(model.settings.video.stabilization.detail).font(.caption2).foregroundColor(.white.opacity(0.7))
+            }
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 18).fill(Color.black.opacity(0.75)))
@@ -1630,6 +1593,7 @@ struct ContentView: View {
         if (m == .magicZoom || m == .pixelHDR || m == .timelapse || m == .pixelBokeh), model.camera.hasTorch {
             torchChip
         }
+        ForEach(LMCButton.trayButtons.filter { $0.applies(to: m) }) { lmcChip($0) }
     }
 
     // MARK: - Piezas compartidas
@@ -1676,14 +1640,6 @@ struct ContentView: View {
         }
     }
 
-    private var portraitFlashChip: some View {
-        Button { model.cycleFlash() } label: {
-            Image(systemName: model.portraitFlash == .off ? "bolt.slash.fill"
-                  : (model.portraitFlash == .auto ? "bolt.badge.a.fill" : "bolt.fill"))
-                .chip(highlight: model.portraitFlash != .off)
-        }
-    }
-
     @ViewBuilder private var nightLengthChip: some View {
         if model.astroActive {
             Menu {
@@ -1714,23 +1670,12 @@ struct ContentView: View {
     }
 
 
-    // MARK: - Botones rápidos de LMC
-
-    @ViewBuilder private var quickButtons: some View {
-        let list = model.settings.buttons.visible.filter { $0.applies(to: model.mode) }
-        if !list.isEmpty && model.mode.pipeline != .stitch {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(list) { b in
-                        Button { model.toggle(b) } label: {
-                            Text(model.buttonText(b)).chip(highlight: model.isOn(b))
-                        }
-                        .disabled(model.busy)
-                    }
-                }
-                .padding(.horizontal)
-            }
+    /// AF, EXP± y seguir sujeto (botones de LMC de uso a mano), en el panel "•••".
+    private func lmcChip(_ b: LMCButton) -> some View {
+        Button { model.toggle(b) } label: {
+            Label(b.title, systemImage: b.symbol).chip(highlight: model.isOn(b))
         }
+        .disabled(model.busy)
     }
 
     // MARK: - Ajustes rápidos de imagen (como el panel de GCam)
@@ -2110,72 +2055,55 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section("General") {
-                    Picker("Cuadrícula", selection: $model.settings.grid) {
-                        ForEach(AppSettings.Grid.allCases) { Text($0.rawValue).tag($0) }
-                    }
+                Section {
                     Toggle("Guía de nivel", isOn: $model.settings.showLevel)
-                    Picker("Temporizador", selection: $model.settings.timer) {
-                        Text("No").tag(0); Text("3 s").tag(3); Text("10 s").tag(10)
-                    }
-                    Picker("Relación de aspecto", selection: $model.settings.aspect) {
-                        ForEach(AppSettings.Aspect.allCases) { Text($0.rawValue).tag($0) }
-                    }
                     Toggle("Guardar ubicación", isOn: $model.settings.saveLocation)
                     Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
-                    Toggle("Control de enfoque manual", isOn: $model.settings.manualFocusControl)
+                    Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
                     Toggle("Obturador silencioso", isOn: $model.settings.shutterMuted)
                         .disabled(!model.camera.canMuteShutter)
                     if !model.camera.canMuteShutter {
                         Text("Este iPhone o su región no permiten silenciar el obturador (hace falta iOS 18; en Japón y Corea es obligatorio).")
                             .font(.caption).foregroundColor(.secondary)
                     }
+                    Toggle("Vibrar al disparar", isOn: $model.settings.output.hapticShutter)
+                    Toggle("Vibrar con los botones del visor", isOn: $model.settings.output.hapticButtons)
+                } header: {
+                    Text("General")
+                } footer: {
+                    Text("Lo de cada modo (flash y noche automática, RAW, cuadros, temporizador, formato, grilla, enfoque manual, video y audio) está en la barra de arriba y en •••.")
                 }
                 Section {
-                    ForEach(LMCButton.allCases) { b in
-                        Toggle(isOn: Binding(
-                            get: { model.settings.buttons.visible.contains(b) },
-                            set: { show in
-                                var bs = model.settings.buttons
-                                bs.visible.removeAll { $0 == b }
-                                if show { bs.visible = LMCButton.allCases.filter { bs.visible.contains($0) || $0 == b } }
-                                model.settings.buttons = bs
-                            })) {
+                    ForEach(LMCButton.settingsToggles) { b in
+                        Toggle(isOn: Binding(get: { model.isOn(b) }, set: { model.setButton(b, on: $0) })) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(b.title)
                                 Text(b.detail).font(.caption).foregroundColor(.secondary)
                             }
                         }
                     }
-                    Picker("Factor de Upscale", selection: $model.settings.buttons.upscale) {
-                        ForEach(LMCButtons.upscaleSteps, id: \.self) { Text(String(format: "×%.2g", $0)).tag($0) }
+                    if model.isOn(.upscale) {
+                        Picker("Factor de Upscale", selection: $model.settings.buttons.upscale) {
+                            ForEach(LMCButtons.upscaleSteps, id: \.self) { Text(String(format: "×%.2g", $0)).tag($0) }
+                        }
                     }
                 } header: {
-                    Text("Botones rápidos (estilo LMC)")
+                    Text("Procesado (estilo LMC)")
                 } footer: {
-                    Text("Aparecen debajo de la barra de arriba. Al elegir una config de LMC se muestran los que esa config tiene activados (pref_show_button_*) y quedan como ella los deja.")
+                    Text("Se prenden y apagan acá. Al elegir una config de LMC quedan como ella los deja. EXP, JAWB y PAT necesitan una config XML elegida; LDR y PRO están en «Perfil» de la config.")
                 }
                 Section("Foto (HDR+)") {
-                    Toggle("Guardar también el RAW (DNG)", isOn: $model.settings.saveRAW)
-                    Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)
-                    Toggle("Noche automática en Foto y Retrato", isOn: $model.settings.nightAuto)
                     Toggle("Tono real de MGC (pack)", isOn: $model.settings.mgcTone)
-                    Toggle("Macro con teleobjetivo", isOn: $model.settings.macroTele)
-                    Toggle("Macro: desenfocar el fondo", isOn: $model.settings.macroBokeh)
-                    Stepper("Frames: \(model.tuning.burstCount)", value: $model.tuning.burstCount, in: 2...30)
                     slider("Exposición", $model.tuning.evPhoto, -2...2, "%+.1f EV")
                     qualityPicker("Calidad HEIC", $model.tuning.qualityPhoto)
                     slider("Subexposición", $model.tuning.underexposureEV, 0...3, "%.1f EV")
                     slider("Intensidad HDR", $model.tuning.hdrStrength, 0...2, "×%.2f")
-                    slider("Saturación", $model.tuning.lookSaturation, 0...2, "×%.2f")
-                    slider("Contraste local", $model.tuning.lookClarity, 0...2, "×%.2f")
                     VStack(alignment: .leading) {
                         Text(String(format: "Exposición máx.: %.0f ms", model.tuning.maxHandheldExposureMs))
                         Slider(value: $model.tuning.maxHandheldExposureMs, in: 10...model.tuning.maxExposureMs)
                     }
                 }
                 Section("Noche y Astro") {
-                    Stepper("Frames a mano: \(model.tuning.nightFrameCount)", value: $model.tuning.nightFrameCount, in: 4...60)
                     Stepper("Frames máx. Astro: \(model.tuning.astroMaxFrames)", value: $model.tuning.astroMaxFrames,
                             in: 30...600, step: 30)
                     slider("Exposición Noche", $model.tuning.evNight, -2...2, "%+.1f EV")
@@ -2185,9 +2113,6 @@ struct SettingsView: View {
                         Text(String(format: "Exposición por frame: %.0f ms", model.tuning.nightHandheldMaxMs))
                         Slider(value: $model.tuning.nightHandheldMaxMs, in: 66...500)
                     }
-                    Picker("Duración Astro", selection: $model.tuning.astroDuration) {
-                        ForEach(AstroDuration.allCases) { Text($0.label).tag($0) }
-                    }
                     VStack(alignment: .leading) {
                         Text(String(format: "Umbral de trípode: %.3f rad/s", model.tuning.tripodSpeedRadPerSec))
                         Slider(value: $model.tuning.tripodSpeedRadPerSec, in: 0.005...0.08)
@@ -2196,77 +2121,16 @@ struct SettingsView: View {
                     slider("Oscurecer cielo", $model.tuning.astroSkyDarken, 0...0.8, "%.2f")
                 }
                 Section("Retrato") {
-                    Toggle("Look RN8P en Retrato", isOn: $model.settings.rn8pLook)
-                    Stepper("Frames: \(model.tuning.portraitFrameCount)", value: $model.tuning.portraitFrameCount, in: 2...30)
                     slider("Exposición", $model.tuning.evPortrait, -2...2, "%+.1f EV")
                     qualityPicker("Calidad HEIC", $model.tuning.qualityPortrait)
-                    slider("Desenfoque", $model.tuning.portraitBlur, 0...0.03, "%.3f")
                     slider("Realce de caras", $model.tuning.portraitBrighten, 0...0.6, "%.2f")
                     slider("Caída con la profundidad", $model.tuning.portraitDepthGain, 1...8, "%.1f")
-                    slider("Desenfoque mínimo del fondo", $model.tuning.portraitMinBlur, 0...1, "%.2f")
-                }
-                Section("Larga exposición") {
-                    VStack(alignment: .leading) {
-                        Text(String(format: "Duración: %.1f s", model.tuning.longExposureSeconds))
-                        Slider(value: $model.tuning.longExposureSeconds, in: 1...5)
-                    }
-                }
-                Section {
-                    Picker("Estabilización", selection: $model.settings.video.stabilization) {
-                        ForEach(VideoStabilization.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    StabilizationPreview(mode: model.settings.video.stabilization)
-                    Text(model.settings.video.stabilization.detail).font(.caption).foregroundColor(.secondary)
-                    Picker("Resolución", selection: $model.settings.video.resolution) {
-                        ForEach(VideoResolution.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    Picker("FPS", selection: $model.settings.video.fps) {
-                        Text("24").tag(24); Text("30").tag(30); Text("60").tag(60)
-                    }
-                    Toggle("HEVC (H.265)", isOn: $model.settings.video.hevc)
-                    Picker("Bitrate", selection: $model.settings.video.bitrate) {
-                        ForEach(VideoSettings.bitrateSteps, id: \.self) { Text($0 == 0 ? "Automático" : "\($0) Mbps").tag($0) }
-                    }
-                    Picker("Formato", selection: $model.settings.video.aspect) {
-                        ForEach(VideoAspect.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    if model.settings.video.aspect != .native {
-                        Text("Se graba en 16:9 y al guardar se recorta al centro.")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                    Picker("Cámara lenta", selection: $model.settings.video.slowMotionFps) {
-                        Text("120 fps (¼)").tag(120); Text("240 fps (⅛)").tag(240)
-                    }
-                    Picker("Timelapse", selection: $model.settings.video.timelapseSpeed) {
-                        ForEach(TimelapseSpeed.allCases) { Text($0.label).tag($0) }
-                    }
-                    slider("Video nocturno: ganancia", $model.tuning.nightVideoGain, 1...4, "×%.1f")
-                } header: {
-                    Text("Video")
-                }
-                Section {
-                    Picker("Micrófono", selection: $model.settings.video.mic) {
-                        ForEach(MicInput.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    Picker("Sonido", selection: $model.settings.video.audioMode) {
-                        ForEach(AudioMode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    Text(model.settings.video.audioMode.detail).font(.caption).foregroundColor(.secondary)
-                    if #available(iOS 18.0, *) {
-                        Toggle("Reducir ruido de viento", isOn: $model.settings.video.windReduction)
-                    }
-                } header: {
-                    Text("Audio del video")
-                } footer: {
-                    Text("Externo: USB-C, auriculares con micrófono o Bluetooth. Si no hay ninguno conectado se usa el del iPhone. Con un micrófono externo el sonido es el que da ese micrófono.")
                 }
                 Section {
                     TextField("Prefijo de fotos (vacío = el de iOS)", text: $model.settings.output.photoPrefix)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
                     TextField("Prefijo de videos (vacío = el de iOS)", text: $model.settings.output.videoPrefix)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Toggle("Vibrar al disparar", isOn: $model.settings.output.hapticShutter)
-                    Toggle("Vibrar con los botones rápidos", isOn: $model.settings.output.hapticButtons)
                     Picker("Marca de agua", selection: $model.settings.output.watermark) {
                         ForEach(WatermarkStyle.allCases) { Text($0.rawValue).tag($0) }
                     }
@@ -2307,7 +2171,6 @@ struct SettingsView: View {
                 Section("Avanzado") {
                     slider("Robustez del merge", $model.tuning.mergeRobustness, 0.5...20, "%.1f")
                     slider("Denoise de croma", $model.tuning.chromaDenoiseMultiplier, 0.5...4, "×%.1f")
-                    slider("Nitidez", $model.tuning.sharpenGlobalScale, 0...1, "×%.2f")
                 }
                 Section {
                     Text(model.packSummary).font(.caption)

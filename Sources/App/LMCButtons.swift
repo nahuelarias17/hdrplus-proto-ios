@@ -1,30 +1,34 @@
 import Foundation
 
-/// Botones rápidos del visor de LMC 8.4 (com/custom/Button*.java y MC/UI/Button).
-/// En LMC cada uno es un interruptor de dos estados que escribe una opción y se
-/// muestra si `pref_show_button_<x>` no es 0. Acá hacen lo mismo con el
-/// equivalente de iOS.
+/// Opciones de los botones rápidos de LMC 8.4 (com/custom/Button*.java y MC/UI/Button).
+/// En LMC cada uno es un interruptor de dos estados que escribe una opción. Acá los de uso
+/// a mano (AF, EXP±, TF) van en el panel "•••" de cada modo y los de procesado son
+/// interruptores de Configuración. Los que ya tienen su control en el modo (cuadros,
+/// estabilización) o en la config (LDR/PRO = perfil) no se repiten.
 enum LMCButton: String, Codable, CaseIterable, Identifiable {
-    case af, expSlide, exp, awb, frames, leica, ldr, pro, jawb, pat, hdrnet, tf, upscale, ois
+    case af, expSlide, exp, awb, leica, ldr, pro, jawb, pat, hdrnet, tf, upscale
 
     var id: String { rawValue }
 
+    /// En el panel "•••" del visor.
+    static let trayButtons: [LMCButton] = [.af, .expSlide, .tf]
+    /// Interruptores de Configuración.
+    static let settingsToggles: [LMCButton] = [.exp, .awb, .leica, .jawb, .pat, .hdrnet, .upscale]
+
     var title: String {
         switch self {
-        case .af: return "AF"
+        case .af: return "Enfoque manual"
         case .expSlide: return "EXP±"
-        case .exp: return "EXP"
+        case .exp: return "EXP de la config"
         case .awb: return "AWB"
-        case .frames: return "Cuadros"
         case .leica: return "Leica"
         case .ldr: return "LDR"
         case .pro: return "PRO"
         case .jawb: return "JAWB"
         case .pat: return "PAT"
-        case .hdrnet: return "HDRnet"
-        case .tf: return "TF"
+        case .hdrnet: return "HDRnet en el visor"
+        case .tf: return "Seguir sujeto"
         case .upscale: return "Upscale"
-        case .ois: return "OIS"
         }
     }
 
@@ -34,7 +38,6 @@ enum LMCButton: String, Codable, CaseIterable, Identifiable {
         case .expSlide: return "Barra de exposición siempre visible, sin tocar la pantalla."
         case .exp: return "Exposición propia de la config para cada modo y lente (retrato, noche, frontal, gran angular, tele)."
         case .awb: return "Recalcula el balance de blancos sobre la foto fusionada en vez de usar el del visor."
-        case .frames: return "Cantidad de cuadros por toma: automático o fija (1 a 28). Tocá para cambiar."
         case .leica: return "Sin corrección de sombreado de la lente: viñeta natural, como el modo Leica."
         case .ldr: return "Usa el juego de ajustes LDR de la config (pensado para poca luz)."
         case .pro: return "Usa el juego de ajustes PRO de la config."
@@ -43,7 +46,6 @@ enum LMCButton: String, Codable, CaseIterable, Identifiable {
         case .hdrnet: return "HDR en vivo en el visor."
         case .tf: return "Seguimiento de foco: el foco y la exposición siguen al sujeto que tocaste."
         case .upscale: return "Agranda la foto final con Lanczos (súper resolución)."
-        case .ois: return "Estabilización del video."
         }
     }
 
@@ -53,7 +55,6 @@ enum LMCButton: String, Codable, CaseIterable, Identifiable {
         case .expSlide: return "sun.max"
         case .exp: return "plusminus"
         case .awb: return "circle.lefthalf.filled"
-        case .frames: return "square.stack.3d.up"
         case .leica: return "camera.aperture"
         case .ldr: return "moon"
         case .pro: return "dial.high"
@@ -62,18 +63,16 @@ enum LMCButton: String, Codable, CaseIterable, Identifiable {
         case .hdrnet: return "circle.righthalf.filled"
         case .tf: return "viewfinder"
         case .upscale: return "arrow.up.left.and.arrow.down.right"
-        case .ois: return "hand.raised"
         }
     }
 
     /// Opción que el botón escribe en LMC (para tomar el estado de la config).
-    var prefKey: String? {
+    var prefKey: String {
         switch self {
         case .af: return "pref_mf_key"
         case .expSlide: return "pref_pro_key"
         case .exp: return "auto_exp_key"
         case .awb: return "pref_awbrec_key"
-        case .frames: return nil
         case .leica: return "pref_shading_mode_key"
         case .ldr: return "pref_enable_ldr_key"
         case .pro: return "pref_enable_pro_key"
@@ -82,47 +81,33 @@ enum LMCButton: String, Codable, CaseIterable, Identifiable {
         case .hdrnet: return "pref_hdrnet_key"
         case .tf: return "pref_track_focus_key"
         case .upscale: return "pref_upscaleon_key"
-        case .ois: return nil
         }
     }
 
-    var showKeys: [String] {
-        switch self {
-        case .frames: return ["pref_show_button_framecount"]
-        case .expSlide: return ["pref_show_button_expslide"]
-        default: return ["pref_show_button_\(rawValue)"]
-        }
-    }
-
-    /// Si el botón tiene sentido en este modo: la estabilización solo en video,
-    /// los de procesado de foto solo en foto, el resto en todos.
+    /// Si tiene sentido en este modo: el seguimiento de sujeto solo en foto.
     func applies(to mode: CaptureMode) -> Bool {
-        switch self {
-        case .ois: return mode.pipeline == .movie
-        case .af, .expSlide, .exp, .hdrnet: return true
-        default: return mode.isPhoto
-        }
-    }
-
-    /// Solo tienen sentido en los modos de foto.
-    var photoOnly: Bool {
-        switch self {
-        case .af, .expSlide, .exp, .hdrnet, .ois: return false
-        default: return true
-        }
+        self == .tf ? mode.isPhoto : true
     }
 }
 
-/// Botones elegidos y su estado. Se guarda con las opciones de la app.
+/// Estado de los interruptores. Se guarda con las opciones de la app.
 struct LMCButtons: Codable, Equatable {
-    /// Los que se muestran en el visor (los de las configs de Hasli por defecto).
-    var visible: [LMCButton] = [.af, .expSlide, .exp, .awb, .frames, .leica]
-    /// Los que están prendidos (AF, EXP±, OIS y LDR/PRO viven en otras opciones).
+    /// Los que están prendidos (AF vive en manualFocusControl; LDR/PRO en el perfil de la config).
     var on: Set<LMCButton> = [.pat, .jawb]
-    /// 0 = automático.
-    var frames = 0
     var upscale: Float = 1.5
 
-    static let frameSteps = [0, 4, 6, 8, 10, 12, 15, 20, 28]
     static let upscaleSteps: [Float] = [1.25, 1.5, 2]
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey { case on, upscale }
+
+    /// Tolera opciones guardadas con botones que ya no existen (cuadros, OIS).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let raw = try? c.decodeIfPresent([String].self, forKey: .on) {
+            on = Set(raw.compactMap(LMCButton.init(rawValue:)))
+        }
+        upscale = (try? c.decodeIfPresent(Float.self, forKey: .upscale)) ?? upscale
+    }
 }

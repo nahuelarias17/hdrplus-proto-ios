@@ -79,12 +79,9 @@ enum ConfigExporter {
 
         // Botones rápidos (como LMC).
         let b = s.buttons
-        for btn in LMCButton.allCases {
-            for k in btn.showKeys { put(k, flag(b.visible.contains(btn))) }
-        }
         put("pref_mf_key", flag(s.manualFocusControl))
         for btn in [LMCButton.expSlide, .exp, .awb, .leica, .jawb, .pat, .hdrnet, .tf, .upscale] {
-            if let k = btn.prefKey { put(k, flag(b.on.contains(btn))) }
+            put(btn.prefKey, flag(b.on.contains(btn)))
         }
 
         // Archivos, vibración y marca de agua (AGC).

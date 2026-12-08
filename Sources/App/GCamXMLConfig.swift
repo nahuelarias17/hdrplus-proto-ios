@@ -156,18 +156,14 @@ struct GCamXMLConfig {
         return number(key).map { min(max($0 / 6, -2), 2) }
     }
 
-    /// Estado y visibilidad de los botones que trae la config (pref_show_button_*
-    /// y la clave que cada botón escribe en LMC). nil = la config no dice nada.
-    var lmcButtonState: (visible: Set<LMCButton>?, on: [LMCButton: Bool]) {
-        var visible = Set<LMCButton>(), anyShow = false
+    /// Estado de los botones que trae la config (la clave que cada botón escribe en LMC).
+    /// pref_show_button_* no se usa: los botones tienen su lugar fijo en el modo o en Configuración.
+    var lmcButtonState: [LMCButton: Bool] {
         var on: [LMCButton: Bool] = [:]
         for b in LMCButton.allCases {
-            for k in b.showKeys {
-                if let v = number(k) { anyShow = true; if v != 0 { visible.insert(b) } }
-            }
-            if let k = b.prefKey, let v = number(k) { on[b] = v != 0 }
+            if let v = number(b.prefKey) { on[b] = v != 0 }
         }
-        return (anyShow ? visible : nil, on)
+        return on
     }
 
     // MARK: - Opciones de la app (pref_*) → AppSettings / Tuning
