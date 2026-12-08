@@ -1077,6 +1077,11 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    /// Corta la ráfaga en curso (Noche/Astro): termina con los cuadros que ya llegaron.
+    func stopBurst() {
+        sessionQueue.async { self.activeBurst?.stop() }
+    }
+
     private func issue(count: Int, plan: ExposurePlan, delegate: BurstCaptureDelegate) {
         sessionQueue.async {
             if plan.kind == .highRes {
@@ -1342,6 +1347,8 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private var countAtRequestStart = 0
     private var maxPerRequest = 1
     private var finished = false
+    /// Cortada por el usuario (obturador o descartar): no se piden más cuadros.
+    private var stopped = false
 
     init(target: Int, plan: ExposurePlan, minISO: Float, keepBayer: Bool = false,
          onFrame: @escaping (CapturedFrame, Int) -> Void,
@@ -1384,7 +1391,7 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         if keepBayer, let pb = photo.pixelBuffer { frame.bayer = BayerFrame.from(pb) }
 
         lock.lock()
-        if count >= target { lock.unlock(); return }
+        if count >= target || stopped { lock.unlock(); return }
         count += 1
         let n = count
         lock.unlock()
@@ -1401,9 +1408,12 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         lock.lock()
         let n = count
         let gotNew = n > countAtRequestStart
+        let wasStopped = stopped
         lock.unlock()
 
-        if n >= target {
+        if wasStopped {
+            finish(n > 0 ? .success(n) : .failure(CameraError.noFrames))
+        } else if n >= target {
             finish(.success(n))
         } else if !gotNew {
             finish(n > 0 ? .success(n) : .failure(CameraError.noFrames))
@@ -1413,6 +1423,12 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     }
 
     func fail(_ error: Error) { finish(.failure(error)) }
+
+    /// Como el obturador de Night Sight durante la captura (ic_cancel_night): no se piden
+    /// más cuadros y la toma termina cuando iOS entrega el pedido en curso.
+    func stop() {
+        lock.lock(); stopped = true; lock.unlock()
+    }
 
     private func finish(_ result: Result<Int, Error>) {
         lock.lock()

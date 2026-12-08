@@ -8,12 +8,14 @@ import UniformTypeIdentifiers
 final class ShotState: @unchecked Sendable {
     var error: Error?
     var firstDNG: Data?
+    /// El usuario la descartó durante la captura.
+    var discarded = false
 }
 
 @MainActor
 final class AppModel: ObservableObject {
     @Published var busy = false {
-        didSet { if !busy { capturePreview = nil; captureLeft = nil } }
+        didSet { if !busy { capturePreview = nil; captureLeft = nil; canStopCapture = false; stoppingCapture = false; currentShot = nil } }
     }
     /// Astro/Noche: lo fusionado hasta ahora, que se va mostrando mientras captura (como GCam).
     @Published var capturePreview: UIImage?
@@ -683,8 +685,25 @@ final class AppModel: ObservableObject {
 
     // MARK: - Disparador
 
+    /// Toma larga (Noche/Astro) en curso: se puede terminar antes o descartar, como en Pixel.
+    @Published var canStopCapture = false
+    @Published var stoppingCapture = false
+    private var currentShot: ShotState?
+
+    /// Obturador durante la captura = terminar con lo capturado (Night Sight); descartar = tirarla.
+    func stopCapture(discard: Bool) {
+        guard busy, canStopCapture, !stoppingCapture else { return }
+        stoppingCapture = true
+        captureLeft = nil
+        currentShot?.discarded = discard
+        message = discard ? "Descartando la toma…" : "Terminando con los cuadros capturados…"
+        ShotLog.write(discard ? "TOMA descartada por el usuario" : "TOMA terminada antes por el usuario")
+        camera.stopBurst()
+    }
+
     func shutter() {
         if settings.output.hapticShutter { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+        if busy && canStopCapture { stopCapture(discard: false); return }
         if isRecording || busy && mode.pipeline == .stitch { trigger(); return }
         guard !busy else { return }
         let delay = mode.pipeline == .raw ? settings.timer : 0
@@ -893,6 +912,8 @@ final class AppModel: ObservableObject {
         }
         let total = plan.frameCount
         let perFrame = plan.durationSeconds
+        currentShot = state
+        canStopCapture = Double(total) * perFrame >= 3
         let keepRAW = settings.saveRAW && camera.hasRaw
         message = kind == .normal ? "Capturando…"
             : String(format: "%@: %d frames de %.2f s · no muevas el teléfono", kind.rawValue, total, perFrame)
@@ -903,7 +924,7 @@ final class AppModel: ObservableObject {
         camera.captureBurst(plan: plan, keepBayer: srZoom, onFrame: { [weak self] frame, n in
             queue.async {
                 if n == 1 && keepRAW { state.firstDNG = frame.dng }
-                guard state.error == nil else { return }
+                guard state.error == nil, !state.discarded else { return }
                 do { try session.add(frame) } catch { state.error = error }
             }
             let left = Double(total - n) * perFrame
@@ -916,6 +937,13 @@ final class AppModel: ObservableObject {
         }, completion: { [weak self] result in
             Task { @MainActor in self?.endFlash() }
             queue.async {
+                if state.discarded {
+                    Task { @MainActor in
+                        self?.message = "Toma descartada"
+                        self?.busy = false
+                    }
+                    return
+                }
                 if case .failure(let e) = result { state.error = e }
                 if let e = state.error {
                     ShotLog.write("ERROR en la captura: \(e.localizedDescription)")
@@ -1872,6 +1900,17 @@ struct ContentView: View {
 
     private var bottomBar: some View {
         HStack {
+            if model.canStopCapture {
+                // Descartar la toma larga (se queda en el lugar de la galería mientras captura).
+                Button { model.stopCapture(discard: true) } label: {
+                    Image(systemName: "trash")
+                        .font(.title3)
+                        .foregroundColor(.white)
+                        .frame(width: 56, height: 56)
+                        .background(Circle().fill(Color.white.opacity(0.15)))
+                }
+                .disabled(model.stoppingCapture)
+            } else {
             Button { PhotoSaver.openGallery() } label: {
                 Group {
                     if let img = model.lastImage {
@@ -1883,9 +1922,10 @@ struct ContentView: View {
                 .frame(width: 56, height: 56)
                 .clipShape(Circle())
             }
+            }
             Spacer()
             Button(action: model.shutter) { shutterIcon }
-                .disabled(!model.cameraReady || (model.busy && !model.isRecording))
+                .disabled(!model.cameraReady || (model.busy && !model.isRecording && !model.canStopCapture))
             Spacer()
             Button { model.flipCamera() } label: {
                 Image(systemName: "arrow.triangle.2.circlepath.camera")
@@ -1925,7 +1965,15 @@ struct ContentView: View {
                         .stroke(Color.yellow, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                         .frame(width: 78, height: 78)
-                    Text(Self.durationText(c.seconds)).font(.caption.bold().monospacedDigit()).foregroundColor(.yellow)
+                    if model.canStopCapture && !model.stoppingCapture {
+                        // Night Sight: X en el obturador para terminar antes (ic_cancel_night_24px).
+                        VStack(spacing: 1) {
+                            Image(systemName: "xmark").font(.body.bold()).foregroundColor(.white)
+                            Text(Self.durationText(c.seconds)).font(.caption2.bold().monospacedDigit()).foregroundColor(.yellow)
+                        }
+                    } else {
+                        Text(Self.durationText(c.seconds)).font(.caption.bold().monospacedDigit()).foregroundColor(.yellow)
+                    }
                 } else if night {
                     Circle().fill(model.busy ? Color.gray : Color(white: 0.15)).frame(width: 64, height: 64)
                     VStack(spacing: 1) {
