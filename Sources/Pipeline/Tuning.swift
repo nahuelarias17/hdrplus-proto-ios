@@ -108,7 +108,7 @@ struct Tuning {
 
     // MARK: - Retrato
     /// GCam frame_count_b_portrait: menos frames que en foto.
-    var portraitFrameCount: Int = 6
+    var portraitFrameCount: Int = 8
     /// Radio máximo del bokeh, como fracción del ancho.
     var portraitBlur: Float = 0.012
     /// Realce de caras (PortraitBrighteningProcessor).
