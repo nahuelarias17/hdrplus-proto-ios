@@ -116,7 +116,7 @@ struct AppSettings: Codable, Equatable {
 struct ProcessingPrefs: Codable, Equatable {
     var framesPhoto = 8
     var framesNight = 15
-    var framesPortrait = 8
+    var framesPortrait = 6
     var astroMaxFrames = 300
     var maxPhotoMs = 33.3
     var maxNightMs = 250.0

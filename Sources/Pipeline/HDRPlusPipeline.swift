@@ -253,9 +253,7 @@ final class BurstSession {
 
         progress("Decodificando base…")
         let tex = try decodeClean(base)
-        // También en Retrato: SR deja la imagen ya ampliada al tamaño final (como el
-        // zoom_crop que se saltea), así que la profundidad y el matte siguen calzando.
-        if output.cropZoom >= SuperRes.minZoom, base.bayer != nil, plan.frameCount >= 2,
+        if output.cropZoom >= SuperRes.minZoom, base.bayer != nil, !portraitMode, plan.frameCount >= 2,
            plan.kind != .astro, plan.kind != .longExposure {
             progress("Preparando zoom por superresolución…")
             let (s, info) = SuperRes.start(metal: p.metal, base: base, reference: tex, decoder: p.decoder,
