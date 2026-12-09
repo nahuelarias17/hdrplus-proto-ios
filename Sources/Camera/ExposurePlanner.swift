@@ -19,6 +19,8 @@ struct ExposurePlan {
     let restoreGain: Float
     /// Frames a capturar.
     let frameCount: Int
+    /// EV que la exposición larga (sombras) quedó por encima del AE del visor.
+    var shadowBoostEV: Float = 0
 
     var durationSeconds: Double { CMTimeGetSeconds(duration) }
 }
@@ -32,7 +34,7 @@ struct ExposurePlan {
 enum ExposurePlanner {
     static func plan(device: AVCaptureDevice, tuning: Tuning, kind: ShotKind,
                      astroSeconds: Int = 120, viewfinder: (duration: Double, iso: Float)? = nil,
-                     clipped: Float = 0) -> ExposurePlan {
+                     clipped: Float = 0, shadowLevel: Float = -1, bias: Float = 0) -> ExposurePlan {
         let format = device.activeFormat
         let minISO = format.minISO
         let maxISO = min(format.maxISO, minISO * tuning.maxOverallGain)
@@ -51,6 +53,7 @@ enum ExposurePlanner {
         // Luces quemadas en el visor (lámparas, ventanas): más subexposición.
         let protect = Double(HighlightMeter.extraEV(clipped))
 
+        var shadowBoost: Float = 0
         let targetTET: Double
         let shortTET: Double
         let maxDur: Double
@@ -58,7 +61,13 @@ enum ExposurePlanner {
         switch kind {
         case .normal:
             let ratio = min(pow(2, Double(tuning.underexposureEV) + protect), Double(tuning.maxHdrRatio))
-            targetTET = autoTET
+            // Exposición larga de HDR+ (la de las sombras): sobre el AE del visor si las
+            // sombras quedan oscuras, sin que larga/corta pase max_hdr_ratio.
+            let room = Float(log2(Double(tuning.maxHdrRatio) / ratio))
+            shadowBoost = min(HighlightMeter.shadowBoostEV(level: shadowLevel, bias: bias,
+                                                           target: tuning.shadowTargetLinear,
+                                                           maxEV: tuning.maxShadowBoostEV), max(room, 0))
+            targetTET = autoTET * pow(2, Double(shadowBoost))
             shortTET = captureTET / ratio
             maxDur = min(tuning.maxHandheldExposureMs / 1000, sensorMax)
             frames = tuning.burstCount
@@ -128,7 +137,8 @@ enum ExposurePlanner {
                             iso: iso,
                             analogGain: iso / minISO,
                             restoreGain: max(restore, 1),
-                            frameCount: frames)
+                            frameCount: frames,
+                            shadowBoostEV: shadowBoost)
     }
 
     /// Calendario de Night Sight a mano de GCam (libgcastartup FUN_034231e8, modo 4; puntos

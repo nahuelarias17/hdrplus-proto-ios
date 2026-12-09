@@ -1070,6 +1070,8 @@ final class CameraController: NSObject, ObservableObject {
     private(set) var lastViewfinder: (duration: Double, iso: Float, frozen: Bool, mode: String) = (0, 0, false, "")
     /// Luces del visor (parte casi blanca) que usó el último plan.
     private(set) var lastClipped: Float = 0
+    /// Sombras del visor (lineal, percentil 25) al disparar.
+    private(set) var lastShadow: Float = -1
     let highlights = HighlightMeter()
 
     func plan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
@@ -1079,16 +1081,18 @@ final class CameraController: NSObject, ObservableObject {
         lastViewfinder = (frozenExposure?.duration ?? CMTimeGetSeconds(dev.exposureDuration),
                           frozenExposure?.iso ?? dev.iso, frozenExposure != nil, modes[dev.exposureMode] ?? "?")
         lastClipped = highlights.clippedFraction
+        lastShadow = highlights.shadowLevel
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
                                     astroSeconds: tuning.astroDuration.rawValue, viewfinder: frozenExposure,
-                                    clipped: lastClipped)
+                                    clipped: lastClipped, shadowLevel: lastShadow, bias: dev.exposureTargetBias)
     }
 
     /// Plan estimado para mostrar la duración en el obturador (sin tocar el estado del disparo).
     func estimatePlan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
         guard let dev = device else { return nil }
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
-                                    astroSeconds: tuning.astroDuration.rawValue, clipped: highlights.clippedFraction)
+                                    astroSeconds: tuning.astroDuration.rawValue, clipped: highlights.clippedFraction,
+                                    shadowLevel: highlights.shadowLevel, bias: dev.exposureTargetBias)
     }
 
     var hasRaw: Bool { rawFormat != 0 }
