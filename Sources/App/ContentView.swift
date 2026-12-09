@@ -1107,7 +1107,7 @@ final class AppModel: ObservableObject {
             : String(format: "%@: %d frames de %.2f s · no muevas el teléfono", kind.rawValue, total, perFrame)
 
         // Zoom por superresolución: se guarda el Bayer crudo de cada cuadro (ver SuperRes).
-        let srZoom = output.cropZoom >= SuperRes.minZoom && mode != .portrait && plan.frameCount >= 2
+        let srZoom = output.cropZoom >= SuperRes.minZoom && plan.frameCount >= 2
             && kind != .astro && kind != .longExposure
         camera.captureBurst(plan: plan, keepBayer: srZoom, onFrame: { [weak self] frame, n in
             queue.async {
