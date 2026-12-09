@@ -8,6 +8,7 @@ final class HighlightMeter {
     private let lock = NSLock()
     private var value: Float = 0
     private var shadow: Float = -1
+    private var median: Int = -1
     private var frame = 0
 
     /// Parte de la imagen casi blanca (0…1) en el último cuadro medido.
@@ -21,6 +22,12 @@ final class HighlightMeter {
     var shadowLevel: Float {
         lock.lock(); defer { lock.unlock() }
         return shadow
+    }
+
+    /// Mediana de la luma del visor (0…255, como se ve en pantalla). −1 sin medir.
+    var previewMedian: Int {
+        lock.lock(); defer { lock.unlock() }
+        return median
     }
 
     /// EV que hay que aclarar la exposición larga (la de las sombras) sobre el AE del
@@ -81,10 +88,14 @@ final class HighlightMeter {
         }
         let f = Float(hot) / Float(nx * ny)
         // Percentil 25 de la luma, decodificado a lineal (curva sRGB).
-        var acc = 0, p25 = 0
-        for (i, n) in hist.enumerated() { acc += n; if acc * 4 >= nx * ny { p25 = i; break } }
+        var acc = 0, p25 = -1, p50 = 0
+        for (i, n) in hist.enumerated() {
+            acc += n
+            if p25 < 0, acc * 4 >= nx * ny { p25 = i }
+            if acc * 2 >= nx * ny { p50 = i; break }
+        }
         let e = Float(p25) / 255
         let lin = e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4)
-        lock.lock(); value = f; shadow = lin; lock.unlock()
+        lock.lock(); value = f; shadow = lin; median = p50; lock.unlock()
     }
 }

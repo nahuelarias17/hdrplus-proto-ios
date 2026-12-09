@@ -1100,6 +1100,8 @@ final class CameraController: NSObject, ObservableObject {
     private(set) var lastClipped: Float = 0
     /// Sombras del visor (lineal, percentil 25) al disparar.
     private(set) var lastShadow: Float = -1
+    /// Mediana de la luma del visor al disparar (0…255).
+    private(set) var lastPreviewMedian: Int = -1
     let highlights = HighlightMeter()
 
     func plan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
@@ -1110,6 +1112,7 @@ final class CameraController: NSObject, ObservableObject {
                           frozenExposure?.iso ?? dev.iso, frozenExposure != nil, modes[dev.exposureMode] ?? "?")
         lastClipped = highlights.clippedFraction
         lastShadow = highlights.shadowLevel
+        lastPreviewMedian = highlights.previewMedian
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
                                     astroSeconds: tuning.astroDuration.rawValue, viewfinder: frozenExposure,
                                     clipped: lastClipped, shadowLevel: lastShadow, bias: dev.exposureTargetBias)
