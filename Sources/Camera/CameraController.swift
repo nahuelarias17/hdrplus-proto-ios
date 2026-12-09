@@ -856,6 +856,13 @@ final class CameraController: NSObject, ObservableObject {
     func focus(at p: CGPoint, lock: Bool = false) {
         sessionQueue.async {
             guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            self.tapLocked = lock
+            if self.areaObserver == nil {
+                self.areaObserver = NotificationCenter.default.addObserver(
+                    forName: .AVCaptureDeviceSubjectAreaDidChange, object: nil, queue: nil) { [weak self] _ in
+                    self?.releaseTap()
+                }
+            }
             if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = p }
             if dev.isFocusModeSupported(.autoFocus) { dev.focusMode = .autoFocus }
             if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = p }
@@ -888,6 +895,27 @@ final class CameraController: NSObject, ObservableObject {
             } else if c.isVideoOrientationSupported {
                 c.videoOrientation = portrait ? .portrait : .landscapeRight
             }
+        }
+    }
+
+    /// Toque corto con enfoque de una vez (.autoFocus) y medición en el punto: si nadie
+    /// lo suelta, el foco queda clavado a esa distancia y la exposición sigue midiendo
+    /// ese punto aunque se mueva la cámara (visor oscuro si se tocó algo claro). Como
+    /// la cámara de iOS y GCam, cuando cambia la escena vuelve a foco y exposición
+    /// continuos en el centro. El toque largo (bloqueo) no se suelta.
+    private var tapLocked = false
+    private var areaObserver: NSObjectProtocol?
+
+    private func releaseTap() {
+        sessionQueue.async {
+            guard !self.tapLocked, let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            let c = CGPoint(x: 0.5, y: 0.5)
+            if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = c }
+            if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+            if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = c }
+            if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+            dev.isSubjectAreaChangeMonitoringEnabled = false
+            dev.unlockForConfiguration()
         }
     }
 

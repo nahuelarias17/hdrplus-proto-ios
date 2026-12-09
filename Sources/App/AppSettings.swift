@@ -130,6 +130,7 @@ struct ProcessingPrefs: Codable, Equatable {
     var antibanding: Antibanding = .auto
     var noiseScale: Float = 1
     var manualNoise: ManualNoise?
+    var shadowBoost: Float = 2
 
     init() {}
 
@@ -150,6 +151,7 @@ struct ProcessingPrefs: Codable, Equatable {
         antibanding = t.antibanding
         noiseScale = t.noiseScale
         manualNoise = t.manualNoise
+        shadowBoost = t.maxShadowBoostEV
     }
 
     func apply(to t: inout Tuning) {
@@ -170,6 +172,7 @@ struct ProcessingPrefs: Codable, Equatable {
         t.antibanding = antibanding
         t.noiseScale = noiseScale
         t.manualNoise = manualNoise
+        t.maxShadowBoostEV = shadowBoost
     }
 }
 
@@ -195,5 +198,6 @@ extension ProcessingPrefs {
         antibanding = get(.antibanding, antibanding)
         noiseScale = get(.noiseScale, noiseScale)
         manualNoise = (try? c.decodeIfPresent(ManualNoise.self, forKey: .manualNoise)) ?? nil
+        shadowBoost = get(.shadowBoost, shadowBoost)
     }
 }
