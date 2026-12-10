@@ -231,7 +231,12 @@ final class BurstSession {
         var px = [Float](repeating: 0, count: w * h * 4)
         context.render(small, toBitmap: &px, rowBytes: w * 16, bounds: CGRect(x: sx, y: sy, width: CGFloat(w), height: CGFloat(h)),
                        format: .RGBAf, colorSpace: nil)
-        let y = (0..<(w * h)).map { i in max(0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2], 0) }
+        var y = [Float](repeating: 0, count: w * h)
+        for i in 0..<(w * h) {
+            let r: Float = px[i * 4], g: Float = px[i * 4 + 1], b: Float = px[i * 4 + 2]
+            let l: Float = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            y[i] = max(l, 0)
+        }
         return (w, h, y)
     }
 
