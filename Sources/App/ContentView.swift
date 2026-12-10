@@ -58,6 +58,17 @@ final class AppModel: ObservableObject {
     @Published var subjectBoxes: [SubjectBox] = []
     private var lastSubjects: [SubjectDetector.Subject] = []
     private var trackedSubject: Int?
+    /// Sujeto seguido perdido: tipo, último punto y hasta cuándo se lo busca
+    /// (MIUI: "re-identificación", lo reconoce si sale del cuadro y vuelve).
+    private var trackedKind: SubjectDetector.Kind?
+    private var lastTrackPoint: CGPoint?
+    private var lastResnap = Date.distantPast
+    private var searchUntil: Date?
+    /// Cámara AI de MIUI: escena actual (con histéresis) y últimas etiquetas de Vision.
+    @Published var aiScene: AIScene?
+    private var sceneCandidate: AIScene?
+    private var sceneVotes = 0
+    private var lastSceneLabels: [(String, Float)] = []
     /// Capa del visor (la da CameraPreview) para pasar coordenadas de dispositivo a pantalla.
     weak var previewLayer: AVCaptureVideoPreviewLayer?
     @Published var exposureBias: Float = 0 {
@@ -268,7 +279,11 @@ final class AppModel: ObservableObject {
         camera.subjects.onRefined = { [weak self] r in
             Task { @MainActor in self?.refinedTap(r) }
         }
-        camera.setSubjectAI(settings.subjectAI)
+        camera.subjects.onScene = { [weak self] l in
+            Task { @MainActor in self?.sceneLabels(l) }
+        }
+        camera.setSubjectAI(settings.subjectAI || settings.sceneAI)
+        camera.setSceneAI(settings.sceneAI)
         if settings.saveLocation { location.start() }
         camera.macroTele = settings.macroTele
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
@@ -299,9 +314,11 @@ final class AppModel: ObservableObject {
         if settings.macroTele != old.macroTele, mode == .macro {
             camera.setMode(mode, video: settings.video)
         }
-        if settings.subjectAI != old.subjectAI {
-            camera.setSubjectAI(settings.subjectAI)
+        if settings.subjectAI != old.subjectAI || settings.sceneAI != old.sceneAI {
+            camera.setSubjectAI(settings.subjectAI || settings.sceneAI)
+            camera.setSceneAI(settings.sceneAI)
             if !settings.subjectAI { clearSubjects() }
+            if !settings.sceneAI { setScene(nil) }
         }
         if settings.useFront != old.useFront {
             clearSubjects()
@@ -318,6 +335,7 @@ final class AppModel: ObservableObject {
     private func modeChanged() {
         message = ""
         clearSubjects()
+        setScene(nil)
         zoom = 1; livePortrait.update(zoom: 1)
         torch = false
         manualFocusOn = false
@@ -635,12 +653,20 @@ final class AppModel: ObservableObject {
 
     private func tracked(_ p: CGPoint?) {
         guard let p, let base = trackBase else {
-            // Sujeto perdido: con la AI, foco y exposición vuelven a automático (cara o centro).
-            if trackBase != nil, settings.subjectAI { camera.releaseTap() }
+            if trackBase != nil, settings.subjectAI {
+                if trackedKind != nil {
+                    // Como MIUI: se lo sigue buscando 5 s; si vuelve a aparecer, se lo retoma.
+                    searchUntil = Date().addingTimeInterval(5)
+                    ShotLog.write("AI: sujeto perdido, buscando")
+                } else {
+                    camera.releaseTap()
+                }
+            }
             trackBase = nil
             trackedSubject = nil
             return
         }
+        lastTrackPoint = p
         camera.follow(p)
         if focusPoint != nil {
             if let s = screenRect(CGRect(origin: p, size: .zero)) {
@@ -666,11 +692,15 @@ final class AppModel: ObservableObject {
     private func clearSubjects() {
         lastSubjects = []
         subjectBoxes = []
+        trackedKind = nil
+        searchUntil = nil
     }
 
     private func subjectsUpdated(_ s: [SubjectDetector.Subject]) {
-        guard settings.subjectAI, mode.pipeline == .raw, !settings.useFront else { clearSubjects(); return }
+        guard mode.pipeline == .raw, !settings.useFront else { clearSubjects(); return }
         lastSubjects = s
+        guard settings.subjectAI else { if !subjectBoxes.isEmpty { subjectBoxes = [] }; return }
+        reidentify(s)
         camera.autoMeter(SubjectDetector.meteringPoint(s))
         guard !settingsOpen else { return }
         if trackedSubject != nil, !s.contains(where: { $0.id == trackedSubject }) { trackedSubject = nil }
@@ -679,6 +709,63 @@ final class AppModel: ObservableObject {
                                                   tracked: sub.id == trackedSubject) }
         }
         if boxes != subjectBoxes { subjectBoxes = boxes }
+    }
+
+    /// Seguimiento de sujeto al estilo MIUI (TrackFocus): el recuadro del tracker se
+    /// vuelve a ajustar a la detección del mismo tipo cada ~1 s (no se corre del
+    /// sujeto) y, si se perdió, se retoma cuando aparece otra vez en los 5 s siguientes.
+    private func reidentify(_ s: [SubjectDetector.Subject]) {
+        guard let kind = trackedKind else { return }
+        let same = s.filter { $0.kind == kind }
+        func nearest(to p: CGPoint) -> SubjectDetector.Subject? {
+            same.min { hypot($0.rect.midX - p.x, $0.rect.midY - p.y) < hypot($1.rect.midX - p.x, $1.rect.midY - p.y) }
+        }
+        if let until = searchUntil {
+            if Date() > until {
+                searchUntil = nil
+                trackedKind = nil
+                camera.releaseTap()
+                ShotLog.write("AI: sujeto no volvió, foco automático")
+                return
+            }
+            guard let hit = nearest(to: lastTrackPoint ?? CGPoint(x: 0.5, y: 0.5)) else { return }
+            searchUntil = nil
+            trackedSubject = hit.id
+            trackBase = (CGPoint(x: hit.rect.midX, y: hit.rect.midY), focusPoint ?? .zero)
+            camera.tracker.start(deviceRect: hit.rect)
+            ShotLog.write("AI: \(kind.rawValue) re-identificado")
+            return
+        }
+        guard trackBase != nil, let p = lastTrackPoint, Date().timeIntervalSince(lastResnap) > 1,
+              let hit = nearest(to: p), hypot(hit.rect.midX - p.x, hit.rect.midY - p.y) < 0.12 else { return }
+        lastResnap = Date()
+        trackedSubject = hit.id
+        camera.tracker.start(deviceRect: hit.rect)
+    }
+
+    /// Escena de la Cámara AI: prioridad como el ASD de MIUI (mascota, persona,
+    /// noche, contraluz y después lo que diga el clasificador). Cambia recién
+    /// cuando la misma escena sale 2 veces seguidas (sin parpadeo del ícono).
+    private func sceneLabels(_ labels: [(String, Float)]) {
+        guard settings.sceneAI, mode == .photo, !settings.useFront else { setScene(nil); return }
+        lastSceneLabels = labels
+        func area(_ k: [SubjectDetector.Kind]) -> CGFloat {
+            lastSubjects.filter { k.contains($0.kind) }.map { $0.rect.width * $0.rect.height }.max() ?? 0
+        }
+        var c: AIScene?
+        if area([.dog]) > 0.04 { c = .dog }
+        else if area([.cat]) > 0.04 { c = .cat }
+        else if area([.face]) > 0.01 { c = .human }
+        else if camera.isDark { c = .night }
+        else if camera.highlights.clippedFraction > 0.03 { c = .backlight }
+        else { c = AIScene.classify(labels) }
+        if c == sceneCandidate { sceneVotes += 1 } else { sceneCandidate = c; sceneVotes = 1 }
+        if sceneVotes >= 2, c != aiScene { setScene(c) }
+    }
+
+    private func setScene(_ s: AIScene?) {
+        if s == nil { sceneCandidate = nil; sceneVotes = 0 }
+        if aiScene != s { aiScene = s }
     }
 
     /// Objeto tocado recortado por saliencia: el seguimiento pasa a su recuadro.
@@ -694,6 +781,33 @@ final class AppModel: ObservableObject {
         let kinds = lastSubjects.map(\.kind.rawValue)
         let followed = trackBase != nil ? (trackedSubject != nil ? ", siguiendo sujeto" : ", siguiendo toque") : ""
         return " · AI " + (kinds.isEmpty ? "sin sujetos" : kinds.joined(separator: "+")) + followed
+    }
+
+    /// Cámara AI en la toma: filtro y nitidez de la escena (solo Foto, como MIUI).
+    /// Devuelve el texto para el log.
+    private func applyScene(to t: inout Tuning) -> String {
+        guard settings.sceneAI else { return "" }
+        let top = lastSceneLabels.prefix(3).map { String(format: "%@ %.2f", $0.0, $0.1) }.joined(separator: ", ")
+        guard let s = aiScene else { return " · escena — [\(top)]" }
+        var note = " · escena \(s.name)"
+        if mode == .photo {
+            if let lut = s.lut {
+                if t.lutName != nil {
+                    note += " (sin filtro: la config tiene LUT)"
+                } else if LUTCache.shared.filter(named: lut) != nil {
+                    t.lutName = lut
+                    t.lutIntensity = 1
+                    note += " (filtro \(lut))"
+                } else {
+                    note += " (falta \(lut) en Documents/luts)"
+                }
+            }
+            if s.sharpenBoost {
+                t.sharpenGlobalScale *= 1.25
+                note += " (nitidez +1)"
+            }
+        }
+        return note + " [\(top)]"
     }
 
     /// Guarda la config propia como XML (queda en la lista) y la devuelve para compartir.
@@ -883,9 +997,13 @@ final class AppModel: ObservableObject {
             ? lastSubjects.filter { $0.rect.insetBy(dx: -0.02, dy: -0.02).contains(devicePoint) }
                 .min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }
             : nil
+        trackedKind = nil
+        searchUntil = nil
         if let hit {
             trackBase = (devicePoint, screen)
             trackedSubject = hit.id
+            trackedKind = hit.kind
+            lastTrackPoint = devicePoint
             camera.tracker.start(deviceRect: hit.rect)
             message = "Siguiendo: \(hit.kind.rawValue.lowercased())"
             ShotLog.write("AI: siguiendo \(hit.kind.rawValue)")
@@ -1132,6 +1250,7 @@ final class AppModel: ObservableObject {
         case mode == .portrait: t.shotEV = t.evPortrait; t.heicQuality = t.qualityPortrait
         default: t.shotEV = t.evPhoto; t.heicQuality = t.qualityPhoto
         }
+        let sceneNote = applyScene(to: &t)
         guard let plan = camera.plan(tuning: t, kind: kind) else {
             message = CameraError.notReady.localizedDescription
             ShotLog.write("TOMA sin plan: cámara no lista")
@@ -1147,7 +1266,7 @@ final class AppModel: ObservableObject {
                              1 / max(plan.durationSeconds, 1e-6), plan.iso, plan.frameCount, t.shotEV, plan.restoreGain,
                              t.neutralBase ? "HDR+ (curva de la config)" : "iCam", Double(zoom),
                              camera.lastClipped * 100, HighlightMeter.extraEV(camera.lastClipped),
-                             camera.lastShadow, plan.shadowBoostEV, plan.restoreGain, camera.lastPreviewMedian) + subjectSummary)
+                             camera.lastShadow, plan.shadowBoostEV, plan.restoreGain, camera.lastPreviewMedian) + subjectSummary + sceneNote)
         // Modelo de ruido: el manual de LMC (en ISO de Android) y la escala.
         if let m = t.manualNoise { t.noise = m.model(baseISO: plan.iso / max(plan.analogGain, 1e-3)) }
         if abs(t.noiseScale - 1) > 0.01 { t.noise = t.noise.scaled(t.noiseScale) }
@@ -1758,6 +1877,7 @@ struct ContentView: View {
         let m = model.mode
         switch m {
         case .photo:
+            aiChip
             flashNightChip
             lookChip
             rawChip
@@ -2014,6 +2134,17 @@ struct ContentView: View {
             Label(model.mode == .portrait ? apertureLabel : "Ajustes",
                   systemImage: model.mode == .portrait ? "camera.aperture" : "slider.horizontal.3")
                 .chip(highlight: showLook)
+        }
+    }
+
+    /// Botón AI de MIUI: "AI" apagado; amarillo encendido; con escena, su ícono.
+    private var aiChip: some View {
+        Button { model.settings.sceneAI.toggle() } label: {
+            if model.settings.sceneAI, let s = model.aiScene {
+                Label(s.name, systemImage: s.symbol).chip(highlight: true)
+            } else {
+                Text("AI").chip(highlight: model.settings.sceneAI)
+            }
         }
     }
 
@@ -2396,22 +2527,51 @@ struct SubjectBox: Identifiable, Equatable {
     let tracked: Bool
 }
 
-/// Recuadro discreto con su etiqueta; amarillo si es el que se sigue.
+/// Recuadro de seguimiento como TrackFocusView de MIUI: cuatro esquinas
+/// redondeadas (no un rectángulo entero), blanco en automático y amarillo #FFCE16
+/// en el sujeto elegido, con una sombra negra al 15 % (#26000000) para que se vea
+/// sobre fondos claros. Sin etiquetas, como MIUI.
 struct SubjectBoxView: View {
     let box: SubjectBox
 
     var body: some View {
-        let color = box.tracked ? Color.yellow : Color.white.opacity(0.75)
-        RoundedRectangle(cornerRadius: 6)
-            .stroke(color, lineWidth: box.tracked ? 2 : 1)
-            .frame(width: max(box.rect.width, 1), height: max(box.rect.height, 1))
-            .overlay(alignment: .topLeading) {
-                Text(box.label)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(color)
-                    .shadow(radius: 2)
-                    .offset(y: -16)
-            }
+        let w = max(box.rect.width, 8), h = max(box.rect.height, 8)
+        let color = box.tracked ? Color(red: 1, green: 0xCE / 255.0, blue: 0x16 / 255.0) : Color.white
+        CornerBrackets(radius: box.tracked ? 6 : 4, length: min(max(min(w, h) * 0.22, 10), 28))
+            .stroke(color, style: StrokeStyle(lineWidth: box.tracked ? 2 : 1.5, lineCap: .round))
+            .shadow(color: Color.black.opacity(0.15), radius: 1.5)
+            .frame(width: w, height: h)
+    }
+}
+
+struct CornerBrackets: Shape {
+    let radius: CGFloat
+    let length: CGFloat
+
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let k = min(radius, length / 2)
+        // Arriba a la izquierda.
+        p.move(to: CGPoint(x: r.minX, y: r.minY + length))
+        p.addLine(to: CGPoint(x: r.minX, y: r.minY + k))
+        p.addQuadCurve(to: CGPoint(x: r.minX + k, y: r.minY), control: CGPoint(x: r.minX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX + length, y: r.minY))
+        // Arriba a la derecha.
+        p.move(to: CGPoint(x: r.maxX - length, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX - k, y: r.minY))
+        p.addQuadCurve(to: CGPoint(x: r.maxX, y: r.minY + k), control: CGPoint(x: r.maxX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.minY + length))
+        // Abajo a la derecha.
+        p.move(to: CGPoint(x: r.maxX, y: r.maxY - length))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - k))
+        p.addQuadCurve(to: CGPoint(x: r.maxX - k, y: r.maxY), control: CGPoint(x: r.maxX, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.maxX - length, y: r.maxY))
+        // Abajo a la izquierda.
+        p.move(to: CGPoint(x: r.minX + length, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.minX + k, y: r.maxY))
+        p.addQuadCurve(to: CGPoint(x: r.minX, y: r.maxY - k), control: CGPoint(x: r.minX, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.minX, y: r.maxY - length))
+        return p
     }
 }
 
@@ -2518,6 +2678,7 @@ struct SettingsView: View {
                 Section {
                     Toggle("Guía de nivel", isOn: $model.settings.showLevel)
                     Toggle("AI de sujetos (caras, personas y mascotas)", isOn: $model.settings.subjectAI)
+                    Toggle("Cámara AI (escenas y filtros de MIUI)", isOn: $model.settings.sceneAI)
                     Toggle("Guardar ubicación", isOn: $model.settings.saveLocation)
                     Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)

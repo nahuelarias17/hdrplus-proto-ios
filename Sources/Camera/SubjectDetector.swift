@@ -28,6 +28,12 @@ final class SubjectDetector {
     var onUpdate: (([Subject]) -> Void)?
     /// Recuadro del objeto tocado (saliencia), para el seguimiento.
     var onRefined: ((CGRect) -> Void)?
+    /// Cámara AI de MIUI: clasificar la escena (cada 2 análisis ≈ 270 ms, como el
+    /// setASDPeriod(300) de MIUI) y entregar las etiquetas (identificador, confianza).
+    var classifyScenes = false
+    var onScene: (([(String, Float)]) -> Void)?
+    private var analysis = 0
+    private let classify = VNClassifyImageRequest()
 
     private let queue = DispatchQueue(label: "hdrplus.subjects", qos: .utility)
     private let lock = NSLock()
@@ -78,6 +84,9 @@ final class SubjectDetector {
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .up, options: [:])
         var reqs: [VNRequest] = [faces, humans, animals]
         if tap != nil { reqs.append(objectness) }
+        analysis &+= 1
+        let doScene = classifyScenes && analysis % 2 == 0
+        if doScene { reqs.append(classify) }
         try? handler.perform(reqs)
 
         var found: [(Kind, CGRect)] = []
@@ -98,6 +107,12 @@ final class SubjectDetector {
 
         if let tap {
             if let r = saliencyBox(containing: tap) { onRefined?(r) }
+        }
+
+        if doScene {
+            let labels = (classify.results ?? []).filter { $0.confidence > 0.1 }
+                .sorted { $0.confidence > $1.confidence }.prefix(12).map { ($0.identifier, $0.confidence) }
+            onScene?(Array(labels))
         }
 
         lock.lock()

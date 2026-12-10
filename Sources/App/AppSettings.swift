@@ -81,6 +81,12 @@ struct AppSettings: Codable, Equatable {
         get { aiSubjects ?? true }
         set { aiSubjects = newValue }
     }
+    /// Cámara AI de MIUI: escena en el botón AI y su filtro en Foto.
+    var aiSceneMIUI: Bool?
+    var sceneAI: Bool {
+        get { aiSceneMIUI ?? true }
+        set { aiSceneMIUI = newValue }
+    }
     var nightAuto: Bool {
         get { autoNight ?? true }
         set { autoNight = newValue }

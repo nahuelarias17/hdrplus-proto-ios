@@ -416,6 +416,11 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    /// Cámara AI (escenas de MIUI): usa el mismo análisis del visor.
+    func setSceneAI(_ on: Bool) {
+        sessionQueue.async { self.subjects.classifyScenes = on }
+    }
+
     /// Sin toque del usuario, foco y exposición van a la cara principal (o al
     /// animal / la persona), como la medición por caras de GCam y la cámara de iOS;
     /// sin sujeto vuelven al centro. No toca nada con foco o exposición manual,
