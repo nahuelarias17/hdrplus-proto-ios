@@ -11,12 +11,17 @@ final class ShotState: @unchecked Sendable {
     var firstDNG: Data?
     /// El usuario la descartó durante la captura.
     var discarded = false
+    /// El obturador ya se liberó: la foto se procesa por detrás (como GCam).
+    var released = false
+    /// Tiempos para el registro: obturador, fin de la ráfaga.
+    var started = Date()
+    var captured: Date?
 }
 
 @MainActor
 final class AppModel: ObservableObject {
     @Published var busy = false {
-        didSet { if !busy { capturePreview = nil; captureLeft = nil; canStopCapture = false; stoppingCapture = false; currentShot = nil } }
+        didSet { livePortrait.freeze(busy && mode == .portrait); if !busy { capturePreview = nil; captureLeft = nil; canStopCapture = false; stoppingCapture = false; currentShot = nil } }
     }
     /// Astro/Noche: lo fusionado hasta ahora, que se va mostrando mientras captura (como GCam).
     @Published var capturePreview: UIImage?
@@ -26,6 +31,9 @@ final class AppModel: ObservableObject {
     @Published var captureLeft: (seconds: Double, progress: Double)?
     @Published var message = ""
     @Published var lastImage: UIImage?
+    /// Fotos ya capturadas que se están procesando por detrás.
+    @Published var processingShots = 0
+    private var shutterAt = Date()
     @Published var report = ""
     @Published var tuning = Tuning() {
         didSet {
@@ -1142,7 +1150,9 @@ final class AppModel: ObservableObject {
     // MARK: - Fotos (HDR+, Noche/Astro, Retrato, Larga exposición, Alta resolución, Macro)
 
     private func shoot() {
-        guard !busy, pipeline != nil else { return }
+        // Como máximo una foto esperando detrás de la que se procesa (memoria).
+        guard !busy, pipeline != nil, processingShots < 2 else { return }
+        shutterAt = Date()
         if mode == .highRes && !camera.hasRaw && !camera.processedBurst {
             busy = true
             message = "Alta resolución…"
@@ -1288,6 +1298,7 @@ final class AppModel: ObservableObject {
         pipeline.tuning = t
         let queue = processingQueue
         let state = ShotState()
+        state.started = shutterAt
         // El RAW llega siempre con el campo completo: el zoom del visor se aplica
         // en el pipeline. Los frames procesados (frontal) ya vienen con zoom.
         let rawZoom: Float = camera.hasRaw ? Float(camera.residualZoom(zoom, mode: mode)) : 1
@@ -1338,12 +1349,22 @@ final class AppModel: ObservableObject {
                     : "Capturando \(n)/\(total)…"
             }
         }, completion: { [weak self] result in
-            Task { @MainActor in self?.endFlash() }
+            Task { @MainActor in
+                self?.endFlash()
+                // Ráfaga completa: el obturador queda libre y el procesado sigue por
+                // detrás (GCam muestra la miniatura girando mientras tanto).
+                guard let self, case .success = result, !state.discarded else { return }
+                state.captured = Date()
+                state.released = true
+                self.processingShots += 1
+                self.busy = false
+                self.message = "Procesando…"
+            }
             queue.async {
                 if state.discarded {
                     Task { @MainActor in
                         self?.message = "Toma descartada"
-                        self?.busy = false
+                        self?.endShot(state)
                     }
                     return
                 }
@@ -1352,7 +1373,7 @@ final class AppModel: ObservableObject {
                     ShotLog.write("ERROR en la captura: \(e.localizedDescription)")
                     Task { @MainActor in
                         self?.message = e.localizedDescription
-                        self?.busy = false
+                        self?.endShot(state)
                     }
                     return
                 }
@@ -1361,12 +1382,12 @@ final class AppModel: ObservableObject {
                     let image = UIImage(data: out.heic)
                     Task { @MainActor in
                         self?.saveFinished(out.heic, image: image, summary: out.report.summary, raw: state.firstDNG,
-                                           original: out.report.original, aperture: apertureText)
+                                           original: out.report.original, aperture: apertureText, state: state)
                     }
                 } catch {
                     Task { @MainActor in
                         self?.message = error.localizedDescription
-                        self?.busy = false
+                        self?.endShot(state)
                     }
                 }
             }
@@ -1387,11 +1408,18 @@ final class AppModel: ObservableObject {
         return " · luma mediana \(s[s.count / 2]) p25 \(s[s.count / 4])"
     }
 
+    /// Fin de una toma. Si el obturador ya se había liberado no se toca `busy`,
+    /// que puede ser de la foto siguiente.
+    private func endShot(_ state: ShotState?) {
+        guard let state, state.released else { busy = false; return }
+        processingShots = max(processingShots - 1, 0)
+    }
+
     private func saveFinished(_ data: Data?, image: UIImage?, summary: String, raw: Data? = nil,
-                              original: Data? = nil, aperture: String = "") {
+                              original: Data? = nil, aperture: String = "", state: ShotState? = nil) {
         guard let data else {
             message = "No se pudo capturar"
-            busy = false
+            endShot(state)
             return
         }
         let loc = settings.saveLocation ? location.last : nil
@@ -1404,11 +1432,17 @@ final class AppModel: ObservableObject {
                 case .success:
                     self.message = "Guardada en Fotos"
                     ShotLog.write("LISTA \(summary) · \(data.count / 1024) KB" + Self.lumaStats(image))
-                    self.busy = false
+                    if let state {
+                        let now = Date()
+                        let cap = (state.captured ?? now).timeIntervalSince(state.started)
+                        ShotLog.write(String(format: "TIEMPOS obturador→ráfaga lista %.2f s · procesado y guardado %.2f s · total %.2f s",
+                                             cap, now.timeIntervalSince(state.captured ?? now), now.timeIntervalSince(state.started)))
+                    }
+                    self.endShot(state)
                 case .failure(let e):
                     let ne = e as NSError
                     ShotLog.write("ERROR al guardar: \(ne.domain) \(ne.code) \(ne.localizedDescription) · \(data.count / 1024) KB · \(summary)")
-                    self.retrySave(data, image: image, error: e, location: loc)
+                    self.retrySave(data, image: image, error: e, location: loc, state: state)
                 }
             }
         }
@@ -1423,7 +1457,8 @@ final class AppModel: ObservableObject {
     /// Si Fotos rechaza el HEIC (PHPhotosErrorDomain 3300 = recurso inválido),
     /// la foto no se pierde: se guarda como JPEG sin el RAW, y el HEIC
     /// rechazado queda en Archivos → iCam → rechazadas para revisarlo.
-    private func retrySave(_ data: Data, image: UIImage?, error: Error, location loc: CLLocation?) {
+    private func retrySave(_ data: Data, image: UIImage?, error: Error, location loc: CLLocation?,
+                           state: ShotState? = nil) {
         let e = error as NSError
         let dir = GCamPack.documents.appendingPathComponent("rechazadas")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1432,7 +1467,7 @@ final class AppModel: ObservableObject {
         try? data.write(to: dir.appendingPathComponent("rechazada_\(f.string(from: Date())).heic"))
         guard let jpeg = image?.jpegData(compressionQuality: 0.95) else {
             message = "\(e.localizedDescription) (\(e.domain) \(e.code), \(data.count / 1024) KB)"
-            busy = false
+            endShot(state)
             return
         }
         PhotoSaver.saveImage(jpeg, location: loc, ext: "JPG") { saved in
@@ -1446,7 +1481,7 @@ final class AppModel: ObservableObject {
                     ShotLog.write("ERROR también con JPEG: \((e2 as NSError).domain) \((e2 as NSError).code)")
                     self.message = "No se pudo guardar: \(e2.localizedDescription) · HEIC en Archivos → iCam → rechazadas"
                 }
-                self.busy = false
+                self.endShot(state)
             }
         }
     }
@@ -2441,11 +2476,16 @@ struct ContentView: View {
                 }
                 .frame(width: 56, height: 56)
                 .clipShape(Circle())
+                .overlay {
+                    // Fotos que se siguen procesando por detrás.
+                    if model.processingShots > 0 { ProgressView().tint(.white) }
+                }
             }
             }
             Spacer()
             Button(action: model.shutter) { shutterIcon }
-                .disabled(!model.cameraReady || (model.busy && !model.isRecording && !model.canStopCapture))
+                .disabled(!model.cameraReady || (model.busy && !model.isRecording && !model.canStopCapture)
+                          || (!model.busy && model.mode.pipeline == .raw && model.processingShots >= 2))
             Spacer()
             Button { model.flipCamera() } label: {
                 Image(systemName: "arrow.triangle.2.circlepath.camera")

@@ -35,6 +35,15 @@ final class LivePortrait {
         lock.lock(); tap = p; lastObjectMask = .distantPast; lock.unlock()
     }
 
+    private var frozen = false
+
+    /// Durante la captura el visor queda en el último cuadro desenfocado: la foto de
+    /// profundidad y la ráfaga cambian la exposición y traban los cuadros, y se veía
+    /// alternar con la imagen de la cámara de abajo.
+    func freeze(_ on: Bool) {
+        lock.lock(); frozen = on; lock.unlock()
+    }
+
     func update(blur: Float, minBlur: Float) {
         lock.lock(); self.blur = blur; self.minBlur = minBlur; lock.unlock()
     }
@@ -56,8 +65,12 @@ final class LivePortrait {
 
     /// Cola de video.
     func handle(_ sample: CMSampleBuffer) {
-        guard let pb = CMSampleBufferGetImageBuffer(sample) else { return }
+        // Solo cuadros derechos: al entrar a Retrato todavía pueden llegar cuadros
+        // acostados del modo anterior y quedaban pintados encima del visor.
+        guard let pb = CMSampleBufferGetImageBuffer(sample),
+              CVPixelBufferGetHeight(pb) >= CVPixelBufferGetWidth(pb) else { return }
         lock.lock()
+        if frozen { lock.unlock(); return }
         let launch = !busy
         if launch { busy = true }
         let m = mask, mb = minBlur, z = zoom
