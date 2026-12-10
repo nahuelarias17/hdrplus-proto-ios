@@ -1,4 +1,5 @@
 import Combine
+import AVFoundation
 import CoreLocation
 import SwiftUI
 import UIKit
@@ -53,6 +54,12 @@ final class AppModel: ObservableObject {
     @Published var countdown: Int?
     @Published var stitchCount = 0
     @Published var focusPoint: CGPoint?
+    /// AI de sujetos: recuadros del visor (en pantalla) y el sujeto seguido.
+    @Published var subjectBoxes: [SubjectBox] = []
+    private var lastSubjects: [SubjectDetector.Subject] = []
+    private var trackedSubject: Int?
+    /// Capa del visor (la da CameraPreview) para pasar coordenadas de dispositivo a pantalla.
+    weak var previewLayer: AVCaptureVideoPreviewLayer?
     @Published var exposureBias: Float = 0 {
         didSet {
             camera.setExposureBias(exposureBias)
@@ -255,6 +262,13 @@ final class AppModel: ObservableObject {
         camera.tracker.onMove = { [weak self] p in
             Task { @MainActor in self?.tracked(p) }
         }
+        camera.subjects.onUpdate = { [weak self] s in
+            Task { @MainActor in self?.subjectsUpdated(s) }
+        }
+        camera.subjects.onRefined = { [weak self] r in
+            Task { @MainActor in self?.refinedTap(r) }
+        }
+        camera.setSubjectAI(settings.subjectAI)
         if settings.saveLocation { location.start() }
         camera.macroTele = settings.macroTele
         camera.setFront(settings.useFront, mode: mode, video: settings.video)
@@ -285,7 +299,12 @@ final class AppModel: ObservableObject {
         if settings.macroTele != old.macroTele, mode == .macro {
             camera.setMode(mode, video: settings.video)
         }
+        if settings.subjectAI != old.subjectAI {
+            camera.setSubjectAI(settings.subjectAI)
+            if !settings.subjectAI { clearSubjects() }
+        }
         if settings.useFront != old.useFront {
+            clearSubjects()
             camera.setFront(settings.useFront, mode: mode, video: settings.video)
             zoom = 1; livePortrait.update(zoom: 1)
         } else if settings.video != old.video, mode.pipeline != .raw {
@@ -298,6 +317,7 @@ final class AppModel: ObservableObject {
 
     private func modeChanged() {
         message = ""
+        clearSubjects()
         zoom = 1; livePortrait.update(zoom: 1)
         torch = false
         manualFocusOn = false
@@ -614,13 +634,66 @@ final class AppModel: ObservableObject {
     private var trackBase: (dev: CGPoint, screen: CGPoint)?
 
     private func tracked(_ p: CGPoint?) {
-        guard let p, let base = trackBase else { trackBase = nil; return }
+        guard let p, let base = trackBase else {
+            // Sujeto perdido: con la AI, foco y exposición vuelven a automático (cara o centro).
+            if trackBase != nil, settings.subjectAI { camera.releaseTap() }
+            trackBase = nil
+            trackedSubject = nil
+            return
+        }
         camera.follow(p)
         if focusPoint != nil {
-            // Trasera en vertical: x del sensor = hacia abajo, y del sensor = hacia la izquierda.
-            let w = UIScreen.main.bounds.width, h = w * 4 / 3
-            focusPoint = CGPoint(x: base.screen.x - (p.y - base.dev.y) * w, y: base.screen.y + (p.x - base.dev.x) * h)
+            if let s = screenRect(CGRect(origin: p, size: .zero)) {
+                focusPoint = CGPoint(x: s.midX, y: s.midY)
+            } else {
+                // Trasera en vertical: x del sensor = hacia abajo, y del sensor = hacia la izquierda.
+                let w = UIScreen.main.bounds.width, h = w * 4 / 3
+                focusPoint = CGPoint(x: base.screen.x - (p.y - base.dev.y) * w, y: base.screen.y + (p.x - base.dev.x) * h)
+            }
         }
+    }
+
+    /// Recuadro de dispositivo → pantalla (con la escala del zoom digital del visor).
+    private func screenRect(_ r: CGRect) -> CGRect? {
+        guard let layer = previewLayer else { return nil }
+        let l = layer.layerRectConverted(fromMetadataOutputRect: r)
+        let b = UIScreen.main.bounds
+        let s = previewScale
+        return CGRect(x: b.midX + (l.minX - b.midX) * s, y: b.midY + (l.minY - b.midY) * s,
+                      width: l.width * s, height: l.height * s)
+    }
+
+    private func clearSubjects() {
+        lastSubjects = []
+        subjectBoxes = []
+    }
+
+    private func subjectsUpdated(_ s: [SubjectDetector.Subject]) {
+        guard settings.subjectAI, mode.pipeline == .raw, !settings.useFront else { clearSubjects(); return }
+        lastSubjects = s
+        camera.autoMeter(SubjectDetector.meteringPoint(s))
+        guard !settingsOpen else { return }
+        if trackedSubject != nil, !s.contains(where: { $0.id == trackedSubject }) { trackedSubject = nil }
+        let boxes = s.compactMap { sub in
+            screenRect(sub.rect).map { SubjectBox(id: sub.id, label: sub.kind.rawValue, rect: $0,
+                                                  tracked: sub.id == trackedSubject) }
+        }
+        if boxes != subjectBoxes { subjectBoxes = boxes }
+    }
+
+    /// Objeto tocado recortado por saliencia: el seguimiento pasa a su recuadro.
+    private func refinedTap(_ r: CGRect) {
+        guard trackBase != nil, trackedSubject == nil else { return }
+        camera.tracker.start(deviceRect: r)
+        ShotLog.write(String(format: "AI: objeto tocado (%.2f×%.2f del cuadro)", r.width, r.height))
+    }
+
+    /// Resumen para el log de la toma.
+    private var subjectSummary: String {
+        guard settings.subjectAI else { return "" }
+        let kinds = lastSubjects.map(\.kind.rawValue)
+        let followed = trackBase != nil ? (trackedSubject != nil ? ", siguiendo sujeto" : ", siguiendo toque") : ""
+        return " · AI " + (kinds.isEmpty ? "sin sujetos" : kinds.joined(separator: "+")) + followed
     }
 
     /// Guarda la config propia como XML (queda en la lista) y la devuelve para compartir.
@@ -801,9 +874,26 @@ final class AppModel: ObservableObject {
         }
         ShotLog.write(String(format: "TOQUE%@ en (%.2f, %.2f) del sensor", lock ? " largo (fijo)" : "", devicePoint.x, devicePoint.y))
         if lock { message = "Foco y exposición fijos (tocá de nuevo para soltar)" }
-        if settings.buttons.on.contains(.tf) && mode.isPhoto {
+        // Un toque nuevo reemplaza al seguimiento anterior.
+        camera.tracker.stop()
+        trackBase = nil
+        trackedSubject = nil
+        // AI: tocar una cara, persona o mascota la sigue con su recuadro real.
+        let hit = settings.subjectAI && !lock && mode.pipeline == .raw
+            ? lastSubjects.filter { $0.rect.insetBy(dx: -0.02, dy: -0.02).contains(devicePoint) }
+                .min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }
+            : nil
+        if let hit {
+            trackBase = (devicePoint, screen)
+            trackedSubject = hit.id
+            camera.tracker.start(deviceRect: hit.rect)
+            message = "Siguiendo: \(hit.kind.rawValue.lowercased())"
+            ShotLog.write("AI: siguiendo \(hit.kind.rawValue)")
+        } else if settings.buttons.on.contains(.tf) && mode.isPhoto {
             trackBase = (devicePoint, screen)
             camera.tracker.start(devicePoint: devicePoint)
+            // Con la AI, el recuadro fijo se cambia por el del objeto tocado (saliencia).
+            if settings.subjectAI { camera.subjects.refine(at: devicePoint) }
         }
     }
 
@@ -1057,7 +1147,7 @@ final class AppModel: ObservableObject {
                              1 / max(plan.durationSeconds, 1e-6), plan.iso, plan.frameCount, t.shotEV, plan.restoreGain,
                              t.neutralBase ? "HDR+ (curva de la config)" : "iCam", Double(zoom),
                              camera.lastClipped * 100, HighlightMeter.extraEV(camera.lastClipped),
-                             camera.lastShadow, plan.shadowBoostEV, plan.restoreGain, camera.lastPreviewMedian))
+                             camera.lastShadow, plan.shadowBoostEV, plan.restoreGain, camera.lastPreviewMedian) + subjectSummary)
         // Modelo de ruido: el manual de LMC (en ISO de Android) y la escala.
         if let m = t.manualNoise { t.noise = m.model(baseISO: plan.iso / max(plan.analogGain, 1e-3)) }
         if abs(t.noiseScale - 1) > 0.01 { t.noise = t.noise.scaled(t.noiseScale) }
@@ -1506,7 +1596,8 @@ struct ContentView: View {
                           onLongPress: { d, v in model.tapped(devicePoint: d, viewPoint: v, lock: true) },
                           onPinch: { s, e in model.pinched(s, ended: e) },
                           onHardwareShutter: { model.shutter() },
-                          volumeShutter: model.settings.volumeShutter)
+                          volumeShutter: model.settings.volumeShutter,
+                          onLayer: { model.previewLayer = $0 })
                 .scaleEffect(model.previewScale)
                 .ignoresSafeArea()
                 .clipped()
@@ -1564,6 +1655,11 @@ struct ContentView: View {
                     if let p = model.focusPoint {
                         Circle().stroke(Color.white, lineWidth: 1.5).frame(width: 64, height: 64)
                             .position(p)
+                    }
+                    if model.settings.subjectAI {
+                        ForEach(model.subjectBoxes) { b in
+                            SubjectBoxView(box: b).position(x: b.rect.midX, y: b.rect.midY)
+                        }
                     }
                     if let c = model.countdown {
                         Text("\(c)").font(.system(size: 96, weight: .thin)).foregroundColor(.white)
@@ -2292,6 +2388,33 @@ struct ContentView: View {
 
 // MARK: - Superposiciones
 
+/// Recuadro de un sujeto detectado por la AI (en coordenadas de pantalla).
+struct SubjectBox: Identifiable, Equatable {
+    let id: Int
+    let label: String
+    let rect: CGRect
+    let tracked: Bool
+}
+
+/// Recuadro discreto con su etiqueta; amarillo si es el que se sigue.
+struct SubjectBoxView: View {
+    let box: SubjectBox
+
+    var body: some View {
+        let color = box.tracked ? Color.yellow : Color.white.opacity(0.75)
+        RoundedRectangle(cornerRadius: 6)
+            .stroke(color, lineWidth: box.tracked ? 2 : 1)
+            .frame(width: max(box.rect.width, 1), height: max(box.rect.height, 1))
+            .overlay(alignment: .topLeading) {
+                Text(box.label)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(color)
+                    .shadow(radius: 2)
+                    .offset(y: -16)
+            }
+    }
+}
+
 struct GridOverlay: View {
     let kind: AppSettings.Grid
 
@@ -2394,6 +2517,7 @@ struct SettingsView: View {
             Form {
                 Section {
                     Toggle("Guía de nivel", isOn: $model.settings.showLevel)
+                    Toggle("AI de sujetos (caras, personas y mascotas)", isOn: $model.settings.subjectAI)
                     Toggle("Guardar ubicación", isOn: $model.settings.saveLocation)
                     Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)

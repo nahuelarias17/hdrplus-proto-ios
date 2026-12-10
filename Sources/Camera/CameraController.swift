@@ -43,6 +43,13 @@ final class CameraController: NSObject, ObservableObject {
     /// Botón TF de LMC: sigue al sujeto tocado (cuadros del visor + Vision).
     let tracker = FocusTracker()
     private(set) var trackFocus = false
+    /// AI de sujetos: caras, personas y mascotas del visor (ver SubjectDetector).
+    let subjects = SubjectDetector()
+    private var subjectAI = false
+    /// Hay un toque del usuario vigente: la AI no mueve el punto de medición.
+    private var userTap = false
+    /// Punto donde la AI dejó foco y exposición (nil = centro, como la cámara de iOS).
+    private var autoPoint: CGPoint?
     /// Botón HDRnet de LMC: HDR en vivo del visor.
     private var previewHDR = false
     private var lastFollow = CGPoint(x: -1, y: -1)
@@ -402,6 +409,35 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    func setSubjectAI(_ on: Bool) {
+        sessionQueue.async {
+            self.subjectAI = on
+            if !on { self.subjects.reset() }
+        }
+    }
+
+    /// Sin toque del usuario, foco y exposición van a la cara principal (o al
+    /// animal / la persona), como la medición por caras de GCam y la cámara de iOS;
+    /// sin sujeto vuelven al centro. No toca nada con foco o exposición manual,
+    /// bloqueados o siguiendo un sujeto tocado.
+    func autoMeter(_ p: CGPoint?) {
+        sessionQueue.async {
+            guard self.subjectAI, !self.userTap, !self.tracker.isTracking, self.mode.pipeline == .raw,
+                  let dev = self.device, dev.exposureMode != .custom, dev.exposureMode != .locked,
+                  dev.focusMode != .locked else { return }
+            if let p, let a = self.autoPoint, hypot(p.x - a.x, p.y - a.y) < 0.04 { return }
+            if p == nil && self.autoPoint == nil { return }
+            guard (try? dev.lockForConfiguration()) != nil else { return }
+            self.autoPoint = p
+            let c = p ?? CGPoint(x: 0.5, y: 0.5)
+            if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = c }
+            if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+            if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = c }
+            if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+            dev.unlockForConfiguration()
+        }
+    }
+
     /// El foco y la exposición siguen al sujeto (punto en coordenadas de dispositivo).
     func follow(_ p: CGPoint) {
         sessionQueue.async {
@@ -529,6 +565,10 @@ final class CameraController: NSObject, ObservableObject {
         }
         tracker.rotated = m == .portrait
         tracker.stop()
+        subjects.rotated = m == .portrait
+        subjects.reset()
+        userTap = false
+        autoPoint = nil
         session.commitConfiguration()
 
         // Cámara virtual (doble): en Retrato se fija la lente principal. Si al hacer
@@ -857,6 +897,7 @@ final class CameraController: NSObject, ObservableObject {
         sessionQueue.async {
             guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
             self.tapLocked = lock
+            self.userTap = true
             if self.areaObserver == nil {
                 self.areaObserver = NotificationCenter.default.addObserver(
                     forName: .AVCaptureDeviceSubjectAreaDidChange, object: nil, queue: nil) { [weak self] _ in
@@ -906,9 +947,12 @@ final class CameraController: NSObject, ObservableObject {
     private var tapLocked = false
     private var areaObserver: NSObjectProtocol?
 
-    private func releaseTap() {
+    /// Vuelve a foco y exposición automáticos (también al perder un sujeto seguido).
+    func releaseTap() {
         sessionQueue.async {
             guard !self.tapLocked, let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            self.userTap = false
+            self.autoPoint = nil
             let c = CGPoint(x: 0.5, y: 0.5)
             if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = c }
             if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
@@ -1361,7 +1405,8 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapt
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         if output === videoDataOutput {
-            if trackFocus && mode.pipeline == .raw { tracker.process(sampleBuffer) }
+            if mode.pipeline == .raw && tracker.isTracking { tracker.process(sampleBuffer) }
+            if subjectAI && mode.pipeline == .raw && !useFront { subjects.process(sampleBuffer) }
             if mode.pipeline == .raw { highlights.process(sampleBuffer) }
             if let h = frameHandler { h(sampleBuffer) } else { portraitPreviewHandler?(sampleBuffer) }
         } else {

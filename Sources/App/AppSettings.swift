@@ -75,6 +75,12 @@ struct AppSettings: Codable, Equatable {
         get { macroBlur ?? true }
         set { macroBlur = newValue }
     }
+    /// AI de sujetos en el visor (caras, personas y mascotas para foco y exposición).
+    var aiSubjects: Bool?
+    var subjectAI: Bool {
+        get { aiSubjects ?? true }
+        set { aiSubjects = newValue }
+    }
     var nightAuto: Bool {
         get { autoNight ?? true }
         set { autoNight = newValue }

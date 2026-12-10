@@ -25,6 +25,20 @@ final class FocusTracker {
         let c = rotated ? CGPoint(x: 1 - p.y, y: 1 - p.x) : CGPoint(x: p.x, y: 1 - p.y)
         let s: CGFloat = 0.14
         let box = CGRect(x: min(max(c.x - s / 2, 0), 1 - s), y: min(max(c.y - s / 2, 0), 1 - s), width: s, height: s)
+        begin(box)
+    }
+
+    /// Sigue un sujeto ya recortado (cara, persona, mascota u objeto) con su
+    /// recuadro real, en coordenadas de dispositivo.
+    func start(deviceRect d: CGRect) {
+        let v = rotated
+            ? CGRect(x: 1 - d.maxY, y: 1 - d.maxX, width: d.height, height: d.width)
+            : CGRect(x: d.minX, y: 1 - d.maxY, width: d.width, height: d.height)
+        begin(v.intersection(CGRect(x: 0, y: 0, width: 1, height: 1)))
+    }
+
+    private func begin(_ box: CGRect) {
+        guard !box.isNull, box.width > 0.01, box.height > 0.01 else { return }
         let r = VNTrackObjectRequest(detectedObjectObservation: VNDetectedObjectObservation(boundingBox: box))
         r.trackingLevel = .fast
         lock.lock()

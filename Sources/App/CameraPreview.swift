@@ -11,6 +11,8 @@ struct CameraPreview: UIViewRepresentable {
     var onPinch: (_ scale: CGFloat, _ ended: Bool) -> Void = { _, _ in }
     var onHardwareShutter: () -> Void = {}
     var volumeShutter = true
+    /// Capa del visor, para pasar recuadros de dispositivo a pantalla.
+    var onLayer: (AVCaptureVideoPreviewLayer) -> Void = { _ in }
 
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
@@ -46,6 +48,7 @@ struct CameraPreview: UIViewRepresentable {
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspect
         view.backgroundColor = .black
+        onLayer(view.previewLayer)
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap)))
         view.addGestureRecognizer(UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.longPress)))
         view.addGestureRecognizer(UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinch)))
