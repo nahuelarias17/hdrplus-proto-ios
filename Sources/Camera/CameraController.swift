@@ -1640,7 +1640,9 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapt
                 DispatchQueue.main.async { self.resuming = false }
             }
             if mode.pipeline == .raw && tracker.isTracking { tracker.process(sampleBuffer) }
-            if subjectAI && mode.pipeline == .raw && !useFront { subjects.process(sampleBuffer) }
+            // En Retrato las caras se buscan igual con la AI apagada (sin recuadros ni seguimiento):
+            // la exposición a contraluz se mide sobre la cara, como en Pixel.
+            if (subjectAI || mode == .portrait) && mode.pipeline == .raw && !useFront { subjects.process(sampleBuffer) }
             if mode.pipeline == .raw { highlights.process(sampleBuffer); watchExposure() }
             if let h = frameHandler { h(sampleBuffer) } else { portraitPreviewHandler?(sampleBuffer) }
         } else {
