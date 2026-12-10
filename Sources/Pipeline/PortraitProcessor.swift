@@ -59,6 +59,10 @@ final class PortraitProcessor {
         result.faces = faces.count
 
         var mask: CIImage?
+        // Sin persona ni mascota y sin profundidad real no hay cómo saber qué es el sujeto:
+        // la máscara de objetos de Apple agarraba pedazos (medio árbol nítido, medio no).
+        // Ahí no se desenfoca nada (mejor nítida que con un recorte falso).
+        var noBlur = false
         // Matte fino (borde y pelo): el de Apple si vino con la toma de profundidad;
         // si no, la máscara de Vision. Sin gestión de color: son valores 0…1.
         var fineMatte: CIImage?
@@ -87,9 +91,11 @@ final class PortraitProcessor {
                 // comía o agregaba pedazos).
                 fineMatte = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()])
                 result.subject = "sujeto"
+                if boxes.isEmpty && depth == nil { noBlur = true }
             }
         }
         if mask == nil {
+            if depth == nil { noBlur = true }
             let sal = VNGenerateAttentionBasedSaliencyImageRequest()
             try? handler.perform([sal])
             if let pb = sal.results?.first?.pixelBuffer {
@@ -142,8 +148,12 @@ final class PortraitProcessor {
         result.extra = [result.extra, String(format: "foco %.1f, nítido %.1f…%.1f", lut.inFocus, lut.lo, lut.hi)]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         // Cantidad de desenfoque (0…1) = |radio| / tope.
-        let amount: [Float] = depthArr.map { d in
+        var amount: [Float] = depthArr.map { d in
             abs(lut.radii[Int(min(max((d * 255).rounded(), 0), 255))]) / GooglePortraitLut.maxBlur
+        }
+        if noBlur {
+            amount = [Float](repeating: 0, count: amount.count)
+            result.extra = [result.extra, "sin sujeto claro: sin desenfoque"].filter { !$0.isEmpty }.joined(separator: " · ")
         }
         guard let amountImg = bridge.ciImage(map: amount, width: W, height: H, orientation: rot, colorManaged: false) else {
             throw PipelineError.output

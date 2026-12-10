@@ -88,7 +88,14 @@ enum ExposurePlanner {
             }
             shadowBoost = min(want, max(room, 0))
             targetTET = autoTET * pow(2, Double(shadowBoost))
-            shortTET = captureTET / ratio
+            // Contraluz con cara: la captura se expone más (objetivo / ≤ ×5 en vez de visor /
+            // relación) para que la luz de la cara sea real y no ganancia digital (ruido,
+            // posterizado, tinte). Cielo y ventana se queman más, como la medición por caras de Pixel.
+            if tuning.faceBacklitPriority && shadowBoost > 0.5 {
+                shortTET = max(captureTET / ratio, targetTET / Double(tuning.faceBacklitMaxRatio))
+            } else {
+                shortTET = captureTET / ratio
+            }
             maxDur = min(tuning.maxHandheldExposureMs / 1000, sensorMax)
             frames = tuning.burstCount
         case .night:

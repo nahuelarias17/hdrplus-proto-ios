@@ -1544,7 +1544,10 @@ final class AppModel: ObservableObject {
             // Con una cara a la vista el contraluz vuelve a ×16 y la cara manda sobre la ventana.
             t.faceBacklitPriority = lastSubjects.contains { $0.kind == .face }
             if !t.faceBacklitPriority { t.backlitMaxHdrRatio = min(t.backlitMaxHdrRatio, 12.5) }
-        default: t.shotEV = t.evPhoto; t.heicQuality = t.qualityPhoto
+        default:
+            t.shotEV = t.evPhoto; t.heicQuality = t.qualityPhoto
+            // Foto también: con cara a contraluz manda la cara (captura más expuesta).
+            if mode == .photo { t.faceBacklitPriority = lastSubjects.contains { $0.kind == .face } }
         }
         let sceneNote = applyScene(to: &t)
         guard let plan = camera.plan(tuning: t, kind: kind) else {
