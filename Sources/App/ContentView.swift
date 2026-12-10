@@ -1539,11 +1539,10 @@ final class AppModel: ObservableObject {
         case kind == .night: t.shotEV = t.evNight; t.heicQuality = t.qualityNight
         case mode == .portrait:
             t.shotEV = t.evPortrait; t.heicQuality = t.qualityPortrait
-            // Retrato: el contraluz extendido (hasta ×16) solo hasta ×12,5. Las tomas que no
-            // pasan de ×9,8 (la gran mayoría) no cambian; solo se suaviza el extremo.
+            // Retrato sin cara: sin contraluz extendido (tope ×9,8 como GCam). A ×12,5 las plantas a contraluz salían duras y con negros aplastados.
             // Con una cara a la vista el contraluz vuelve a ×16 y la cara manda sobre la ventana.
             t.faceBacklitPriority = lastSubjects.contains { $0.kind == .face }
-            if !t.faceBacklitPriority { t.backlitMaxHdrRatio = min(t.backlitMaxHdrRatio, 12.5) }
+            if !t.faceBacklitPriority { t.backlitMaxHdrRatio = min(t.backlitMaxHdrRatio, 9.8) }
         default:
             t.shotEV = t.evPhoto; t.heicQuality = t.qualityPhoto
             // Foto también: con cara a contraluz manda la cara (captura más expuesta).
