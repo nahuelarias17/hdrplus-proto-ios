@@ -29,7 +29,15 @@ final class MonoDepth {
         return dir.appendingPathComponent(modelName + ".mlmodelc")
     }
 
-    var isAvailable: Bool { model() != nil }
+    /// Solo mira si el archivo del modelo está (sin cargarlo). Antes cargaba el modelo de
+    /// ~50 MB en el hilo principal cada vez que se abría Config y la app se congelaba.
+    var isAvailable: Bool {
+        let fm = FileManager.default
+        return Bundle.main.url(forResource: Self.modelName, withExtension: "mlmodelc") != nil
+            || Bundle.main.url(forResource: Self.modelName, withExtension: "mlpackage") != nil
+            || fm.fileExists(atPath: Self.compiledCache.path)
+            || fm.fileExists(atPath: Self.documentsPackage.path)
+    }
 
     private func model() -> VNCoreMLModel? {
         lock.lock(); defer { lock.unlock() }
