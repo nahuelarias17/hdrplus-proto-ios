@@ -70,7 +70,8 @@ final class PortraitProcessor {
         // Si no la encuentra, se prueba girada 90° y la máscara se vuelve a girar.
         // Foto horizontal o vertical, el sensor la entrega en una sola orientación: se prueban
         // las otras tres (giro y su inverso para volver la máscara).
-        var personPB = seg.results?.first?.pixelBuffer.flatMap { coverage($0) > 0.01 ? $0 : nil }
+        var personPB: CVPixelBuffer? = nil
+        if let pb0 = seg.results?.first?.pixelBuffer, coverage(pb0) > 0.01 { personPB = pb0 }
         var undo: CGImagePropertyOrientation?
         if personPB == nil {
             for (turn, back) in [(CGImagePropertyOrientation.right, CGImagePropertyOrientation.left),
