@@ -21,6 +21,30 @@ enum PhotoSaver {
     /// "Guardar RAW + JPEG" de GCam) como recurso alternativo del mismo asset.
     static func saveImage(_ data: Data, rawDNG: Data? = nil, location: CLLocation? = nil, ext: String = "HEIC",
                           completion: @escaping (Result<Void, Error>) -> Void) {
+        // Fotos rechaza (3300) el par HEIC procesado + DNG del sensor como una sola foto:
+        // por eso "Guardar RAW" nunca dejaba el RAW (caía al JPEG sin RAW). Si pasa, se
+        // guarda el HEIC solo y el DNG como otra foto aparte en la galería.
+        let completion: (Result<Void, Error>) -> Void = { result in
+            guard case .failure(let e) = result, let rawDNG, (e as NSError).code == 3300 else {
+                completion(result); return
+            }
+            ShotLog.write("RAW: Fotos no acepta HEIC+DNG juntos (3300); se guardan por separado")
+            saveImage(data, location: location, ext: ext) { photo in
+                guard case .success = photo else { completion(photo); return }
+                save(completion: { raw in
+                    if case .failure(let e2) = raw {
+                        ShotLog.write("RAW: no se pudo guardar el DNG aparte (\((e2 as NSError).domain) \((e2 as NSError).code))")
+                    }
+                    completion(.success(()))
+                }) { request in
+                    request.location = location
+                    let o = PHAssetResourceCreationOptions()
+                    o.uniformTypeIdentifier = "com.adobe.raw-image"
+                    o.originalFilename = fileName(photoPrefix, "DNG")
+                    request.addResource(with: .photo, data: rawDNG, options: o)
+                }
+            }
+        }
         save(completion: completion) { request in
             request.location = location
             let photo = PHAssetResourceCreationOptions()
@@ -64,7 +88,7 @@ enum PhotoSaver {
         save(completion: { result in
             if case .failure(let e) = result {
                 ShotLog.write("RETRATO editable rechazado por Fotos (\((e as NSError).domain) \((e as NSError).code)): se guarda solo el desenfocado")
-                if (e as NSError).code == 3300 { UserDefaults.standard.set(true, forKey: editableRejectedKey) }
+                if (e as NSError).code == 3300, rawDNG == nil { UserDefaults.standard.set(true, forKey: editableRejectedKey) }
                 saveImage(rendered, rawDNG: rawDNG, location: location, completion: completion)
             } else {
                 completion(result)

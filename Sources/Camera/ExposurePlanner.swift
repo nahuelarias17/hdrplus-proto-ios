@@ -41,8 +41,13 @@ enum ExposurePlanner {
         let minDur = CMTimeGetSeconds(format.minExposureDuration)
         let sensorMax = CMTimeGetSeconds(format.maxExposureDuration)
 
-        let autoDur = viewfinder?.duration ?? CMTimeGetSeconds(device.exposureDuration)
-        let autoISO = viewfinder?.iso ?? device.iso
+        // Durante un cambio de modo o de lente iOS puede dar una exposición inválida (NaN):
+        // antes se propagaba hasta `Int(NaN)` en Astro y la app se cerraba (crash del
+        // 10/12, timer de 1 s → estimatePlan). Se cae al mínimo del formato.
+        var autoDur = viewfinder?.duration ?? CMTimeGetSeconds(device.exposureDuration)
+        var autoISO = viewfinder?.iso ?? device.iso
+        if !autoDur.isFinite || autoDur <= 0 { autoDur = CMTimeGetSeconds(format.minExposureDuration) }
+        if !autoISO.isFinite || autoISO <= 0 { autoISO = format.minISO }
         let viewTET = max(autoDur * Double(autoISO), minDur * Double(minISO))
         // Compensación de exposición del modo (pref_expcomp_* de AGC, pref_exposure
         // de MGC). Como en HDR+, cambia el brillo final; si es positiva, la captura
@@ -135,10 +140,12 @@ enum ExposurePlanner {
         }
 
         if kind == .longExposure {
-            frames = min(max(Int((tuning.longExposureSeconds / max(duration, 0.01)).rounded()), 8), 40)
+            let n = tuning.longExposureSeconds / max(duration.isFinite ? duration : 0.01, 0.01)
+            frames = min(max(n.isFinite ? Int(min(n, 1000).rounded()) : 8, 8), 40)
         }
         if kind == .astro {
-            frames = max(2, Int((Double(astroSeconds) / max(duration, 0.05)).rounded()))
+            let n = Double(astroSeconds) / max(duration.isFinite ? duration : 1, 0.05)
+            frames = max(2, n.isFinite ? Int(min(n, 10_000).rounded()) : 2)
             frames = min(frames, tuning.astroMaxFrames)
         }
 
