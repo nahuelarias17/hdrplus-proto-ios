@@ -110,11 +110,11 @@ final class PortraitProcessor {
                 // comía o agregaba pedazos).
                 fineMatte = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()])
                 result.subject = "sujeto"
-                if boxes.isEmpty && depth == nil { noBlur = true }
+                if boxes.isEmpty && depth == nil && tuning.portraitNoSubjectNoBlur { noBlur = true }
             }
         }
         if mask == nil {
-            if depth == nil { noBlur = true }
+            if depth == nil && tuning.portraitNoSubjectNoBlur { noBlur = true }
             let sal = VNGenerateAttentionBasedSaliencyImageRequest()
             try? handler.perform([sal])
             if let pb = sal.results?.first?.pixelBuffer {

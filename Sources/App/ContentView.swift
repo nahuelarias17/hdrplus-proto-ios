@@ -1532,6 +1532,8 @@ final class AppModel: ObservableObject {
         // Macro con el gran angular: su RAW viene más oscuro con poca luz (BaselineExposure alto).
         t.compensateBaseline = mode == .macro && !camera.macroUsesTele
         let kind = shotKind
+        // Retrato de noche: sin persona ni mascota se desenfoca como antes (el usuario lo aprobó así).
+        t.portraitNoSubjectNoBlur = kind != .night
         // Exposición y calidad del modo.
         // Noche (también la automática de Foto y Retrato) usa la exposición de Noche.
         switch true {

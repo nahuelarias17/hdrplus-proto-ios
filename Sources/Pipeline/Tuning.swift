@@ -152,6 +152,8 @@ struct Tuning {
     var faceBacklitPriority = false
     /// Contraluz con cara: relación máx. entre la exposición objetivo y la capturada.
     var faceBacklitMaxRatio: Float = 5
+    /// Retrato sin persona/mascota ni profundidad real: sin desenfoque (de día).
+    var portraitNoSubjectNoBlur = true
     /// De día (tipo normal): si el RAW fusionado sale oscuro (cara o mediana), sube las
     /// sombras antes del tono local según lo que mide el RAW, no el visor de Apple.
     var rawShadowLift = true
