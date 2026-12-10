@@ -107,19 +107,19 @@ enum AIScene: Int, CaseIterable {
         switch self {
         case .human, .backlight, .tower, .moon, .sculpture: return nil
         case .doc: return "A-DOC.png"
-        case .flower: return "A-FLOWER.png"
-        case .food: return "A-FOOD.png"
+        case .flower: return "A-FLOWER_ICAM.png"   // filtros iCam (receta Lightroom, en la app)
+        case .food: return "A-FOOD_ICAM.png"
         case .ppt: return "A-PPT.png"
-        case .sky: return "A-SKY.png"
-        case .sunriseSunset: return "A-SUNRISE_SUNSET.png"
+        case .sky: return "A-SKY_ICAM.png"
+        case .sunriseSunset: return "A-SUNSET_ICAM.png"
         case .cat: return "A-CAT.png"
         case .dog: return "A-DOG.png"
         // Verde de la config "Universal Click" (LMC R17): verdes ×1,35 sin ir a amarillo y
         // curva −7/+21, sobre el filtro de MIUI. Si no está, se usa el de MIUI.
         case .greenPlants: return "A-GREEN_PLANTS_ICAM.png"
         case .night: return "A-NIGHT.png"
-        case .snow: return "A-SNOW.png"
-        case .sea: return "A-SEA.png"
+        case .snow: return "A-SNOW_ICAM.png"
+        case .sea: return "A-BEACH_ICAM.png"
         case .autumn: return "A-AUTUMN.png"
         case .candlelight: return "A-CANDLELIGHT.png"
         case .car: return "A-CAR.png"
@@ -127,16 +127,16 @@ enum AIScene: Int, CaseIterable {
         case .mapleLeaves: return "A-MAPLE_LEAVES.png"
         case .succulent: return "A-SUCCULENT.png"
         case .building: return "A-BUILDING.png"
-        case .city: return "A-CITY.png"
-        case .cloud: return "A-CLOUD.png"
+        case .city: return "A-CITY_ICAM.png"
+        case .cloud: return "A-SKY_ICAM.png"
         case .overcast: return "A-OVERCAST.png"
         case .jewelry: return "A-JEWELRY.png"
         case .buddha: return "A-BUDDHA.png"
         case .cow: return "A-COW.png"
-        case .curry: return "A-CURRY.png"
+        case .curry: return "A-FOOD_ICAM.png"
         case .motorbike: return "A-MOTORBIKE.png"
         case .temple: return "A-TEMPLE.png"
-        case .beach: return "A-BEACH.png"
+        case .beach: return "A-BEACH_ICAM.png"
         // Bichos: el verde de plantas (suelen estar sobre hojas o flores).
         case .insect: return "A-GREEN_PLANTS_ICAM.png"
         }
