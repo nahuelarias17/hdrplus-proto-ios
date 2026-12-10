@@ -15,6 +15,8 @@ struct OutputPrefs: Codable, Equatable {
     var watermarkLogo = false
     /// Fotos en HEIF de 10 bits.
     var heif10 = false
+    /// Retrato sin cámara doble: profundidad estimada con AI (apagado = recorte parejo, como antes).
+    var portraitAIDepth = false
 }
 
 extension OutputPrefs {
@@ -31,6 +33,7 @@ extension OutputPrefs {
         watermarkInfo = get(.watermarkInfo, watermarkInfo)
         watermarkLogo = get(.watermarkLogo, watermarkLogo)
         heif10 = get(.heif10, heif10)
+        portraitAIDepth = get(.portraitAIDepth, portraitAIDepth)
     }
 }
 

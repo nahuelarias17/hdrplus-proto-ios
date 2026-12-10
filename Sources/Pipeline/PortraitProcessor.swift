@@ -109,14 +109,19 @@ final class PortraitProcessor {
             depthArr = d
             conf = d.map { $0 > 0.001 ? 1 : 0 }
             result.hardwareDepth = true
-        } else if let mono = MonoDepth.shared.disparity(for: image),
+        } else if tuning.portraitAIDepth, let mono = MonoDepth.shared.disparity(for: image),
                   let m = bridge.gray(fit(mono, to: image), width: W, height: H, orientation: rot) {
             // Sin cámara doble (ultra gran angular, tele, 2×): profundidad estimada con AI,
             // como el Retrato de Pixel con una cámara. El sujeto queda en un solo plano (su
             // mediana) y el fondo se desenfoca más cuanto más lejos está, no parejo.
             let inside = zip(m, segArr).filter { $0.1 > 0.5 }.map { $0.0 }.sorted()
             let subject = inside.isEmpty ? Float(0.85) : inside[inside.count / 2]
-            depthArr = (0..<(W * H)).map { i in max(m[i], segArr[i] * subject) }
+            // Mapa suavizado (sin saltos de desenfoque entre zonas vecinas del fondo, que
+            // dejaban sombras nítidas recortadas como manchas negras) y el fondo siempre
+            // algo por detrás del sujeto, para que nunca quede nítido pegado al recorte.
+            let ms = Self.boxBlur(m, width: W, height: H, radius: max(W / 40, 2))
+            let bgMax = max(subject - 0.15, 0)
+            depthArr = (0..<(W * H)).map { i in max(min(ms[i], bgMax), segArr[i] * subject) }
             conf = [Float](repeating: 0.6, count: W * H)
             result.extra = "profundidad AI"
         } else {
@@ -181,6 +186,29 @@ final class PortraitProcessor {
         cb.commit()
         cb.waitUntilCompleted()
         return result
+    }
+
+    /// Desenfoque de caja separable (dos pasadas) de un mapa w×h.
+    static func boxBlur(_ a: [Float], width w: Int, height h: Int, radius r: Int) -> [Float] {
+        var tmp = [Float](repeating: 0, count: w * h)
+        var out = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                var sum: Float = 0
+                var n: Float = 0
+                for k in max(0, x - r)...min(w - 1, x + r) { sum += a[y * w + k]; n += 1 }
+                tmp[y * w + x] = sum / n
+            }
+        }
+        for y in 0..<h {
+            for x in 0..<w {
+                var sum: Float = 0
+                var n: Float = 0
+                for k in max(0, y - r)...min(h - 1, y + r) { sum += tmp[k * w + x]; n += 1 }
+                out[y * w + x] = sum / n
+            }
+        }
+        return out
     }
 
     /// Lleva una máscara o mapa al mismo extent que la imagen (escala y origen).

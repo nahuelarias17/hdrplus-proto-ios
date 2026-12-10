@@ -200,6 +200,8 @@ struct Tuning {
     var heicQuality = 0
     /// HEIF de 10 bits (degradés más suaves, algo más de peso).
     var heif10 = false
+    /// Retrato: usar la profundidad AI (Depth Anything) cuando no hay de hardware.
+    var portraitAIDepth = false
     /// Antiparpadeo de luces de 50/60 Hz en los tiempos de la ráfaga.
     var antibanding: Antibanding = .auto
     /// Modelo de ruido: escala de la varianza (más = más denoise) y modelo manual de LMC.

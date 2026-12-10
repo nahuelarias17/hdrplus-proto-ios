@@ -925,7 +925,7 @@ final class AppModel: ObservableObject {
     /// noche, contraluz y después lo que diga el clasificador). Cambia recién
     /// cuando la misma escena sale 2 veces seguidas (sin parpadeo del ícono).
     private func sceneLabels(_ labels: [(String, Float)]) {
-        guard settings.sceneAI, mode == .photo, !settings.useFront else { setScene(nil); return }
+        guard settings.sceneAI, mode == .photo || mode == .portrait, !settings.useFront else { setScene(nil); return }
         lastSceneLabels = labels
         func area(_ k: [SubjectDetector.Kind]) -> CGFloat {
             lastSubjects.filter { k.contains($0.kind) }.map { $0.rect.width * $0.rect.height }.max() ?? 0
@@ -961,14 +961,15 @@ final class AppModel: ObservableObject {
         return " · AI " + (kinds.isEmpty ? "sin sujetos" : kinds.joined(separator: "+")) + followed
     }
 
-    /// Cámara AI en la toma: filtro y nitidez de la escena (solo Foto, como MIUI).
+    /// Cámara AI en la toma: filtro y nitidez de la escena (Foto y Retrato: MIUI la
+    /// ofrece en Retrato en los equipos que la soportan, ComponentConfigAi.reInit 0xab).
     /// Devuelve el texto para el log.
     private func applyScene(to t: inout Tuning) -> String {
         guard settings.sceneAI else { return "" }
         let top = lastSceneLabels.prefix(3).map { String(format: "%@ %.2f", $0.0, $0.1) }.joined(separator: ", ")
         guard let s = aiScene else { return " · escena — [\(top)]" }
         var note = " · escena \(s.name)"
-        if mode == .photo {
+        if mode == .photo || mode == .portrait {
             if let lut = s.lut {
                 if t.lutName != nil {
                     note += " (sin filtro: la config tiene LUT)"
@@ -1429,6 +1430,7 @@ final class AppModel: ObservableObject {
         if bs.on.contains(.leica) { t.vignette = max(t.vignette, 0.4) }
         if bs.on.contains(.upscale) { t.upscale = bs.upscale }
         t.heif10 = settings.output.heif10
+        t.portraitAIDepth = settings.output.portraitAIDepth
         let kind = shotKind
         // Exposición y calidad del modo.
         // Noche (también la automática de Foto y Retrato) usa la exposición de Noche.
@@ -2146,6 +2148,7 @@ struct ContentView: View {
             lookChip
             rawChip
         case .portrait:
+            aiChip
             flashNightChip
             lookChip
         case .night:
@@ -3174,6 +3177,7 @@ struct SettingsView: View {
                     Text("Antibanding: ajusta los tiempos de la ráfaga al parpadeo de las luces de la red (50 Hz en Argentina) para que no queden franjas. Modelo de ruido: más escala = más reducción de ruido. Restablecer procesado: vuelve cuadros, exposición, saturación, contraste, nitidez y botones a los de fábrica y vuelve a aplicar la config elegida limpia. El manual usa los mismos valores que LMC (opción 118, en unidades de Android): escribilos o cargá una config que los traiga.")
                 }
                 Section {
+                    Toggle("Usar profundidad AI en Retrato", isOn: $model.settings.output.portraitAIDepth)
                     Text(MonoDepth.shared.isAvailable ? "Modelo de profundidad listo" : "Sin modelo de profundidad")
                         .foregroundColor(MonoDepth.shared.isAvailable ? .green : .secondary)
                     if !MonoDepth.shared.isAvailable {
@@ -3188,7 +3192,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Retrato: profundidad AI")
                 } footer: {
-                    Text("Con la ultra gran angular, el tele o 2× no hay profundidad de dos cámaras: el modelo Depth Anything de Apple la estima y el fondo se desenfoca más cuanto más lejos está, como en Pixel.")
+                    Text("Con la ultra gran angular, el tele o 2× no hay profundidad de dos cámaras. Apagado (por defecto): se desenfoca todo el fondo parejo, como antes. Prendido: el modelo Depth Anything de Apple estima la distancia y el fondo se desenfoca más cuanto más lejos está (en prueba).")
                 }
                 Section("Avanzado") {
                     slider("Robustez del merge", $model.tuning.mergeRobustness, 0.5...20, "%.1f")
