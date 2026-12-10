@@ -34,6 +34,33 @@ final class AppModel: ObservableObject {
     /// Fotos ya capturadas que se están procesando por detrás.
     @Published var processingShots = 0
     private var shutterAt = Date()
+    /// Vigía de la toma: si la cámara no entrega nada en 20 s, se libera el obturador.
+    private var shotProgressAt = Date()
+    private var shotWatchSerial = 0
+
+    /// La cámara a veces no responde (foto de profundidad o ráfaga que nunca vuelve, sesión
+    /// cortada al salir de la app): sin esto el obturador y Config quedaban bloqueados para siempre.
+    private func armShotWatchdog() {
+        shotWatchSerial += 1
+        let serial = shotWatchSerial
+        shotProgressAt = Date()
+        Task { @MainActor [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, self.busy, self.shotWatchSerial == serial else { return }
+                if Date().timeIntervalSince(self.shotProgressAt) > 20 {
+                    ShotLog.write("TRABADO: la cámara no entregó la toma en 20 s; se libera el obturador y se reinicia la cámara")
+                    self.currentShot?.discarded = true
+                    self.endFlash()
+                    self.busy = false
+                    self.message = "La cámara no respondió: probá de nuevo"
+                    self.camera.suspend()
+                    self.camera.resume()
+                    return
+                }
+            }
+        }
+    }
     @Published var report = ""
     @Published var tuning = Tuning() {
         didSet {
@@ -1334,6 +1361,7 @@ final class AppModel: ObservableObject {
             return
         }
         busy = true
+        armShotWatchdog()
         if useFlashNow {
             // La linterna se prende y se espera a que el AE se acomode a esa luz.
             flashing = true
@@ -1417,6 +1445,7 @@ final class AppModel: ObservableObject {
 
     private func startBurst(depth: CIImage?, matte: CIImage?, disparity: CIImage? = nil) {
         guard let pipeline else { endFlash(); busy = false; return }
+        shotProgressAt = Date()
         var t = tuning
         t.mgcTone = settings.mgcTone
         if mode == .portrait {
@@ -1517,6 +1546,7 @@ final class AppModel: ObservableObject {
             }
             let left = Double(total - n) * perFrame
             Task { @MainActor in
+                self?.shotProgressAt = Date()
                 self?.captureLeft = (left, Double(n) / Double(max(total, 1)))
                 self?.message = left >= 1
                     ? String(format: "Capturando %d/%d · quedan %.0f s", n, total, left)

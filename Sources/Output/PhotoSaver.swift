@@ -51,6 +51,12 @@ enum PhotoSaver {
             "adjustmentTimestamp": Date(),
             "adjustmentData": (try? JSONSerialization.data(withJSONObject: info)) ?? Data(),
         ]
+        // Si Fotos ya rechazó el Retrato editable en este equipo, no se reintenta: cada intento
+        // es una escritura de más en Fotos antes de guardar la desenfocada.
+        if UserDefaults.standard.bool(forKey: editableRejectedKey) {
+            saveImage(rendered, rawDNG: rawDNG, location: location, completion: completion)
+            return
+        }
         guard let plist = try? PropertyListSerialization.data(fromPropertyList: adjustment, format: .xml, options: 0) else {
             saveImage(rendered, rawDNG: rawDNG, location: location, completion: completion)
             return
@@ -58,6 +64,7 @@ enum PhotoSaver {
         save(completion: { result in
             if case .failure(let e) = result {
                 ShotLog.write("RETRATO editable rechazado por Fotos (\((e as NSError).domain) \((e as NSError).code)): se guarda solo el desenfocado")
+                if (e as NSError).code == 3300 { UserDefaults.standard.set(true, forKey: editableRejectedKey) }
                 saveImage(rendered, rawDNG: rawDNG, location: location, completion: completion)
             } else {
                 completion(result)
@@ -77,6 +84,8 @@ enum PhotoSaver {
             }
         }
     }
+
+    private static let editableRejectedKey = "portrait.editableRejected"
 
     static func saveHEIC(_ data: Data, completion: @escaping (Result<Void, Error>) -> Void) {
         saveImage(data, completion: completion)
@@ -104,9 +113,12 @@ enum PhotoSaver {
                                             userInfo: [NSLocalizedDescriptionKey: "Sin permiso para guardar en Fotos"])))
                 return
             }
+            let t0 = Date()
             PHPhotoLibrary.shared().performChanges({
                 build(PHAssetCreationRequest.forAsset())
             }, completionHandler: { ok, error in
+                let dt = Date().timeIntervalSince(t0)
+                if dt > 10 { ShotLog.write(String(format: "FOTOS tardó %.1f s en guardar", dt)) }
                 if ok { completion(.success(())) }
                 else { completion(.failure(error ?? NSError(domain: "HDRPlusProto", code: 2))) }
             })

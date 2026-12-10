@@ -1322,7 +1322,19 @@ final class CameraController: NSObject, ObservableObject {
     /// de Apple (pelo incluido), los dos derechos.
     /// El tercer valor es la disparidad real (1/m, derecha), para guardarla en el archivo
     /// y que Fotos / Google Fotos puedan volver a enfocar o cambiar el desenfoque.
-    func captureDepth(completion: @escaping @Sendable (CIImage?, CIImage?, CIImage?) -> Void) {
+    func captureDepth(completion done: @escaping @Sendable (CIImage?, CIImage?, CIImage?) -> Void) {
+        // Una sola respuesta: la foto de profundidad o, si no llega en 3 s, sin profundidad
+        // (antes, si iOS no la entregaba, el Retrato quedaba esperando para siempre).
+        let once = OnceFlag()
+        let completion: @Sendable (CIImage?, CIImage?, CIImage?) -> Void = { d, m, r in
+            if once.take() { done(d, m, r) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+            if once.take() {
+                ShotLog.write("Retrato: la foto de profundidad no llegó en 3 s, sigo sin ella")
+                done(nil, nil, nil)
+            }
+        }
         sessionQueue.async {
             guard self.photoOutput.isDepthDataDeliveryEnabled else { completion(nil, nil, nil); return }
             let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
@@ -1727,5 +1739,18 @@ final class BurstCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         finished = true
         lock.unlock()
         completion(result)
+    }
+}
+
+/// Bandera de "una sola vez" segura entre hilos.
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = false
+    /// true solo la primera vez.
+    func take() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if used { return false }
+        used = true
+        return true
     }
 }
