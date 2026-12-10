@@ -856,6 +856,13 @@ final class CameraController: NSObject, ObservableObject {
     func focus(at p: CGPoint, lock: Bool = false) {
         sessionQueue.async {
             guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            self.tapLocked = lock
+            if self.areaObserver == nil {
+                self.areaObserver = NotificationCenter.default.addObserver(
+                    forName: .AVCaptureDeviceSubjectAreaDidChange, object: nil, queue: nil) { [weak self] _ in
+                    self?.releaseTap()
+                }
+            }
             if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = p }
             if dev.isFocusModeSupported(.autoFocus) { dev.focusMode = .autoFocus }
             if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = p }
@@ -888,6 +895,27 @@ final class CameraController: NSObject, ObservableObject {
             } else if c.isVideoOrientationSupported {
                 c.videoOrientation = portrait ? .portrait : .landscapeRight
             }
+        }
+    }
+
+    /// Toque corto con enfoque de una vez (.autoFocus) y medición en el punto: si nadie
+    /// lo suelta, el foco queda clavado a esa distancia y la exposición sigue midiendo
+    /// ese punto aunque se mueva la cámara (visor oscuro si se tocó algo claro). Como
+    /// la cámara de iOS y GCam, cuando cambia la escena vuelve a foco y exposición
+    /// continuos en el centro. El toque largo (bloqueo) no se suelta.
+    private var tapLocked = false
+    private var areaObserver: NSObjectProtocol?
+
+    private func releaseTap() {
+        sessionQueue.async {
+            guard !self.tapLocked, let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            let c = CGPoint(x: 0.5, y: 0.5)
+            if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = c }
+            if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+            if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = c }
+            if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+            dev.isSubjectAreaChangeMonitoringEnabled = false
+            dev.unlockForConfiguration()
         }
     }
 
@@ -1070,6 +1098,10 @@ final class CameraController: NSObject, ObservableObject {
     private(set) var lastViewfinder: (duration: Double, iso: Float, frozen: Bool, mode: String) = (0, 0, false, "")
     /// Luces del visor (parte casi blanca) que usó el último plan.
     private(set) var lastClipped: Float = 0
+    /// Sombras del visor (lineal, percentil 25) al disparar.
+    private(set) var lastShadow: Float = -1
+    /// Mediana de la luma del visor al disparar (0…255).
+    private(set) var lastPreviewMedian: Int = -1
     let highlights = HighlightMeter()
 
     func plan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
@@ -1079,16 +1111,19 @@ final class CameraController: NSObject, ObservableObject {
         lastViewfinder = (frozenExposure?.duration ?? CMTimeGetSeconds(dev.exposureDuration),
                           frozenExposure?.iso ?? dev.iso, frozenExposure != nil, modes[dev.exposureMode] ?? "?")
         lastClipped = highlights.clippedFraction
+        lastShadow = highlights.shadowLevel
+        lastPreviewMedian = highlights.previewMedian
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
                                     astroSeconds: tuning.astroDuration.rawValue, viewfinder: frozenExposure,
-                                    clipped: lastClipped)
+                                    clipped: lastClipped, shadowLevel: lastShadow, bias: dev.exposureTargetBias)
     }
 
     /// Plan estimado para mostrar la duración en el obturador (sin tocar el estado del disparo).
     func estimatePlan(tuning: Tuning, kind: ShotKind) -> ExposurePlan? {
         guard let dev = device else { return nil }
         return ExposurePlanner.plan(device: dev, tuning: tuning, kind: kind,
-                                    astroSeconds: tuning.astroDuration.rawValue, clipped: highlights.clippedFraction)
+                                    astroSeconds: tuning.astroDuration.rawValue, clipped: highlights.clippedFraction,
+                                    shadowLevel: highlights.shadowLevel, bias: dev.exposureTargetBias)
     }
 
     var hasRaw: Bool { rawFormat != 0 }

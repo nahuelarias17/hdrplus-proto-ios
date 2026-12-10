@@ -100,6 +100,7 @@ enum ConfigExporter {
         put("icam_sharpen", t.sharpenGlobalScale)
         put("icam_hdr_strength", t.hdrStrength)
         put("icam_underexposure", t.underexposureEV)
+        put("icam_shadow_boost", t.maxShadowBoostEV)
         put("icam_noise_scale", t.noiseScale)
         put("icam_quality_night", t.qualityNight)
         put("icam_quality_portrait", t.qualityPortrait)
@@ -170,6 +171,7 @@ extension GCamXMLConfig {
         if let v = number("icam_sharpen") { t.sharpenGlobalScale = v }
         if let v = number("icam_hdr_strength") { t.hdrStrength = v }
         if let v = number("icam_underexposure") { t.underexposureEV = v }
+        if let v = number("icam_shadow_boost") { t.maxShadowBoostEV = min(max(v, 0), 3) }
         if let v = number("icam_noise_scale") { t.noiseScale = min(max(v, 0.25), 4) }
         if let v = number("icam_quality_night") { t.qualityNight = Int(v) }
         if let v = number("icam_quality_portrait") { t.qualityPortrait = Int(v) }

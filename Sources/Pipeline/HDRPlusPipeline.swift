@@ -162,6 +162,37 @@ final class BurstSession {
     private let tuning: Tuning
     private let plan: ExposurePlan
     private let portraitMode: Bool
+
+    /// Recorte central 1/zoom (profundidad y matte cuando la superresolución ya amplió).
+    static func centerCrop(_ im: CIImage?, _ zoom: Float) -> CIImage? {
+        guard let im, zoom > 1.01 else { return im }
+        let e = im.extent, w = e.width / CGFloat(zoom), h = e.height / CGFloat(zoom)
+        return im.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
+    }
+
+    /// Diagnóstico: mediana y p25 de la luma (0…255, sRGB) de una textura. `linear`:
+    /// la textura es lineal (blanco = 1) y se multiplica por `gain` antes de codificar.
+    static func lumaStats(_ tex: MTLTexture, gain: Float, linear: Bool, context: CIContext) -> String {
+        guard let img = CIImage(mtlTexture: tex, options: [.colorSpace: NSNull()]) else { return "?" }
+        let w = 64, h = 48
+        let small = img.transformed(by: CGAffineTransform(scaleX: CGFloat(w) / img.extent.width,
+                                                          y: CGFloat(h) / img.extent.height))
+        var px = [Float](repeating: 0, count: w * h * 4)
+        context.render(small, toBitmap: &px, rowBytes: w * 16, bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                       format: .RGBAf, colorSpace: nil)
+        var ys = [Float]()
+        ys.reserveCapacity(w * h)
+        for i in 0..<(w * h) {
+            var y = 0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2]
+            if linear {
+                let l = min(max(y * gain, 0), 1)
+                y = l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055
+            }
+            ys.append(min(max(y, 0), 1) * 255)
+        }
+        ys.sort()
+        return String(format: "luma mediana %.0f p25 %.0f", ys[ys.count / 2], ys[ys.count / 4])
+    }
     private let depth: CIImage?
     private let matte: CIImage?
     private var output: OutputOptions
@@ -253,7 +284,12 @@ final class BurstSession {
 
         progress("Decodificando base…")
         let tex = try decodeClean(base)
-        if output.cropZoom >= SuperRes.minZoom, base.bayer != nil, !portraitMode, plan.frameCount >= 2,
+        if let f = p.decoder.makeFilter(base.dng) {
+            ShotLog.write(String(format: "DNG base: baselineExposure %+.2f EV · exposure %+.2f", f.baselineExposure, f.exposure))
+        }
+        // También en Retrato: SR deja la imagen ya ampliada al tamaño final (como el
+        // zoom_crop que se saltea), así que la profundidad y el matte siguen calzando.
+        if output.cropZoom >= SuperRes.minZoom, base.bayer != nil, plan.frameCount >= 2,
            plan.kind != .astro, plan.kind != .longExposure {
             progress("Preparando zoom por superresolución…")
             let (s, info) = SuperRes.start(metal: p.metal, base: base, reference: tex, decoder: p.decoder,
@@ -410,11 +446,13 @@ final class BurstSession {
 
         // Superresolución: la imagen ya sale ampliada en `a` (sin recorte posterior).
         var srDone = false
+        var srZoom: Float = 1
         if let sr {
             progress("Superresolución: juntando y ajustando color…")
             do {
                 ShotLog.write(try sr.finish(reference: refTex, destination: a))
                 srDone = true
+                srZoom = output.cropZoom
                 report.extra = [report.extra, String(format: "SR ×%.1f", output.cropZoom)]
                     .filter { !$0.isEmpty }.joined(separator: " · ")
                 output.cropZoom = 1
@@ -475,6 +513,7 @@ final class BurstSession {
                 cb.waitUntilCompleted()
                 guard let next = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
                 cb = next
+                ShotLog.write("ETAPA fusión lineal ×hdr: " + Self.lumaStats(b, gain: hdr, linear: true, context: p.decoder.ciContext))
                 let faces = MGCLtm.detectFaces(b, gain: hdr, context: p.decoder.ciContext)
                 caras = faces.count
                 // Con caras, BuildTonemapAndWeightCurves recibe flag = true (vector de caras no vacío).
@@ -520,7 +559,14 @@ final class BurstSession {
         MPSImageBilinearScale(device: p.metal.device).encode(commandBuffer: cb, sourceTexture: a, destinationTexture: q1)
         MPSImageGaussianBlur(device: p.metal.device, sigma: Float(qw) * 0.012)
             .encode(commandBuffer: cb, sourceTexture: q1, destinationTexture: q2)
-        let ls = tuning.lookStyle(for: plan.kind)
+        var ls = tuning.lookStyle(for: plan.kind)
+        if mgcDone {
+            // El LTM de MGC ya da el contraste local (lcf); sin el acabado MGC, la claridad
+            // propia encima lo duplicaba (fotos muy contrastadas). Saturación extra a la mitad.
+            ls.clarity = 0
+            ls.satShadows = 1 + (ls.satShadows - 1) * 0.5
+            ls.satHighlights = 1 + (ls.satHighlights - 1) * 0.5
+        }
         var lp = LookParams(satShadows: ls.satShadows, satHighlights: ls.satHighlights,
                             vibrance: ls.vibrance, clarity: ls.clarity)
         // Color de la config XML: balance, exposición, curva y color por tono.
@@ -564,13 +610,18 @@ final class BurstSession {
         cb.commit()
         cb.waitUntilCompleted()
 
+        ShotLog.write("ETAPA tono + look: " + Self.lumaStats(cur, gain: 1, linear: false, context: p.decoder.ciContext))
         var final = cur
         var sharp: MTLTexture?
         if portraitMode {
             progress("Retrato: segmentando y desenfocando…")
-            let r = try p.portrait.process(source: cur, destination: other, tuning: tuning, depth: depth, matte: matte)
+            // Con superresolución la imagen ya está ampliada: profundidad y matte (a 1×)
+            // se recortan igual para que sigan calzando con la persona.
+            let r = try p.portrait.process(source: cur, destination: other, tuning: tuning,
+                                           depth: Self.centerCrop(depth, srZoom), matte: Self.centerCrop(matte, srZoom))
+            ShotLog.write("ETAPA retrato: " + Self.lumaStats(other, gain: 1, linear: false, context: p.decoder.ciContext))
             report.faces = r.faces
-            report.extra = "\(r.subject)" + (r.appleMatte ? " · matte" : "") + (r.hardwareDepth ? " · prof. cámara" : "")
+            report.extra = (srDone ? String(format: "SR ×%.1f · ", srZoom) : "") + "\(r.subject)" + (r.appleMatte ? " · matte" : "") + (r.hardwareDepth ? " · prof. cámara" : "")
                 + (r.refined ? " · refinada GCam" : "") + " · " + r.extra
             final = other
             if output.editableOriginal { sharp = cur }

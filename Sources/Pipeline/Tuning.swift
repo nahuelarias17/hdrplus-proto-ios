@@ -17,6 +17,14 @@ struct Tuning {
     /// proto: cuánto subexponer la ráfaga respecto del AE del visor (en EV).
     /// HDR+ captura corto para proteger altas luces y recupera sombras al fusionar.
     var underexposureEV: Float = 1.0
+    /// proto: exposición larga de HDR+ (sombras). Nivel lineal al que se lleva el
+    /// percentil 25 del visor y cuánto puede subir sobre el AE. Calibrado con la toma
+    /// del 9/12 19:32: con el AE de Apple, el revelado MGC dejó el p25 en 11/255 y la
+    /// mediana en 30 contra 66 y ~79 del visor (≈2,5 EV más oscuro). 0.18 ≈ 118/255.
+    var shadowTargetLinear: Float = 0.18
+    var maxShadowBoostEV: Float = 3.0
+    /// proto: tope de larga/corta solo para contraluz (cuando 9.8 no alcanza).
+    var backlitMaxHdrRatio: Float = 16
     /// GCam: num_base_frame_candidates.
     var numBaseFrameCandidates: Int = 4
 
@@ -102,7 +110,7 @@ struct Tuning {
 
     // MARK: - Retrato
     /// GCam frame_count_b_portrait: menos frames que en foto.
-    var portraitFrameCount: Int = 6
+    var portraitFrameCount: Int = 8
     /// Radio máximo del bokeh, como fracción del ancho.
     var portraitBlur: Float = 0.012
     /// Realce de caras (PortraitBrighteningProcessor).

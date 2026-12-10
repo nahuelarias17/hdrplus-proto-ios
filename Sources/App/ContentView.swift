@@ -1050,13 +1050,14 @@ final class AppModel: ObservableObject {
             return
         }
         let vf = camera.lastViewfinder
-        ShotLog.write(String(format: "TOMA %@ · tipo %@%@%@ · config %@ · visor 1/%.0f s ISO %.0f (TET %.1f, AE %@%@, sesgo %+.2f EV) · captura 1/%.0f s ISO %.0f · %ld cuadros · EV modo %+.2f · ganancia ×%.2f · base %@ · zoom %.2f · luces quemadas %.2f%% (+%.1f EV)",
+        ShotLog.write(String(format: "TOMA %@ · tipo %@%@%@ · config %@ · visor 1/%.0f s ISO %.0f (TET %.1f, AE %@%@, sesgo %+.2f EV) · captura 1/%.0f s ISO %.0f · %ld cuadros · EV modo %+.2f · ganancia ×%.2f · base %@ · zoom %.2f · luces quemadas %.2f%% (+%.1f EV) · sombras %.3f → larga +%.2f EV · hdr ×%.2f · visor mediana %ld",
                              mode.rawValue, kind.rawValue, autoNightNow ? " (noche auto)" : "", flashing ? " · flash" : "",
                              settings.xmlConfig ?? "—", 1 / max(vf.duration, 1e-6), vf.iso, vf.duration * Double(vf.iso),
                              vf.mode, vf.frozen ? ", al tocar el obturador" : "", exposureBias,
                              1 / max(plan.durationSeconds, 1e-6), plan.iso, plan.frameCount, t.shotEV, plan.restoreGain,
                              t.neutralBase ? "HDR+ (curva de la config)" : "iCam", Double(zoom),
-                             camera.lastClipped * 100, HighlightMeter.extraEV(camera.lastClipped)))
+                             camera.lastClipped * 100, HighlightMeter.extraEV(camera.lastClipped),
+                             camera.lastShadow, plan.shadowBoostEV, plan.restoreGain, camera.lastPreviewMedian))
         // Modelo de ruido: el manual de LMC (en ISO de Android) y la escala.
         if let m = t.manualNoise { t.noise = m.model(baseISO: plan.iso / max(plan.analogGain, 1e-3)) }
         if abs(t.noiseScale - 1) > 0.01 { t.noise = t.noise.scaled(t.noiseScale) }
@@ -1106,7 +1107,7 @@ final class AppModel: ObservableObject {
             : String(format: "%@: %d frames de %.2f s · no muevas el teléfono", kind.rawValue, total, perFrame)
 
         // Zoom por superresolución: se guarda el Bayer crudo de cada cuadro (ver SuperRes).
-        let srZoom = output.cropZoom >= SuperRes.minZoom && mode != .portrait && plan.frameCount >= 2
+        let srZoom = output.cropZoom >= SuperRes.minZoom && plan.frameCount >= 2
             && kind != .astro && kind != .longExposure
         camera.captureBurst(plan: plan, keepBayer: srZoom, onFrame: { [weak self] frame, n in
             queue.async {
@@ -1157,6 +1158,20 @@ final class AppModel: ObservableObject {
         })
     }
 
+    /// Brillo de la foto final para medir la exposición: mediana y percentil 25 de la luma (0…255).
+    static func lumaStats(_ image: UIImage?) -> String {
+        guard let cg = image?.cgImage else { return "" }
+        let w = 64, h = 48
+        var px = [UInt8](repeating: 0, count: w * h)
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return "" }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let s = px.sorted()
+        return " · luma mediana \(s[s.count / 2]) p25 \(s[s.count / 4])"
+    }
+
     private func saveFinished(_ data: Data?, image: UIImage?, summary: String, raw: Data? = nil,
                               original: Data? = nil, aperture: String = "") {
         guard let data else {
@@ -1173,7 +1188,7 @@ final class AppModel: ObservableObject {
                 switch saved {
                 case .success:
                     self.message = "Guardada en Fotos"
-                    ShotLog.write("LISTA \(summary) · \(data.count / 1024) KB")
+                    ShotLog.write("LISTA \(summary) · \(data.count / 1024) KB" + Self.lumaStats(image))
                     self.busy = false
                 case .failure(let e):
                     let ne = e as NSError
@@ -2419,6 +2434,7 @@ struct SettingsView: View {
                     slider("Exposición", $model.tuning.evPhoto, -2...2, "%+.1f EV")
                     qualityPicker("Calidad HEIC", $model.tuning.qualityPhoto)
                     slider("Subexposición", $model.tuning.underexposureEV, 0...3, "%.1f EV")
+                    slider("Sombras (exposición larga)", $model.tuning.maxShadowBoostEV, 0...3, "hasta +%.1f EV")
                     slider("Intensidad HDR", $model.tuning.hdrStrength, 0...2, "×%.2f")
                     VStack(alignment: .leading) {
                         Text(String(format: "Exposición máx.: %.0f ms", model.tuning.maxHandheldExposureMs))

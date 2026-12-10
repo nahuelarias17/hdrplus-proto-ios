@@ -116,7 +116,7 @@ struct AppSettings: Codable, Equatable {
 struct ProcessingPrefs: Codable, Equatable {
     var framesPhoto = 8
     var framesNight = 15
-    var framesPortrait = 6
+    var framesPortrait = 8
     var astroMaxFrames = 300
     var maxPhotoMs = 33.3
     var maxNightMs = 250.0
@@ -130,6 +130,7 @@ struct ProcessingPrefs: Codable, Equatable {
     var antibanding: Antibanding = .auto
     var noiseScale: Float = 1
     var manualNoise: ManualNoise?
+    var shadowBoost3: Float = 3
 
     init() {}
 
@@ -150,6 +151,7 @@ struct ProcessingPrefs: Codable, Equatable {
         antibanding = t.antibanding
         noiseScale = t.noiseScale
         manualNoise = t.manualNoise
+        shadowBoost3 = t.maxShadowBoostEV
     }
 
     func apply(to t: inout Tuning) {
@@ -170,6 +172,7 @@ struct ProcessingPrefs: Codable, Equatable {
         t.antibanding = antibanding
         t.noiseScale = noiseScale
         t.manualNoise = manualNoise
+        t.maxShadowBoostEV = shadowBoost3
     }
 }
 
@@ -195,5 +198,7 @@ extension ProcessingPrefs {
         antibanding = get(.antibanding, antibanding)
         noiseScale = get(.noiseScale, noiseScale)
         manualNoise = (try? c.decodeIfPresent(ManualNoise.self, forKey: .manualNoise)) ?? nil
+        // Clave nueva: el tope pasó de 2 a 3 EV; el valor viejo guardado no se arrastra.
+        shadowBoost3 = get(.shadowBoost3, shadowBoost3)
     }
 }
