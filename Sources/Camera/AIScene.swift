@@ -188,6 +188,10 @@ enum AIScene: Int, CaseIterable {
     /// que pasa el umbral; nil = ninguna (el botón AI queda sin escena).
     static func classify(_ labels: [(String, Float)], threshold: Float = 0.35) -> AIScene? {
         var best: (AIScene, Float)?
+        // Cielo, nubes y nublado son fondo: solo mandan si no hay otra escena (ej. una
+        // planta delante del cielo usa el filtro de plantas aunque el cielo tenga más confianza).
+        let background: Set<AIScene> = [.sky, .cloud, .overcast]
+        var bestBackground: (AIScene, Float)?
         for (id, conf) in labels {
             let parts = Set(id.lowercased().split(separator: "_").map(String.init))
             guard let scene = words.first(where: { !$0.1.isDisjoint(with: parts) })?.0 else { continue }
@@ -196,8 +200,10 @@ enum AIScene: Int, CaseIterable {
             let lowBar: Set<AIScene> = [.greenPlants, .flower, .succulent, .grass, .insect]
             guard conf >= (lowBar.contains(scene) ? min(threshold, 0.2) : threshold) else { continue }
             // Entre etiquetas de la misma confianza manda la más específica (orden de `words`).
-            if best == nil || conf > best!.1 { best = (scene, conf) }
+            if background.contains(scene) {
+                if bestBackground == nil || conf > bestBackground!.1 { bestBackground = (scene, conf) }
+            } else if best == nil || conf > best!.1 { best = (scene, conf) }
         }
-        return best?.0
+        return (best ?? bestBackground)?.0
     }
 }
