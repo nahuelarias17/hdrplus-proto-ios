@@ -72,9 +72,14 @@ final class PortraitProcessor {
             }
         } else if #available(iOS 17.0, *) {
             let fg = VNGenerateForegroundInstanceMaskRequest()
-            try? handler.perform([fg])
+            let animals = VNRecognizeAnimalsRequest()
+            try? handler.perform([fg, animals])
+            // Con un perro o gato, solo esa instancia (no el pie ni lo que haya alrededor).
+            let boxes = SubjectMask.animalBoxes(animals)
             if let obs = fg.results?.first,
-               let pb = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
+               case let pick = boxes.isEmpty ? obs.allInstances : SubjectMask.instances(obs, boxes: boxes, point: nil),
+               !pick.isEmpty,
+               let pb = try? obs.generateScaledMaskForImage(forInstances: pick, from: handler) {
                 mask = CIImage(cvPixelBuffer: pb)
                 // Objetos: la máscara de "levantar sujeto" de Apple es de resolución
                 // completa y con buen borde; se usa como matte fino igual que la de

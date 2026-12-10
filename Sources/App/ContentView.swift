@@ -999,6 +999,12 @@ final class AppModel: ObservableObject {
             : nil
         trackedKind = nil
         searchUntil = nil
+        if mode == .portrait && livePortraitOn {
+            // Desenfoque en vivo: tocar un objeto o mascota lo elige como sujeto; tocar
+            // una persona (o algo que no es un objeto, como el piso) vuelve a automático.
+            let person = hit.map { $0.kind == .face || $0.kind == .person } ?? false
+            livePortrait.setTap(person || lock ? nil : CGPoint(x: 1 - devicePoint.y, y: devicePoint.x))
+        }
         if let hit {
             trackBase = (devicePoint, screen)
             trackedSubject = hit.id

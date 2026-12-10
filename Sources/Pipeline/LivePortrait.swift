@@ -23,6 +23,17 @@ final class LivePortrait {
     private var pool: CVPixelBufferPool?
     private var poolSize = CGSize.zero
     private var lastObjectMask = Date.distantPast
+    /// Punto tocado en el cuadro vertical (0…1, origen arriba a la izquierda).
+    private var tap: CGPoint?
+    /// Lecturas seguidas sin sujeto: a las 2 se saca el desenfoque.
+    private var misses = 0
+
+    private enum MaskResult { case mask(CIImage, Float), none, skip }
+
+    /// Tocar un objeto lo elige como sujeto del desenfoque (nil = automático).
+    func setTap(_ p: CGPoint?) {
+        lock.lock(); tap = p; lastObjectMask = .distantPast; lock.unlock()
+    }
 
     func update(blur: Float, minBlur: Float) {
         lock.lock(); self.blur = blur; self.minBlur = minBlur; lock.unlock()
@@ -39,7 +50,7 @@ final class LivePortrait {
     }
 
     func clear() {
-        lock.lock(); mask = nil; lock.unlock()
+        lock.lock(); mask = nil; tap = nil; misses = 0; lock.unlock()
         sink.clear()
     }
 
@@ -54,9 +65,17 @@ final class LivePortrait {
         lock.unlock()
         if launch {
             visionQueue.async { [self] in
-                let newMask = computeMask(pb)
+                let result = computeMask(pb)
                 lock.lock()
-                if let newMask { mask = newMask.0; maskCoverage = newMask.1 }
+                switch result {
+                case .mask(let m, let c): mask = m; maskCoverage = c; misses = 0
+                case .none:
+                    // Sin sujeto no se desenfoca nada (antes quedaba la última máscara
+                    // o se recortaba cualquier objeto y el visor se veía borroso al azar).
+                    misses += 1
+                    if misses >= 2 { mask = nil }
+                case .skip: break
+                }
                 busy = false
                 lock.unlock()
             }
@@ -95,32 +114,46 @@ final class LivePortrait {
         sink.show(out, at: CMSampleBufferGetPresentationTimeStamp(sample))
     }
 
-    private func computeMask(_ pb: CVPixelBuffer) -> (CIImage, Float)? {
+    private func computeMask(_ pb: CVPixelBuffer) -> MaskResult {
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
-        let seg = VNGeneratePersonSegmentationRequest()
-        seg.qualityLevel = .balanced
-        seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        try? handler.perform([seg])
-        if let m = seg.results?.first?.pixelBuffer {
-            let c = coverage(m)
-            if c > 0.01 { return (CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()]), c) }
+        lock.lock(); let tapped = tap; lock.unlock()
+        if tapped == nil {
+            let seg = VNGeneratePersonSegmentationRequest()
+            seg.qualityLevel = .balanced
+            seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            try? handler.perform([seg])
+            if let m = seg.results?.first?.pixelBuffer {
+                let c = coverage(m)
+                if c > 0.01 { return .mask(CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()]), c) }
+            }
         }
-        // Objetos: la máscara de sujeto es más pesada; unas 4 veces por segundo.
-        guard #available(iOS 17.0, *), Date().timeIntervalSince(lastObjectMask) > 0.25 else { return nil }
+        // Mascotas u objeto tocado: la máscara de sujeto es más pesada; unas 4 veces por segundo.
+        guard #available(iOS 17.0, *) else { return .none }
+        guard Date().timeIntervalSince(lastObjectMask) > 0.25 else { return .skip }
         lastObjectMask = Date()
+        let animals = VNRecognizeAnimalsRequest()
+        try? handler.perform([animals])
+        let boxes = tapped == nil ? SubjectMask.animalBoxes(animals) : []
+        guard !boxes.isEmpty || tapped != nil else { return .none }
         let fg = VNGenerateForegroundInstanceMaskRequest()
         try? handler.perform([fg])
-        if let obs = fg.results?.first,
-           let m = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
+        guard let obs = fg.results?.first else { return .none }
+        let pick = SubjectMask.instances(obs, boxes: boxes, point: tapped)
+        if pick.isEmpty, tapped != nil {
+            // Se tocó el vacío (piso, pared): vuelve a automático.
+            lock.lock(); tap = nil; lastObjectMask = .distantPast; lock.unlock()
+            return .skip
+        }
+        if !pick.isEmpty, let m = try? obs.generateScaledMaskForImage(forInstances: pick, from: handler) {
             // Máscara en float: cobertura aproximada por la caja del sujeto.
             let ci = CIImage(cvPixelBuffer: m, options: [.colorSpace: NSNull()])
             let avg = ci.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: ci.extent)])
             var px = [Float](repeating: 0, count: 4)
             self.ci.render(avg, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
                            format: .RGBAf, colorSpace: nil)
-            return (ci, px[0])
+            return .mask(ci, px[0])
         }
-        return nil
+        return .none
     }
 
     private func buffer(_ size: CGSize) -> CVPixelBuffer? {
