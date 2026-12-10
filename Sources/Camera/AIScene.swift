@@ -23,6 +23,8 @@ enum AIScene: Int, CaseIterable {
     case grass = 16, mapleLeaves = 17, succulent = 18, building = 19, city = 20, cloud = 21
     case overcast = 22, backlight = 23, human = 25, jewelry = 26, buddha = 27, cow = 28, curry = 29
     case motorbike = 30, temple = 31, beach = 32, tower = 34, moon = 35, sculpture = 37
+    /// Bichos (insectos, arañas, mariposas): no está en MIUI, pedido del usuario.
+    case insect = 38
 
     var name: String {
         switch self {
@@ -60,6 +62,7 @@ enum AIScene: Int, CaseIterable {
         case .tower: return "Torre"
         case .moon: return "Luna"
         case .sculpture: return "Escultura"
+        case .insect: return "Bichos"
         }
     }
 
@@ -95,6 +98,7 @@ enum AIScene: Int, CaseIterable {
         case .tower: return "antenna.radiowaves.left.and.right"
         case .moon: return "moon"
         case .sculpture: return "figure.stand"
+        case .insect: return "ladybug.fill"
         }
     }
 
@@ -131,6 +135,8 @@ enum AIScene: Int, CaseIterable {
         case .motorbike: return "A-MOTORBIKE.png"
         case .temple: return "A-TEMPLE.png"
         case .beach: return "A-BEACH.png"
+        // Bichos: el verde de plantas (suelen estar sobre hojas o flores).
+        case .insect: return "A-GREEN_PLANTS.png"
         }
     }
 
@@ -148,12 +154,16 @@ enum AIScene: Int, CaseIterable {
         (.curry, ["curry"]),
         (.food, ["food", "dish", "meal", "dessert", "fruit", "vegetable", "pizza", "cake", "bread", "salad",
                  "burger", "hamburger", "pasta", "sushi", "soup", "sandwich", "steak", "noodles", "breakfast"]),
+        (.insect, ["insect", "bug", "butterfly", "bee", "ant", "beetle", "ladybug", "dragonfly", "spider",
+                   "moth", "caterpillar", "grasshopper", "cricket", "fly", "mosquito", "wasp", "cockroach",
+                   "arachnid", "invertebrate", "snail", "worm", "cicada", "mantis"]),
         (.succulent, ["succulent", "cactus"]),
         (.flower, ["flower", "blossom", "rose", "tulip", "sunflower", "daisy", "orchid", "bouquet", "lily"]),
         (.mapleLeaves, ["maple"]),
         (.autumn, ["autumn"]),
         (.grass, ["grass", "lawn", "meadow"]),
-        (.greenPlants, ["plant", "foliage", "leaf", "tree", "forest", "bush", "shrub", "houseplant", "jungle", "garden"]),
+        (.greenPlants, ["plant", "plants", "foliage", "leaf", "leaves", "tree", "forest", "bush", "shrub", "houseplant",
+                        "jungle", "garden", "fern", "vine", "ivy", "moss", "herb", "potted", "bonsai", "greenery"]),
         (.jewelry, ["jewelry", "necklace", "bracelet", "earring", "earrings", "gemstone", "diamond"]),
         (.candlelight, ["candle", "candles", "candlelight"]),
         (.buddha, ["buddha"]),
@@ -176,9 +186,14 @@ enum AIScene: Int, CaseIterable {
     /// que pasa el umbral; nil = ninguna (el botón AI queda sin escena).
     static func classify(_ labels: [(String, Float)], threshold: Float = 0.35) -> AIScene? {
         var best: (AIScene, Float)?
-        for (id, conf) in labels where conf >= threshold {
+        for (id, conf) in labels {
             let parts = Set(id.lowercased().split(separator: "_").map(String.init))
             guard let scene = words.first(where: { !$0.1.isDisjoint(with: parts) })?.0 else { continue }
+            // Plantas, flores y bichos: Vision les da poca confianza (reparte entre muchas
+            // etiquetas de vegetación) y antes no pasaban el umbral; ahora alcanza con 0,2.
+            let lowBar: Set<AIScene> = [.greenPlants, .flower, .succulent, .grass, .insect]
+            guard conf >= (lowBar.contains(scene) ? min(threshold, 0.2) : threshold) else { continue }
+            // Entre etiquetas de la misma confianza manda la más específica (orden de `words`).
             if best == nil || conf > best!.1 { best = (scene, conf) }
         }
         return best?.0

@@ -99,6 +99,8 @@ final class XiaomiEngine {
     private var liveMask: MTLTexture?
     private var pendingFreeze = false
     private var pendingClone = false
+    /// Parte del cuadro que ocupa la persona en la última silueta guardada.
+    private var lastMaskCoverage: Float = 0
     private var lastOut: CVPixelBuffer?
     private(set) var clips: [URL] = []
     private let liveRequest = VNGeneratePersonSegmentationRequest()
@@ -304,8 +306,13 @@ final class XiaomiEngine {
             if pendingFreeze {
                 pendingFreeze = false
                 if frozen.count < Self.maxSubjects, let m = mask(pb, still: true, owned: true), let f = copy(src) {
-                    frozen.append((f, m))
-                    onCount?(frozen.count)
+                    if lastMaskCoverage < 0.004 {
+                        onStatus?("No se ve a la persona para congelarla: que entre entera en el cuadro.")
+                    } else {
+                        frozen.append((f, m))
+                        onCount?(frozen.count)
+                        onStatus?("Congelada \(frozen.count) de \(Self.maxSubjects): la persona puede seguir moviéndose")
+                    }
                 } else if frozen.count >= Self.maxSubjects {
                     onStatus?("Hasta \(Self.maxSubjects) sujetos congelados")
                 }
@@ -317,10 +324,20 @@ final class XiaomiEngine {
             if pendingClone {
                 pendingClone = false
                 if cloneBase == nil {
+                    // Primera toma: el fondo con la persona en su primer lugar (como MIUI).
                     cloneBase = copy(src)
+                    onStatus?("Clon 1 listo. Ahora la persona se mueve a otro lugar y tocás otra vez (hasta \(Self.maxSubjects)).")
                 } else if frozen.count < Self.maxSubjects - 1, let m = mask(pb, still: true, owned: true),
                           let f = copy(src) {
-                    frozen.append((f, m))
+                    if lastMaskCoverage < 0.004 {
+                        // Sin persona en la silueta no hay nada que clonar: no se cuenta.
+                        onStatus?("No se ve a la persona: que entre entera en el cuadro, con buena luz, y tocá otra vez.")
+                    } else {
+                        frozen.append((f, m))
+                        let k = frozen.count + 1
+                        onStatus?(k >= Self.maxSubjects ? "Clon \(k) listo: guardando…"
+                                  : "Clon \(k) listo. Otro lugar y tocá otra vez, o «Guardar».")
+                    }
                 } else {
                     onStatus?("Hasta \(Self.maxSubjects) sujetos por foto")
                 }
@@ -405,7 +422,7 @@ final class XiaomiEngine {
         let img = CIImage(cvPixelBuffer: pb)
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         let data = ci.heifRepresentation(of: img, format: .RGBA8, colorSpace: space,
-                                         options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.92])
+                                         options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.95])
         let thumb = ci.createCGImage(img, from: img.extent).map { UIImage(cgImage: $0) }
         guard let data else { onStatus?("No se pudo guardar la foto"); return }
         onPhoto?(data, thumb)
@@ -473,8 +490,17 @@ final class XiaomiEngine {
         CVPixelBufferLockBaseAddress(m, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(m, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(m) else { return nil }
-        target.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: base,
-                       bytesPerRow: CVPixelBufferGetBytesPerRow(m))
+        let row = CVPixelBufferGetBytesPerRow(m)
+        target.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: base, bytesPerRow: row)
+        if owned {
+            // Qué parte del cuadro es persona (para no "clonar" una silueta vacía).
+            let p = base.assumingMemoryBound(to: UInt8.self)
+            var on = 0, total = 0
+            for y in stride(from: 0, to: h, by: 4) {
+                for x in stride(from: 0, to: w, by: 4) { total += 1; if p[y * row + x] > 127 { on += 1 } }
+            }
+            lastMaskCoverage = Float(on) / Float(max(total, 1))
+        }
         return target
     }
 
@@ -510,40 +536,139 @@ final class XiaomiEngine {
     }
 }
 
-/// Vlog: une los clips con un fundido cruzado de 0,5 s (las plantillas de Xiaomi se
-/// descargan aparte; esta es la transición base de FilmDream).
+/// Vlog de Xiaomi (VlogViewModel / FilmDream): une los clips en un solo video.
+/// - Con música: como las plantillas de MIUI, los cortes caen en el pulso de la canción
+///   (se detectan los golpes de la música), cada clip dura un número entero de pulsos,
+///   la música va de fondo y el sonido de los clips queda bajo.
+/// - Sin música: fundido cruzado de 0,5 s (la transición base de FilmDream).
+/// La música de las plantillas de Xiaomi tiene derechos y no se puede incluir: se elige
+/// una canción propia (archivo de audio).
+///
+/// Antes fallaba al exportar: el sonido de cada clip se insertaba completo encima del
+/// fundido y la pista de audio quedaba más larga que el video, así que las
+/// instrucciones de video no cubrían todo el tiempo y AVFoundation rechazaba la exportación.
 enum VlogJoiner {
-    static func join(_ clips: [URL], completion: @escaping (URL?) -> Void) {
-        guard clips.count > 1 else { completion(clips.first); return }
+    static func join(_ clips: [URL], music: URL? = nil, completion: @escaping (URL?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let usable = clips.filter { AVURLAsset(url: $0).tracks(withMediaType: .video).first != nil }
+            guard !usable.isEmpty else { completion(nil); return }
+            if let music, let beats = BeatDetector.beats(in: music) {
+                cutToBeat(usable, music: music, beats: beats, completion: completion)
+            } else if usable.count == 1 {
+                completion(usable[0])
+            } else {
+                crossfade(usable, completion: completion)
+            }
+        }
+    }
+
+    // MARK: Con música
+
+    private static func cutToBeat(_ clips: [URL], music: URL, beats: BeatDetector.Result,
+                                  completion: @escaping (URL?) -> Void) {
+        let comp = AVMutableComposition()
+        guard let video = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { completion(nil); return }
+        let original = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        let period = beats.period
+        var cursor = CMTime.zero
+        var size = CGSize.zero
+        var transform = CGAffineTransform.identity
+        for url in clips {
+            let asset = AVURLAsset(url: url)
+            guard let vt = asset.tracks(withMediaType: .video).first else { continue }
+            let total = CMTimeGetSeconds(vt.timeRange.duration)
+            // Se saltea el arranque (el toque del obturador mueve el teléfono).
+            let skip = total > 2 ? 0.3 : 0
+            let avail = total - skip
+            guard avail > 0.2 else { continue }
+            // Hasta 8 pulsos por clip (cortes cortos, como las plantillas).
+            var n = (avail / period).rounded(.down)
+            n = min(max(n, 1), 8)
+            let len = min(n * period, avail)
+            let range = CMTimeRange(start: CMTime(seconds: skip, preferredTimescale: 600),
+                                    duration: CMTime(seconds: len, preferredTimescale: 600))
+            try? video.insertTimeRange(range, of: vt, at: cursor)
+            if let at = asset.tracks(withMediaType: .audio).first {
+                let ar = CMTimeRangeGetIntersection(range, otherRange: at.timeRange)
+                if CMTimeCompare(ar.duration, .zero) > 0 { try? original?.insertTimeRange(ar, of: at, at: cursor) }
+            }
+            if size == .zero { size = vt.naturalSize; transform = vt.preferredTransform }
+            cursor = CMTimeAdd(cursor, range.duration)
+        }
+        guard CMTimeCompare(cursor, .zero) > 0 else { completion(nil); return }
+        video.preferredTransform = transform
+        // Música desde el primer golpe, recortada al largo del video, con salida en fundido.
+        let song = AVURLAsset(url: music)
+        let mix = AVMutableAudioMix()
+        var params: [AVMutableAudioMixInputParameters] = []
+        if let mt = song.tracks(withMediaType: .audio).first,
+           let musicTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            let start = CMTime(seconds: beats.firstBeat, preferredTimescale: 600)
+            let avail = CMTimeSubtract(mt.timeRange.duration, start)
+            let dur = CMTimeMinimum(cursor, avail)
+            if CMTimeCompare(dur, .zero) > 0 {
+                try? musicTrack.insertTimeRange(CMTimeRange(start: start, duration: dur), of: mt, at: .zero)
+                let p = AVMutableAudioMixInputParameters(track: musicTrack)
+                let fade = CMTimeMinimum(CMTime(seconds: 1.5, preferredTimescale: 600), dur)
+                p.setVolume(1, at: .zero)
+                p.setVolumeRamp(fromStartVolume: 1, toEndVolume: 0,
+                                timeRange: CMTimeRange(start: CMTimeSubtract(dur, fade), duration: fade))
+                params.append(p)
+            }
+        }
+        if let original {
+            let p = AVMutableAudioMixInputParameters(track: original)
+            p.setVolume(params.isEmpty ? 1 : 0.3, at: .zero)
+            params.append(p)
+        }
+        mix.inputParameters = params
+        export(comp, videoComposition: nil, audioMix: mix, clips: clips, completion: completion)
+    }
+
+    // MARK: Sin música
+
+    private static func crossfade(_ clips: [URL], completion: @escaping (URL?) -> Void) {
         let comp = AVMutableComposition()
         guard let v1 = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
               let v2 = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
             completion(nil); return
         }
-        let audio = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        // El sonido también va en dos pistas alternadas: insertarlo en una sola encima del
+        // fundido corría todo lo que seguía y la composición quedaba más larga que el video.
+        let a1 = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        let a2 = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
         let fade = CMTime(value: 1, timescale: 2)
         var cursor = CMTime.zero
-        var instructions: [AVMutableVideoCompositionInstruction] = []
         var size = CGSize.zero
-        var ranges: [(track: AVMutableCompositionTrack, range: CMTimeRange)] = []
-        for (i, url) in clips.enumerated() {
+        var ranges: [(track: AVMutableCompositionTrack, audio: AVMutableCompositionTrack?, range: CMTimeRange)] = []
+        for url in clips {
             let asset = AVURLAsset(url: url)
             guard let vt = asset.tracks(withMediaType: .video).first else { continue }
+            let i = ranges.count
             let track = i % 2 == 0 ? v1 : v2
-            let dur = asset.duration
-            try? track.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: vt, at: cursor)
+            let audio = i % 2 == 0 ? a1 : a2
+            let dur = vt.timeRange.duration
+            guard CMTimeGetSeconds(dur) > 1.1 || clips.count == 1 else { continue }
+            try? track.insertTimeRange(CMTimeRange(start: vt.timeRange.start, duration: dur), of: vt, at: cursor)
             if let at = asset.tracks(withMediaType: .audio).first {
-                try? audio?.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: at, at: cursor)
+                let ar = CMTimeRangeGetIntersection(CMTimeRange(start: vt.timeRange.start, duration: dur),
+                                                    otherRange: at.timeRange)
+                if CMTimeCompare(ar.duration, .zero) > 0 { try? audio?.insertTimeRange(ar, of: at, at: cursor) }
             }
             if size == .zero { size = vt.naturalSize }
-            ranges.append((track, CMTimeRange(start: cursor, duration: dur)))
-            cursor = CMTimeAdd(cursor, i == clips.count - 1 ? dur : CMTimeSubtract(dur, fade))
+            ranges.append((track, audio, CMTimeRange(start: cursor, duration: dur)))
+            cursor = CMTimeAdd(cursor, CMTimeSubtract(dur, fade))
         }
+        guard !ranges.isEmpty, size != .zero else { completion(nil); return }
+        let end = ranges.last!.range.end
+        var instructions: [AVMutableVideoCompositionInstruction] = []
+        let mix = AVMutableAudioMix()
+        var audioParams: [AVMutableAudioMixInputParameters] = []
         for (i, r) in ranges.enumerated() {
-            // Tramo solo y, si sigue otro, el fundido hacia el siguiente.
-            let soloStart = i == 0 ? r.range.start : CMTimeAdd(r.range.start, fade)
+            let soloStart = i == 0 ? CMTime.zero : CMTimeAdd(r.range.start, fade)
             let hasNext = i < ranges.count - 1
-            let soloEnd = hasNext ? CMTimeSubtract(r.range.end, fade) : r.range.end
+            let soloEnd = hasNext ? CMTimeSubtract(r.range.end, fade) : end
             if CMTimeCompare(soloEnd, soloStart) > 0 {
                 let ins = AVMutableVideoCompositionInstruction()
                 ins.timeRange = CMTimeRange(start: soloStart, end: soloEnd)
@@ -557,26 +682,119 @@ enum VlogJoiner {
                 ins.timeRange = range
                 let out = AVMutableVideoCompositionLayerInstruction(assetTrack: r.track)
                 out.setOpacityRamp(fromStartOpacity: 1, toEndOpacity: 0, timeRange: range)
-                let inn = AVMutableVideoCompositionLayerInstruction(assetTrack: next.track)
-                ins.layerInstructions = [out, inn]
+                ins.layerInstructions = [out, AVMutableVideoCompositionLayerInstruction(assetTrack: next.track)]
                 instructions.append(ins)
+                if let a = r.audio {
+                    let p = AVMutableAudioMixInputParameters(track: a)
+                    p.setVolumeRamp(fromStartVolume: 1, toEndVolume: 0, timeRange: range)
+                    audioParams.append(p)
+                }
             }
+        }
+        mix.inputParameters = audioParams
+        // Las instrucciones tienen que cubrir toda la composición, sin huecos.
+        let total = comp.duration
+        if let last = instructions.last, CMTimeCompare(last.timeRange.end, total) < 0 {
+            last.timeRange = CMTimeRange(start: last.timeRange.start, end: total)
         }
         let vc = AVMutableVideoComposition()
         vc.renderSize = size
         vc.frameDuration = CMTime(value: 1, timescale: 30)
         vc.instructions = instructions
+        export(comp, videoComposition: vc, audioMix: mix, clips: clips, completion: completion)
+    }
+
+    private static func export(_ comp: AVMutableComposition, videoComposition: AVVideoComposition?,
+                               audioMix: AVAudioMix?, clips: [URL], completion: @escaping (URL?) -> Void) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("vlog-\(UUID().uuidString).mov")
-        guard let export = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHEVCHighestQuality) else {
-            completion(nil); return
-        }
+        let preset = AVAssetExportSession.exportPresets(compatibleWith: comp).contains(AVAssetExportPresetHEVCHighestQuality)
+            ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality
+        guard let export = AVAssetExportSession(asset: comp, presetName: preset) else { completion(nil); return }
         export.outputURL = url
         export.outputFileType = .mov
-        export.videoComposition = vc
+        export.videoComposition = videoComposition
+        export.audioMix = audioMix
         export.exportAsynchronously {
-            if export.status == .completed { clips.forEach { try? FileManager.default.removeItem(at: $0) } }
-            completion(export.status == .completed ? url : nil)
+            if export.status == .completed {
+                clips.forEach { try? FileManager.default.removeItem(at: $0) }
+                completion(url)
+            } else {
+                ShotLog.write("VLOG error al unir: \(export.error?.localizedDescription ?? "desconocido")")
+                completion(nil)
+            }
         }
+    }
+}
+
+/// Pulso de una canción para los cortes del Vlog: envolvente de energía (golpes),
+/// tempo por autocorrelación (60–180 BPM) y fase del primer golpe fuerte.
+enum BeatDetector {
+    struct Result {
+        let period: Double
+        let firstBeat: Double
+    }
+
+    static func beats(in url: URL) -> Result? {
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .audio).first,
+              let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let rate = 11025.0
+        let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
+            AVNumberOfChannelsKey: 1, AVSampleRateKey: rate,
+        ])
+        guard reader.canAdd(out) else { return nil }
+        reader.add(out)
+        // Hasta 90 s alcanzan para el tempo.
+        reader.timeRange = CMTimeRange(start: .zero, duration: CMTimeMinimum(asset.duration, CMTime(seconds: 90, preferredTimescale: 600)))
+        guard reader.startReading() else { return nil }
+        let hop = 256
+        var energy: [Float] = []
+        var acc: Float = 0, count = 0
+        while let sb = out.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(sb) {
+            var len = 0
+            var ptr: UnsafeMutablePointer<Int8>?
+            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &len, totalLengthOut: nil,
+                                              dataPointerOut: &ptr) == kCMBlockBufferNoErr, let ptr else { continue }
+            let n = len / 4
+            ptr.withMemoryRebound(to: Float.self, capacity: n) { f in
+                for i in 0..<n {
+                    acc += f[i] * f[i]
+                    count += 1
+                    if count == hop { energy.append(acc); acc = 0; count = 0 }
+                }
+            }
+        }
+        guard energy.count > 200 else { return nil }
+        // Golpes: subida de la energía en escala logarítmica.
+        let logE = energy.map { log10($0 + 1e-6) }
+        var onset = [Float](repeating: 0, count: logE.count)
+        for i in 1..<logE.count { onset[i] = max(logE[i] - logE[i - 1], 0) }
+        let fps = rate / Double(hop)
+        // Tempo: autocorrelación de la envolvente entre 60 y 180 BPM.
+        let minLag = Int((fps * 60 / 180).rounded()), maxLag = Int((fps * 60 / 60).rounded())
+        var bestLag = 0
+        var best: Float = 0
+        for lag in minLag...maxLag where lag < onset.count / 2 {
+            var sum: Float = 0
+            for i in lag..<onset.count { sum += onset[i] * onset[i - lag] }
+            // Leve preferencia por tempos cercanos a 120 BPM (como hacen los detectores de pulso).
+            let bpm = 60 * fps / Double(lag)
+            let w = Float(exp(-pow(log2(bpm / 120), 2) / 2))
+            if sum * w > best { best = sum * w; bestLag = lag }
+        }
+        guard bestLag > 0 else { return nil }
+        // Fase: el desplazamiento dentro de un período que junta más golpes, desde el primer segundo útil.
+        var bestPhase = 0
+        var phaseScore: Float = -1
+        for ph in 0..<bestLag {
+            var sum: Float = 0
+            var i = ph
+            while i < onset.count { sum += onset[i]; i += bestLag }
+            if sum > phaseScore { phaseScore = sum; bestPhase = ph }
+        }
+        return Result(period: Double(bestLag) / fps, firstBeat: Double(bestPhase) / fps)
     }
 }
 

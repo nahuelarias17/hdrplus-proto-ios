@@ -12,7 +12,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     case photosphere = "Photo Sphere"     // iig.PHOTOSPHERE
     case slowMotion = "Cámara lenta"      // fzw SLOW_MOTION
     case timelapse = "Timelapse"          // iig.TIMELAPSE
-    case longExposure = "Larga exposición" // iig.LANDSCAPE (motion blur)
+    case longExposure = "Desenfoque de movimiento" // iig.LANDSCAPE (motion blur)
     case highRes = "Alta resolución"      // iig.HIGH_RESOLUTION
     case macro = "Macro"                  // iig.MACRO_FOCUS
     case nightVideo = "Video nocturno"    // iig.VIDEO_NIGHT_SIGHT
@@ -22,7 +22,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     case pixelStable = "Video estable Pixel" // lib_eis de Pixel 10 (giroscopio + anticipación)
     case pixelBokeh = "Video retrato Pixel"  // real_time_bokeh de Pixel 10
     // De la cámara de Xiaomi (MIUI Camera, ModeConstant)
-    case ambilight = "Exposición prolongada"  // MODE_AMBILIGHT (AmbilightModule)
+    case ambilight = "Larga exposición"       // MODE_AMBILIGHT (AmbilightModule)
     case slowShutter = "Obturador lento"      // MODE_FILM_SLOWSHUTTER (207)
     case exposureDelay = "Exposición retardada" // MODE_FILM_EXPOSUREDELAY (208)
     case parallelWorld = "Mundo paralelo"     // MODE_FILM_PARALLELDREAM (212)
@@ -35,10 +35,57 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     static let carousel: [CaptureMode] = [.night, .portrait, .photo, .video]
-    static let more: [CaptureMode] = [.panorama, .photosphere, .slowMotion, .timelapse, .longExposure,
-                                      .highRes, .macro, .nightVideo, .cinematicPan, .magicZoom, .pixelHDR,
-                                      .pixelStable, .pixelBokeh, .ambilight, .slowShutter, .exposureDelay,
-                                      .parallelWorld, .timeFreeze, .clone, .superMoon, .dualVideo, .vlog]
+    /// "Más": solo los modos con entidad propia. Las variantes (video nocturno, estable,
+    /// retrato de video, paneo cinemático, 48 MP, Superluna y las larga exposición) son
+    /// opciones dentro de su modo (ver `family`), como en MIUI.
+    static let more: [CaptureMode] = [.panorama, .photosphere, .slowMotion, .timelapse, .ambilight,
+                                      .macro, .magicZoom, .pixelHDR, .parallelWorld, .timeFreeze, .clone,
+                                      .dualVideo, .vlog]
+
+    /// Modo que se ve elegido en el carrusel o en "Más" (las variantes viven adentro de otro modo).
+    var family: CaptureMode {
+        switch self {
+        case .nightVideo, .pixelStable, .pixelBokeh, .cinematicPan: return .video
+        case .highRes: return .photo
+        case .superMoon: return .night
+        case .longExposure, .slowShutter, .exposureDelay: return .ambilight
+        default: return self
+        }
+    }
+
+    /// Estilos de Video (MIUI: botones de la barra de Video en vez de modos sueltos).
+    static let videoStyles: [CaptureMode] = [.video, .pixelStable, .pixelBokeh, .cinematicPan]
+
+    /// Nombre corto del estilo de Video, para quien no sabe de video.
+    var videoStyleName: String {
+        switch self {
+        case .pixelStable: return "Súper estable"
+        case .pixelBokeh: return "Fondo desenfocado"
+        case .cinematicPan: return "Paneo suave (cámara lenta ½)"
+        default: return "Normal"
+        }
+    }
+
+    var videoStyleIcon: String {
+        switch self {
+        case .pixelStable: return "gyroscope"
+        case .pixelBokeh: return "camera.aperture"
+        case .cinematicPan: return "video.badge.waveform"
+        default: return "video"
+        }
+    }
+
+    /// Submodos de Larga exposición (MIUI: una lista de escenas dentro del modo).
+    static let longExposureVariants: [CaptureMode] = [.longExposure, .slowShutter, .exposureDelay]
+
+    var longExposureName: String {
+        switch self {
+        case .longExposure: return "Desenfoque de movimiento (foto HDR+)"
+        case .slowShutter: return "Video con estela"
+        case .exposureDelay: return "Timelapse de estelas"
+        default: return rawValue
+        }
+    }
 
     /// Modos de Xiaomi que procesa XiaomiEngine (visor con el efecto en vivo).
     var isXiaomiEffect: Bool {
@@ -99,13 +146,13 @@ enum CaptureMode: String, CaseIterable, Identifiable {
         case .longExposure: return "Desenfoca lo que se mueve (agua, autos) con el fondo nítido."
         case .highRes: return "Foto de máxima resolución del sensor."
         case .macro: return "Enfoque cercano con la ultra gran angular."
-        case .nightVideo: return "Video con poca luz: exposición larga y denoise temporal."
+        case .nightVideo: return "Video nocturno: junta la luz de varios cuadros seguidos y les saca el ruido (como el Video nocturno de Pixel). El visor ya muestra cómo va a quedar; arriba elegís el brillo."
         case .cinematicPan: return "Paneos muy suaves y a mitad de velocidad."
         case .magicZoom: return "Efecto vértigo, en horizontal o en vertical (las franjas de cine se eligen arriba y van en horizontal): la cara queda igual y el fondo se acerca. Empezá cerca, grabá y caminá despacio hacia atrás (o empezá con 2× y caminá hacia adelante)."
         case .pixelHDR: return "Video HDR con el tono de Pixel: graba en Apple Log (iPhone 15 Pro o posterior) y lo pasa a HDR con la curva de Pixel 10. El visor se ve plano; el video final no."
         case .pixelStable: return "Estabilización de Pixel 10: usa el giroscopio y mira unos cuadros hacia adelante para que la imagen quede quieta y los paneos salgan suaves. Recorta un poco el borde."
         case .pixelBokeh: return "Fondo desenfocado en video, como el de Pixel 10: usa la profundidad de la cámara (o la silueta de la persona) y sigue el foco con suavidad. Se ve en vivo; arriba elegís la intensidad y ves qué detecta; tocá la pantalla para elegir qué queda nítido."
-        case .ambilight: return "Exposición prolongada de Xiaomi: elegí la escena arriba (gente en movimiento, tráfico, agua sedosa, estelas de luz, cielo mágico o rastro de estrellas). Tocá para empezar y otra vez para terminar; se ve cómo se va formando. Mejor con trípode."
+        case .ambilight: return "Larga exposición de Xiaomi: elegí la escena arriba (gente en movimiento, tráfico, agua sedosa, estelas de luz, cielo mágico o rastro de estrellas). Tocá para empezar y otra vez para terminar; se ve cómo se va formando. Mejor con trípode."
         case .slowShutter: return "Obturador lento: lo que se mueve deja estela en el video. Filmá algo que cruce toda la pantalla."
         case .exposureDelay: return "Exposición retardada: timelapse de exposición larga (un cuadro cada 10 s, ×300). Las luces de los autos quedan como estelas. Usá trípode."
         case .parallelWorld: return "Mundo paralelo: la escena se refleja como en un espejo. Arriba elegís si el reflejo es vertical u horizontal."
@@ -189,6 +236,17 @@ enum VideoStabilization: String, CaseIterable, Identifiable, Codable {
     case locked = "Bloqueada"
 
     var id: String { rawValue }
+
+    /// Nombre para quien no sabe de video (lo de GCam entre paréntesis).
+    var label: String {
+        switch self {
+        case .off: return "Apagada"
+        case .standard: return "Normal"
+        case .cinematic: return "Suave, para paneos (Cinemática)"
+        case .active: return "Fuerte, para caminar (Activa)"
+        case .locked: return "Fija, como trípode (Bloqueada)"
+        }
+    }
 
     var detail: String {
         switch self {

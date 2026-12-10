@@ -21,6 +21,27 @@ jobs:
       - name: Instalar XcodeGen
         run: brew install xcodegen
 
+      # Profundidad AI del Retrato sin segunda cámara (Depth Anything V2 small de Apple).
+      # Si no se puede bajar o no compila para iOS 16, se compila sin él (la app lo puede bajar después).
+      - name: Bajar modelo de profundidad
+        id: model
+        continue-on-error: true
+        run: |
+          set -e
+          base="https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage"
+          dst="Sources/ML/Models/DepthAnythingV2SmallF16.mlpackage"
+          mkdir -p "$dst/Data/com.apple.CoreML/weights"
+          curl -fsSL --retry 3 -o "$dst/Manifest.json" "$base/Manifest.json"
+          curl -fsSL --retry 3 -o "$dst/Data/com.apple.CoreML/model.mlmodel" "$base/Data/com.apple.CoreML/model.mlmodel"
+          curl -fsSL --retry 3 -o "$dst/Data/com.apple.CoreML/weights/weight.bin" "$base/Data/com.apple.CoreML/weights/weight.bin"
+          mkdir -p /tmp/mlcheck
+          xcrun coremlcompiler compile "$dst" /tmp/mlcheck --deployment-target 16.0
+          du -sh "$dst"
+
+      - name: Sacar modelo si falló
+        if: steps.model.outcome == 'failure'
+        run: rm -rf Sources/ML/Models
+
       - name: Generar proyecto
         run: xcodegen generate
 

@@ -13,6 +13,8 @@ struct OutputPrefs: Codable, Equatable {
     /// Datos de la toma (ISO, tiempo, cuadros) a la derecha.
     var watermarkInfo = true
     var watermarkLogo = false
+    /// Fotos en HEIF de 10 bits.
+    var heif10 = false
 }
 
 extension OutputPrefs {
@@ -28,6 +30,7 @@ extension OutputPrefs {
         watermarkTitle = get(.watermarkTitle, watermarkTitle)
         watermarkInfo = get(.watermarkInfo, watermarkInfo)
         watermarkLogo = get(.watermarkLogo, watermarkLogo)
+        heif10 = get(.heif10, heif10)
     }
 }
 

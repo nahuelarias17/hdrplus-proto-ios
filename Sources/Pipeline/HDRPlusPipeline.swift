@@ -724,11 +724,11 @@ final class BurstSession {
             out = out.transformed(by: CGAffineTransform(translationX: -out.extent.minX, y: -out.extent.minY))
         }
         // Calidad del modo (pref_quality_hdr / pref_quality_ns / pref_qjpg de LMC).
+        // "Automática" antes era la de iOS (muy comprimida: 36 MP en 4,7 MB); ahora es 0,95,
+        // porque se prefiere más peso con más detalle.
         var heifOptions: [CIImageRepresentationOption: Any] = [:]
-        if tuning.heicQuality > 0 {
-            heifOptions[CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)] =
-                Double(min(tuning.heicQuality, 100)) / 100
-        }
+        heifOptions[CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)] =
+            tuning.heicQuality > 0 ? Double(min(tuning.heicQuality, 100)) / 100 : 0.95
         if withDepth {
             // Misma geometría que la foto: llevar al tamaño de la foto, recortar igual y bajar.
             func aux(_ m: CIImage) -> CIImage {
@@ -746,6 +746,10 @@ final class BurstSession {
         var props = output.metadata
         props[kCGImagePropertyOrientation as String] = 1
         out = out.settingProperties(props)
+        if tuning.heif10, let heic10 = try? p.decoder.ciContext.heif10Representation(of: out, colorSpace: srgb,
+                                                                                    options: heifOptions) {
+            return heic10
+        }
         guard let heic = p.decoder.ciContext.heifRepresentation(of: out, format: .RGBA8, colorSpace: srgb,
                                                                 options: heifOptions) else {
             throw PipelineError.output

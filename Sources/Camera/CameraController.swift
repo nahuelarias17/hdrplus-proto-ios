@@ -85,8 +85,13 @@ final class CameraController: NSObject, ObservableObject {
     private var lastVideo = VideoSettings()
 
     /// Modos que cambian de lente con el zoom (el resto usa una lente fija).
+    /// Como GCam: las tres cámaras (0,5 / 1 / 2 / tele) en todos los modos donde se puede.
+    /// Retrato con la ultra gran angular o el tele usa la segmentación AI (+ profundidad
+    /// estimada) porque esas lentes solas no dan disparidad.
     func switchesLens(_ m: CaptureMode) -> Bool {
-        !useFront && [.photo, .night, .longExposure, .video, .superMoon].contains(m)
+        !useFront && [.photo, .night, .portrait, .longExposure, .video, .superMoon, .timelapse, .slowMotion,
+                      .nightVideo, .cinematicPan, .ambilight, .slowShutter, .exposureDelay, .parallelWorld,
+                      .timeFreeze, .clone, .vlog].contains(m)
     }
 
     /// Lente para un zoom (en aumentos de la principal).
@@ -117,6 +122,13 @@ final class CameraController: NSObject, ObservableObject {
         if teleFactor == 0 { p.append(5) }
         return p
     }
+
+    /// La principal saca 48 MP (iPhone 14 Pro o posterior).
+    lazy var supports48MP: Bool = {
+        guard #available(iOS 16.0, *) else { return false }
+        let w = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        return w?.formats.contains { $0.supportedMaxPhotoDimensions.contains { $0.width >= 8000 } } ?? false
+    }()
 
     func minZoom(for m: CaptureMode) -> CGFloat { switchesLens(m) && ultraWide != nil ? 0.5 : 1 }
     /// Cámara frontal elegida por el usuario.
@@ -532,6 +544,8 @@ final class CameraController: NSObject, ObservableObject {
         macroUsesTele = false
         switch m {
         case _ where useFront: use(front)
+        case .portrait where lens == .ultraWide && ultraWide != nil: use(ultraWide)
+        case .portrait where lens == .tele && telephoto != nil: use(telephoto)
         case .portrait where dualHasRaw == false: use(wide)
         case .portrait: use(dual ?? wide)
         case .macro where macroTele && telephoto != nil:
@@ -1115,14 +1129,16 @@ final class CameraController: NSObject, ObservableObject {
                 dev.unlockForConfiguration()
                 return
             }
-            // Como GCam: cada rango de zoom usa su lente física.
+            // Como GCam: cada rango de zoom usa su lente física. Grabando no se cambia
+            // de lente (rearmar la sesión cortaría la toma): se sigue con zoom en la actual.
             let want = self.lens(for: z, mode: self.mode)
-            if want != self.lens {
+            if want != self.lens && !self.recordingFlag {
                 self.lens = want
                 self.applyMode(self.mode, video: self.lastVideo)
             }
             if let dev = self.device {
-                self.setZoom(dev, self.digitalZoom ? 1 : self.residualZoom(z, mode: self.mode))
+                let base: CGFloat = self.lens == .ultraWide ? 0.5 : (self.lens == .tele ? max(self.teleFactor, 1) : 1)
+                self.setZoom(dev, self.digitalZoom ? 1 : (want == self.lens ? self.residualZoom(z, mode: self.mode) : max(z / base, 1)))
             }
         }
     }
@@ -1433,8 +1449,101 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    /// Grabando (para no cambiar de lente en medio de la toma).
+    private var recordingFlag = false
+
     func setRecordingFlag(_ on: Bool) {
+        sessionQueue.async { self.recordingFlag = on }
         DispatchQueue.main.async { self.isRecording = on }
+    }
+
+    // MARK: - Segundo plano y visor trabado
+
+    /// Volviendo de segundo plano: el visor muestra "Reanudando…" hasta el primer cuadro.
+    @Published var resuming = false
+    private var waitingFirstFrame = false
+    private var observers: [NSObjectProtocol] = []
+
+    /// Al ir a segundo plano se para la sesión (iOS la interrumpe igual) para que al volver
+    /// arranque limpia en vez de quedar en el último cuadro.
+    func suspend() {
+        sessionQueue.async {
+            guard !self.recordingFlag, self.session.isRunning else { return }
+            self.session.stopRunning()
+        }
+    }
+
+    func resume() {
+        DispatchQueue.main.async { self.resuming = true }
+        sessionQueue.async {
+            self.installObservers()
+            self.waitingFirstFrame = true
+            if !self.session.isRunning, self.device != nil { self.session.startRunning() }
+            // Video (película) no tiene cuadros propios: se da por listo al ratito.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.resuming = false }
+        }
+    }
+
+    /// Errores de la sesión (p. ej. después de una llamada): se vuelve a arrancar sola.
+    private func installObservers() {
+        guard observers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: .AVCaptureSessionRuntimeError, object: session, queue: nil) { [weak self] n in
+            guard let self else { return }
+            let err = n.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            ShotLog.write("SESIÓN error \(err?.code ?? 0): se reinicia")
+            self.sessionQueue.async { if !self.session.isRunning { self.session.startRunning() } }
+        })
+        observers.append(nc.addObserver(forName: .AVCaptureSessionInterruptionEnded, object: session, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async {
+                self.waitingFirstFrame = true
+                if !self.session.isRunning { self.session.startRunning() }
+            }
+        })
+    }
+
+    /// AE trabado (visor muy oscuro o quemado sin que la exposición intente corregir, p. ej.
+    /// después de tapar el lente): se vuelve a exposición continua en el centro.
+    private var aeStuckChecks = 0
+    private var aeFrame = 0
+
+    private func watchExposure() {
+        aeFrame &+= 1
+        guard aeFrame % 15 == 0, activeBurst == nil, !tapLocked, let dev = device else { return }
+        let median = highlights.previewMedian
+        guard median >= 0 else { return }
+        let f = dev.activeFormat
+        let dur = CMTimeGetSeconds(dev.exposureDuration)
+        let frameDur = CMTimeGetSeconds(dev.activeVideoMaxFrameDuration)
+        let maxExp = CMTimeGetSeconds(f.maxExposureDuration)
+        let maxDur = frameDur.isFinite && frameDur > 0 ? min(frameDur, maxExp) : maxExp
+        // Solo cuando la exposición claramente no está intentando corregir (en una escena
+        // oscura de verdad el AE ya está cerca del tope y no se toca nada).
+        let tooDark = median < 14 && dur < maxDur * 0.5 && dev.iso < f.maxISO * 0.5
+        let tooBright = median > 240 && dur > 1.0 / 100 && dev.iso > f.minISO * 2
+        let wrongMode = dev.exposureMode == .custom || dev.exposureMode == .locked
+        if (tooDark || tooBright) && (dev.exposureMode == .continuousAutoExposure || (wrongMode && !userTap)) {
+            aeStuckChecks += 1
+        } else {
+            aeStuckChecks = 0
+        }
+        guard aeStuckChecks >= 4 else { return }
+        aeStuckChecks = 0
+        ShotLog.write(String(format: "AE trabado (mediana %ld, 1/%.0f s, ISO %.0f, modo %ld): se reinicia",
+                             median, 1 / max(dur, 1e-6), Double(dev.iso), dev.exposureMode.rawValue))
+        sessionQueue.async {
+            guard let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            defer { dev.unlockForConfiguration() }
+            self.userTap = false
+            self.autoPoint = nil
+            let c = CGPoint(x: 0.5, y: 0.5)
+            if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = c }
+            // Pasar por un ajuste de una vez y volver a continuo destraba el AE de iOS.
+            if dev.isExposureModeSupported(.autoExpose) { dev.exposureMode = .autoExpose }
+            if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+            if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+        }
     }
 
     static func requestMicrophone(_ done: @escaping () -> Void) {
@@ -1457,9 +1566,13 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapt
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         if output === videoDataOutput {
+            if waitingFirstFrame {
+                waitingFirstFrame = false
+                DispatchQueue.main.async { self.resuming = false }
+            }
             if mode.pipeline == .raw && tracker.isTracking { tracker.process(sampleBuffer) }
             if subjectAI && mode.pipeline == .raw && !useFront { subjects.process(sampleBuffer) }
-            if mode.pipeline == .raw { highlights.process(sampleBuffer) }
+            if mode.pipeline == .raw { highlights.process(sampleBuffer); watchExposure() }
             if let h = frameHandler { h(sampleBuffer) } else { portraitPreviewHandler?(sampleBuffer) }
         } else {
             audioHandler?(sampleBuffer)

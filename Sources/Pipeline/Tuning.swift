@@ -198,6 +198,8 @@ struct Tuning {
     var qualityPortrait = 0
     /// La que usa este disparo.
     var heicQuality = 0
+    /// HEIF de 10 bits (degradés más suaves, algo más de peso).
+    var heif10 = false
     /// Antiparpadeo de luces de 50/60 Hz en los tiempos de la ráfaga.
     var antibanding: Antibanding = .auto
     /// Modelo de ruido: escala de la varianza (más = más denoise) y modelo manual de LMC.

@@ -238,7 +238,11 @@ final class FrameModeRecorder {
 
     private let kind: Kind
     private let metal: MetalContext
-    private let tuning: Tuning
+    private var tuning: Tuning
+    /// Solo visor (Video nocturno antes de grabar): procesa y muestra, no graba.
+    var previewOnly = false
+    private var previewPool: CVPixelBufferPool?
+    private var previewSize = (0, 0)
     private let hevc: Bool
     private let bitrate: Int
     private let stereo: Bool
@@ -265,6 +269,16 @@ final class FrameModeRecorder {
         lock.lock(); defer { lock.unlock() }
         guard !stopping, let pb = CMSampleBufferGetImageBuffer(sample) else { return }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        if previewOnly {
+            // El visor del Video nocturno muestra el resultado real (antes se veía la cámara
+            // cruda y no se notaba ninguna diferencia hasta ver el archivo).
+            guard case .night = kind, CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA else { return }
+            frameIndex += 1
+            if let out = processNight(pb, width: w, height: h, pool: makePreviewPool(w, h)) {
+                onOutput?(out, CMSampleBufferGetPresentationTimeStamp(sample))
+            }
+            return
+        }
         var outW = w, outH = h
         if case .magicZoom = kind, max(w, h) > 2000 { outW = w / 2; outH = h / 2 }   // 4K → 1080p
         if recorder == nil, let p = expectPortrait, (h > w) != p { return }
@@ -319,6 +333,7 @@ final class FrameModeRecorder {
             guard recorder.begin(at: t) else { return }
             if let out = processNight(pb, width: w, height: h, pool: recorder.adaptor.pixelBufferPool) {
                 recorder.append(out, at: t)
+                onOutput?(out, t)
                 written += 1
             }
         }
@@ -330,6 +345,25 @@ final class FrameModeRecorder {
     }
 
     var framesWritten: Int { lock.lock(); defer { lock.unlock() }; return written }
+
+    /// Brillo del Video nocturno cambiado en vivo.
+    func update(tuning t: Tuning) {
+        lock.lock(); tuning = t; lock.unlock()
+    }
+
+    private func makePreviewPool(_ w: Int, _ h: Int) -> CVPixelBufferPool? {
+        if previewPool == nil || previewSize != (w, h) {
+            let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                        kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,
+                                        kCVPixelBufferMetalCompatibilityKey as String: true,
+                                        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+            previewPool = nil
+            CVPixelBufferPoolCreate(nil, [kCVPixelBufferPoolMinimumBufferCountKey as String: 4] as CFDictionary,
+                                    attrs as CFDictionary, &previewPool)
+            previewSize = (w, h)
+        }
+        return previewPool
+    }
 
     func stop(_ completion: @escaping (URL?) -> Void) {
         lock.lock()
@@ -507,7 +541,7 @@ final class FrameModeRecorder {
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
         guard let outPB, let dst = texture(outPB, w: w, h: h) else { return nil }
         let sizes = [(w, h), ((w + 1) / 2, (h + 1) / 2), ((w + 3) / 4, (h + 3) / 4)]
-        if llvCur.count != 3 {
+        if llvCur.count != 3 || llvCur[0].width != w || llvCur[0].height != h {
             func make(_ s: (Int, Int)) -> MTLTexture? { try? metal.makeTexture(.rgba16Float, width: s.0, height: s.1) }
             llvCur = sizes.compactMap(make)
             llvOut = (0..<2).map { _ in sizes.compactMap(make) }

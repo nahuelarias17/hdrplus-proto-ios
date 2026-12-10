@@ -46,6 +46,7 @@ final class AppModel: ObservableObject {
             let proc = ProcessingPrefs(tuning)
             if settings.processing != proc { settings.processing = proc }
             livePortrait.update(tuning: tuning)
+            nightPreview?.update(tuning: tuning)
         }
     }
     @Published var settings = AppSettings.load() {
@@ -250,7 +251,9 @@ final class AppModel: ObservableObject {
             .sink { [weak self] in self?.darkNow = $0 }.store(in: &subscriptions)
         // Duración de la toma nocturna para el obturador, una vez por segundo.
         Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-            .sink { [weak self] _ in self?.updateShotSeconds() }.store(in: &subscriptions)
+            .sink { [weak self] _ in self?.updateShotSeconds(); self?.autoVideoNightTick() }.store(in: &subscriptions)
+        camera.$resuming.receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.resuming = $0 }.store(in: &subscriptions)
         motion.$onTripod.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.onTripod = $0 }.store(in: &subscriptions)
         // El nivel se publica solo si cambia ≥ 0,5° y no con la configuración abierta:
@@ -374,6 +377,150 @@ final class AppModel: ObservableObject {
 
     static let moonBias: Float = -2
 
+    // MARK: - Modos dentro de otros modos (como MIUI)
+
+    /// Volviendo de segundo plano: "Reanudando cámara…" hasta el primer cuadro.
+    @Published var resuming = false
+
+    func appBecameActive() {
+        guard !dualOn else { return }   // Video doble usa su propia sesión
+        livePortrait.sink.clear()
+        camera.resume()
+    }
+
+    func appWentBackground() {
+        guard !dualOn else { return }
+        camera.suspend()
+    }
+
+    /// Botón luna de Video, como el de Foto: automático (con poca luz pasa solo a Video
+    /// nocturno), siempre o nunca.
+    enum VideoNight: String { case auto = "Auto", on = "Noche", off = "Sin noche" }
+    @Published var videoNight = VideoNight.auto
+    private var nightVotes = 0
+
+    /// Carrusel y "Más": entra al modo. Video vuelve con la noche si estaba fija.
+    func selectFamily(_ m: CaptureMode) {
+        guard mode.family != m else { return }
+        mode = m == .video && videoNight == .on ? .nightVideo : m
+    }
+
+    func cycleVideoNight() {
+        switch videoNight {
+        case .auto: videoNight = .on
+        case .on: videoNight = .off
+        case .off: videoNight = .auto
+        }
+        nightVotes = 0
+        switch videoNight {
+        case .on:
+            if mode == .video { mode = .nightVideo }
+            message = "Video nocturno siempre: junta la luz de varios cuadros y saca el ruido"
+        case .off:
+            if mode == .nightVideo { mode = .video }
+            message = "Video nocturno apagado"
+        case .auto:
+            message = "Video nocturno automático: se prende solo cuando hay poca luz"
+        }
+    }
+
+    /// Estilo de Video (Normal, Súper estable, Fondo desenfocado, Paneo suave).
+    func setVideoStyle(_ m: CaptureMode) {
+        if m == .video {
+            mode = videoNight == .on || (videoNight == .auto && camera.isDark) ? .nightVideo : .video
+        } else {
+            mode = m
+        }
+    }
+
+    /// Video nocturno automático: 3 s seguidos con poca luz lo prende, 3 s con luz lo apaga.
+    private func autoVideoNightTick() {
+        guard videoNight == .auto, !isRecording, !busy, mode == .video || mode == .nightVideo, cameraReady else {
+            nightVotes = 0
+            return
+        }
+        let want: CaptureMode = camera.isDark ? .nightVideo : .video
+        guard want != mode else { nightVotes = 0; return }
+        nightVotes += 1
+        guard nightVotes >= 3 else { return }
+        nightVotes = 0
+        mode = want
+        message = want == .nightVideo ? "Poca luz: Video nocturno activado (automático)" : "Hay luz: Video normal"
+    }
+
+    /// 48 MP dentro de Foto (antes era el modo "Alta resolución").
+    func toggle48MP() {
+        mode = mode == .highRes ? .photo : .highRes
+        message = mode == .highRes
+            ? "48 MP: foto con toda la resolución del sensor (ProRAW de Apple, una sola toma; pesa más)"
+            : "12 MP con la ráfaga HDR+"
+    }
+
+    /// Superluna dentro de Noche.
+    func toggleMoon() {
+        mode = mode == .superMoon ? .night : .superMoon
+    }
+
+    // MARK: - Video nocturno: el visor muestra el resultado
+
+    let nightSink = DollyPreviewSink()
+    @Published var nightPreviewOn = false
+    private var nightPreview: FrameModeRecorder?
+
+    private func updateNightPreview() {
+        if mode == .nightVideo, frameRecorder == nil, let metal = pipeline?.metal {
+            let rec = nightPreview ?? FrameModeRecorder(kind: .night, metal: metal, tuning: tuning, hevc: false)
+            if nightPreview == nil {
+                rec.previewOnly = true
+                let cam = camera
+                rec.isoValue = { cam.currentISO }
+                let sink = nightSink
+                rec.onOutput = { pb, t in sink.show(pb, at: t) }
+                nightPreview = rec
+            }
+            camera.frameHandler = { rec.handle($0) }
+            nightPreviewOn = true
+        } else if mode != .nightVideo, nightPreview != nil {
+            if frameRecorder == nil { camera.frameHandler = nil }
+            nightPreview = nil
+            nightSink.clear()
+            nightPreviewOn = false
+        }
+    }
+
+    // MARK: - Vlog: música
+
+    /// Canción elegida para el Vlog (copiada a Documents/vlog_music).
+    @Published var vlogMusic: URL? = {
+        let dir = GCamPack.documents.appendingPathComponent("vlog_music")
+        guard let name = UserDefaults.standard.string(forKey: "vlog.music") else { return nil }
+        let u = dir.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: u.path) ? u : nil
+    }()
+
+    func setVlogMusic(_ picked: URL?) {
+        guard let picked else {
+            vlogMusic = nil
+            UserDefaults.standard.removeObject(forKey: "vlog.music")
+            message = "Vlog sin música: los clips se unen con fundidos"
+            return
+        }
+        let dir = GCamPack.documents.appendingPathComponent("vlog_music")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dst = dir.appendingPathComponent(picked.lastPathComponent)
+        let scoped = picked.startAccessingSecurityScopedResource()
+        defer { if scoped { picked.stopAccessingSecurityScopedResource() } }
+        try? FileManager.default.removeItem(at: dst)
+        do {
+            try FileManager.default.copyItem(at: picked, to: dst)
+            vlogMusic = dst
+            UserDefaults.standard.set(dst.lastPathComponent, forKey: "vlog.music")
+            message = "Música del Vlog: \(dst.deletingPathExtension().lastPathComponent). Los cortes van a caer en el ritmo."
+        } catch {
+            message = "No se pudo usar ese archivo de audio"
+        }
+    }
+
     // MARK: - Modos de Xiaomi
 
     @Published var xiaomiOn = false
@@ -407,7 +554,13 @@ final class AppModel: ObservableObject {
         let v = settings.video
         let x = XiaomiEngine(effect: effect, metal: metal, hevc: v.hevc, bitrate: v.bitrate, stereo: v.audioMode == .stereo)
         x.onStatus = { [weak self] t in DispatchQueue.main.async { self?.message = t } }
-        x.onCount = { [weak self] c in DispatchQueue.main.async { self?.xiaomiCount = c } }
+        x.onCount = { [weak self, weak x] c in
+            DispatchQueue.main.async {
+                self?.xiaomiCount = c
+                // Como MIUI: con el máximo de clones la foto se arma y se guarda sola.
+                if c >= XiaomiEngine.maxSubjects, x?.effect == .clonePhoto { self?.cloneSave() }
+            }
+        }
         x.onAutoStop = { [weak self, weak x] in
             guard let self, let x, self.xiaomi === x, x.isRecording else { return }
             self.toggleFrames()
@@ -488,7 +641,7 @@ final class AppModel: ObservableObject {
         xiaomiCount = 0
         message = "Uniendo \(clips.count) clip\(clips.count == 1 ? "" : "s")…"
         let loc = settings.saveLocation ? location.last : nil
-        VlogJoiner.join(clips) { [weak self] url in
+        VlogJoiner.join(clips, music: vlogMusic) { [weak self] url in
             guard let url else {
                 Task { @MainActor in self?.message = "No se pudieron unir los clips" }
                 return
@@ -678,13 +831,21 @@ final class AppModel: ObservableObject {
         camera.follow(p)
         if focusPoint != nil {
             if let s = screenRect(CGRect(origin: p, size: .zero)) {
-                focusPoint = CGPoint(x: s.midX, y: s.midY)
+                let f = Self.viewfinderFrame.insetBy(dx: 32, dy: 32)
+                focusPoint = CGPoint(x: min(max(s.midX, f.minX), f.maxX), y: min(max(s.midY, f.minY), f.maxY))
             } else {
                 // Trasera en vertical: x del sensor = hacia abajo, y del sensor = hacia la izquierda.
                 let w = UIScreen.main.bounds.width, h = w * 4 / 3
                 focusPoint = CGPoint(x: base.screen.x - (p.y - base.dev.y) * w, y: base.screen.y + (p.x - base.dev.x) * h)
             }
         }
+    }
+
+    /// Parte de la pantalla que ocupa el visor de foto (3:4, centrado).
+    static var viewfinderFrame: CGRect {
+        let b = UIScreen.main.bounds
+        let h = b.width * 4 / 3
+        return CGRect(x: 0, y: b.midY - h / 2, width: b.width, height: h)
     }
 
     /// Recuadro de dispositivo → pantalla (con la escala del zoom digital del visor).
@@ -709,12 +870,21 @@ final class AppModel: ObservableObject {
         lastSubjects = s
         guard settings.subjectAI else { if !subjectBoxes.isEmpty { subjectBoxes = [] }; return }
         reidentify(s)
-        camera.autoMeter(SubjectDetector.meteringPoint(s))
+        // Con zoom (2×, 5×…) la AI ve el cuadro entero: lo que queda fuera del recorte no se
+        // mide ni se dibuja (antes el recuadro aparecía arriba, sobre la barra de estado).
+        let frame = Self.viewfinderFrame
+        let visible = s.filter { sub in
+            screenRect(sub.rect).map { frame.contains(CGPoint(x: $0.midX, y: $0.midY)) } ?? true
+        }
+        camera.autoMeter(SubjectDetector.meteringPoint(visible))
         guard !settingsOpen else { return }
         if trackedSubject != nil, !s.contains(where: { $0.id == trackedSubject }) { trackedSubject = nil }
-        let boxes = s.compactMap { sub in
-            screenRect(sub.rect).map { SubjectBox(id: sub.id, label: sub.kind.rawValue, rect: $0,
-                                                  tracked: sub.id == trackedSubject) }
+        let boxes = visible.compactMap { sub in
+            screenRect(sub.rect).flatMap { r -> SubjectBox? in
+                let clipped = r.intersection(frame)
+                guard !clipped.isNull, clipped.width > 6, clipped.height > 6 else { return nil }
+                return SubjectBox(id: sub.id, label: sub.kind.rawValue, rect: clipped, tracked: sub.id == trackedSubject)
+            }
         }
         if boxes != subjectBoxes { subjectBoxes = boxes }
     }
@@ -926,6 +1096,7 @@ final class AppModel: ObservableObject {
 
     private func updateLivePortrait() {
         if !mode.isXiaomiEffect { stopXiaomi() }
+        updateNightPreview()
         if mode == .pixelBokeh, let metal = pipeline?.metal {
             livePortrait.clear(); livePortraitOn = false
             let live = bokehLive ?? PixelBokehLive(metal: metal)
@@ -1257,6 +1428,7 @@ final class AppModel: ObservableObject {
         if bs.on.contains(.awb) { t.recomputeWB = true }
         if bs.on.contains(.leica) { t.vignette = max(t.vignette, 0.4) }
         if bs.on.contains(.upscale) { t.upscale = bs.upscale }
+        t.heif10 = settings.output.heif10
         let kind = shotKind
         // Exposición y calidad del modo.
         // Noche (también la automática de Foto y Retrato) usa la exposición de Noche.
@@ -1555,6 +1727,7 @@ final class AppModel: ObservableObject {
             if mode != .pixelBokeh { camera.depthHandler = nil }
             frameRecorder = nil
             camera.setRecordingFlag(false)
+            updateNightPreview()
             if mode == .magicZoom {
                 camera.setDollyLock(false)
                 if dollyPortrait { camera.setDollyPortrait(false) }
@@ -1642,6 +1815,8 @@ final class AppModel: ObservableObject {
         if case .night = kind {
             let cam = camera
             rec.isoValue = { cam.currentISO }
+            let sink = nightSink
+            rec.onOutput = { pb, t in sink.show(pb, at: t) }
         }
         if case .magicZoom(_, let flip) = kind {
             let sink = dollySink
@@ -1745,6 +1920,10 @@ struct ContentView: View {
     @State private var showLook = false
     /// Panel "•••" con las opciones secundarias del modo.
     @State private var showTray = false
+    @Environment(\.scenePhase) private var scenePhase
+    /// Cómo se usa el modo (Clon, Congelar tiempo, Vlog…): se muestra la primera vez.
+    @State private var tutorial: ModeTutorial?
+    @State private var pickMusic = false
 
     private var previewAspect: CGFloat { model.mode.pipeline == .raw ? 3.0 / 4.0 : 9.0 / 16.0 }
 
@@ -1775,6 +1954,12 @@ struct ContentView: View {
             if model.xiaomiOn && model.mode.isXiaomiEffect, let x = model.xiaomi {
                 // Modos de Xiaomi: el visor muestra el efecto en vivo (como updatePreview de MIUI).
                 DollyPreviewView(sink: x.sink, flip: false, upright: true)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            if model.nightPreviewOn && model.mode == .nightVideo {
+                // Video nocturno: el visor muestra los cuadros ya procesados (lo que se graba).
+                DollyPreviewView(sink: model.nightSink, flip: false, upright: true)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
@@ -1830,6 +2015,20 @@ struct ContentView: View {
             .allowsHitTesting(false)
             .ignoresSafeArea()
 
+            if model.resuming {
+                // Volviendo de segundo plano: se avisa en vez de dejar el último cuadro congelado.
+                ZStack {
+                    Color.black.opacity(0.55)
+                    VStack(spacing: 10) {
+                        ProgressView().tint(.white)
+                        Text("Reanudando cámara…").font(.footnote).foregroundColor(.white)
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
             VStack(spacing: 8) {
                 topBar
                 // Lo del medio (deslizadores y panel de ajustes) va superpuesto: si no entra,
@@ -1854,14 +2053,30 @@ struct ContentView: View {
             }
         }
         .onAppear { model.start() }
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .active: model.appBecameActive()
+            case .background: model.appWentBackground()
+            default: break
+            }
+        }
         .onChange(of: showSettings) { model.settingsOpen = $0 }
-        .onChange(of: model.mode) { _ in showTray = false }
+        .onChange(of: model.mode) { m in
+            showTray = false
+            if let t = ModeTutorial.forMode(m), !ModeTutorial.seen(t) { tutorial = t }
+        }
+        .sheet(item: $tutorial) { t in
+            ModeTutorialView(tutorial: t) { ModeTutorial.markSeen(t); tutorial = nil }
+        }
+        .fileImporter(isPresented: $pickMusic, allowedContentTypes: [.audio]) { result in
+            if case .success(let url) = result { model.setVlogMusic(url) }
+        }
         .sheet(isPresented: $showSettings) {
             SettingsView(model: model)
         }
         .sheet(isPresented: $showMore) {
-            MoreModesView(current: model.mode) { m in
-                model.mode = m
+            MoreModesView(current: model.mode.family) { m in
+                model.selectFamily(m)
                 showMore = false
             }
         }
@@ -1895,9 +2110,12 @@ struct ContentView: View {
                       systemImage: model.mode.pipeline == .stitch ? "photo.stack" : "record.circle")
                     .foregroundColor(.red).chip()
             } else {
-                HStack(spacing: 10) { topChips }
+                // Si los botones del modo no entran, se deslizan (antes se encimaban).
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) { topChips }
+                }
             }
-            Spacer()
+            Spacer(minLength: 4)
             if !model.isRecording && model.mode.pipeline != .stitch {
                 Button { withAnimation(.easeOut(duration: 0.2)) { showTray.toggle(); if showTray { showLook = false } } } label: {
                     Image(systemName: "ellipsis").font(.body.bold()).chip(highlight: showTray)
@@ -1920,9 +2138,11 @@ struct ContentView: View {
         case .photo:
             aiChip
             flashNightChip
+            mp48Chip
             lookChip
             rawChip
         case .highRes:
+            mp48Chip
             lookChip
             rawChip
         case .portrait:
@@ -1935,6 +2155,7 @@ struct ContentView: View {
                     .chip(highlight: model.astroActive)
             }
             nightLengthChip
+            moonChip
         case .macro:
             lookChip
             if model.camera.hasTelephoto {
@@ -1943,20 +2164,16 @@ struct ContentView: View {
                 }
             }
         case .longExposure:
+            longExposureMenu
             Menu {
                 Picker("Duración", selection: $model.tuning.longExposureSeconds) {
                     ForEach([1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0], id: \.self) { Text(String(format: "%.1f s", $0)).tag($0) }
                 }
             } label: { Label(String(format: "%.1f s", model.tuning.longExposureSeconds), systemImage: "timer").chip() }
         case .video:
+            videoNightChip
+            videoStyleMenu
             videoFormatChip(fps: [24, 30, 60])
-            Menu {
-                Picker("Estabilización", selection: $model.settings.video.stabilization) {
-                    ForEach(VideoStabilization.allCases) { Text($0.rawValue).tag($0) }
-                }
-            } label: {
-                Image(systemName: model.settings.video.stabilization == .off ? "hand.raised.slash" : "hand.raised").chip()
-            }
             torchChip
         case .slowMotion:
             Menu {
@@ -1976,8 +2193,11 @@ struct ContentView: View {
                 Label(model.settings.video.timelapseSpeed.label, systemImage: "timelapse").chip()
             }
         case .cinematicPan, .pixelStable:
+            videoStyleMenu
             torchChip
         case .nightVideo:
+            videoNightChip
+            videoStyleMenu
             Menu {
                 Picker("Brillo", selection: $model.tuning.nightVideoGain) {
                     ForEach([Float(1), 1.5, 2, 3, 4], id: \.self) { Text(String(format: "×%.1f", $0)).tag($0) }
@@ -1992,6 +2212,7 @@ struct ContentView: View {
         case .pixelHDR:
             videoFormatChip(fps: [24, 30])
         case .pixelBokeh:
+            videoStyleMenu
             Menu {
                 Picker("Desenfoque", selection: $model.settings.video.bokehStrength) {
                     Text("f/1.4 · máximo").tag(2.0)
@@ -2008,14 +2229,7 @@ struct ContentView: View {
                     .chip(highlight: model.bokehState == .person || model.bokehState == .depth)
             }
         case .ambilight:
-            Menu {
-                Picker("Escena", selection: $model.settings.video.ambilightScene) {
-                    ForEach(AmbilightScene.allCases) { Label($0.label, systemImage: $0.icon).tag($0) }
-                }
-            } label: {
-                Label(model.settings.video.ambilightScene.label, systemImage: model.settings.video.ambilightScene.icon).chip()
-            }
-            .disabled(model.isRecording)
+            longExposureMenu
         case .parallelWorld:
             Button { model.settings.video.mirrorHorizontal.toggle() } label: {
                 Label(model.settings.video.mirrorHorizontal ? "Horizontal" : "Vertical",
@@ -2046,6 +2260,7 @@ struct ContentView: View {
                 Button { model.cloneUndo() } label: { Image(systemName: "arrow.uturn.backward").chip() }
             }
         case .superMoon:
+            moonChip
             lookChip
             rawChip
         case .vlog:
@@ -2053,9 +2268,98 @@ struct ContentView: View {
                 Label("Unir \(model.xiaomiCount)", systemImage: "film.stack").chip(highlight: model.xiaomiCount > 1)
             }
             .disabled(model.isRecording || model.xiaomiCount == 0)
-        case .slowShutter, .exposureDelay, .dualVideo, .panorama, .photosphere:
+            Menu {
+                Button { pickMusic = true } label: { Label("Elegir canción…", systemImage: "music.note") }
+                if model.vlogMusic != nil {
+                    Button(role: .destructive) { model.setVlogMusic(nil) } label: { Label("Sin música", systemImage: "speaker.slash") }
+                }
+            } label: {
+                Label(model.vlogMusic.map { $0.deletingPathExtension().lastPathComponent } ?? "Música",
+                      systemImage: "music.note").chip(highlight: model.vlogMusic != nil)
+            }
+            .disabled(model.isRecording)
+        case .slowShutter, .exposureDelay:
+            longExposureMenu
+        case .dualVideo, .panorama, .photosphere:
             EmptyView()
         }
+    }
+
+    // MARK: - Opciones que antes eran modos sueltos
+
+    /// 48 MP (antes "Alta resolución" en el carrusel).
+    @ViewBuilder private var mp48Chip: some View {
+        if model.camera.supports48MP {
+            Button { model.toggle48MP() } label: {
+                Text("48MP").chip(highlight: model.mode == .highRes)
+            }
+        }
+    }
+
+    /// Superluna dentro de Noche.
+    private var moonChip: some View {
+        Button { model.toggleMoon() } label: {
+            Label("Luna", systemImage: "moon.circle").chip(highlight: model.mode == .superMoon)
+        }
+    }
+
+    /// Luna de Video: Auto (A), siempre o apagada, como el botón de Foto.
+    private var videoNightChip: some View {
+        Button { model.cycleVideoNight() } label: {
+            Group {
+                switch model.videoNight {
+                case .auto:
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "moon.fill")
+                        Text("A").font(.system(size: 8, weight: .heavy)).offset(x: 5, y: -3)
+                    }
+                case .on: Image(systemName: "moon.fill")
+                case .off: Image(systemName: "moon.zzz")
+                }
+            }
+            .chip(highlight: model.mode == .nightVideo)
+        }
+    }
+
+    /// Estilo de Video (MIUI: los botones de la barra de Video, no modos aparte).
+    private var videoStyleMenu: some View {
+        Menu {
+            ForEach(CaptureMode.videoStyles) { m in
+                Button { model.setVideoStyle(m) } label: {
+                    Label(m.videoStyleName, systemImage: m.videoStyleIcon)
+                }
+            }
+        } label: {
+            let current = model.mode == .nightVideo ? CaptureMode.video : model.mode
+            Label(current == .video ? "Estilo" : current.videoStyleName, systemImage: current.videoStyleIcon)
+                .chip(highlight: current != .video)
+        }
+    }
+
+    /// Larga exposición de MIUI: escenas y los submodos que antes eran modos sueltos.
+    private var longExposureMenu: some View {
+        Menu {
+            Section("Foto de larga exposición (Xiaomi)") {
+                ForEach(AmbilightScene.allCases) { sc in
+                    Button {
+                        model.settings.video.ambilightScene = sc
+                        if model.mode != .ambilight { model.mode = .ambilight }
+                    } label: { Label(sc.label, systemImage: sc.icon) }
+                }
+            }
+            Section("Otros") {
+                ForEach(CaptureMode.longExposureVariants) { m in
+                    Button { model.mode = m } label: { Label(m.longExposureName, systemImage: m.icon) }
+                }
+            }
+        } label: {
+            if model.mode == .ambilight {
+                Label(model.settings.video.ambilightScene.label, systemImage: model.settings.video.ambilightScene.icon).chip()
+            } else {
+                Label(model.mode.longExposureName, systemImage: model.mode.icon).chip()
+            }
+        }
+        .disabled(model.isRecording)
     }
 
     // MARK: - Panel "•••": el resto de las opciones del modo
@@ -2067,7 +2371,9 @@ struct ContentView: View {
     private var trayPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(model.mode.rawValue).font(.caption.bold()).foregroundColor(.white.opacity(0.6))
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], alignment: .leading, spacing: 10) {
+            // Cada botón ocupa lo que mide su texto y salta de renglón si no entra
+            // (con la grilla de ancho fijo "Enfoque manual" quedaba tapado por "EXP±").
+            FlowLayout(spacing: 10) {
                 trayChips
             }
             if model.mode == .video {
@@ -2124,6 +2430,16 @@ struct ContentView: View {
                       systemImage: "hourglass").chip(highlight: model.settings.video.timelapseMinutes > 0)
             }
         }
+        if m == .video {
+            Menu {
+                Picker("Estabilización", selection: $model.settings.video.stabilization) {
+                    ForEach(VideoStabilization.allCases) { Text($0.label).tag($0) }
+                }
+            } label: {
+                Label("Estabilización: \(model.settings.video.stabilization.label)",
+                      systemImage: model.settings.video.stabilization == .off ? "hand.raised.slash" : "hand.raised").chip()
+            }
+        }
         if m == .video || m == .cinematicPan {
             Menu {
                 Picker("Formato", selection: $model.settings.video.aspect) {
@@ -2166,6 +2482,11 @@ struct ContentView: View {
             torchChip
         }
         ForEach(LMCButton.trayButtons.filter { $0.applies(to: m) }) { lmcChip($0) }
+        if let t = ModeTutorial.forMode(m) {
+            Button { showTray = false; tutorial = t } label: {
+                Label("Cómo se usa", systemImage: "questionmark.circle").chip()
+            }
+        }
     }
 
     // MARK: - Piezas compartidas
@@ -2432,9 +2753,11 @@ struct ContentView: View {
     private var modePicker: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 18) {
-                ForEach(CaptureMode.carousel) { m in modeButton(m.rawValue, selected: model.mode == m) { model.mode = m } }
-                modeButton(CaptureMode.more.contains(model.mode) ? model.mode.rawValue : "Más",
-                           selected: CaptureMode.more.contains(model.mode)) { showMore = true }
+                ForEach(CaptureMode.carousel) { m in
+                    modeButton(m.rawValue, selected: model.mode.family == m) { model.selectFamily(m) }
+                }
+                modeButton(CaptureMode.more.contains(model.mode.family) ? model.mode.family.rawValue : "Más",
+                           selected: CaptureMode.more.contains(model.mode.family)) { showMore = true }
             }
             .padding(.horizontal, 20)
         }
@@ -2465,6 +2788,17 @@ struct ContentView: View {
                         .background(Circle().fill(Color.white.opacity(0.15)))
                 }
                 .disabled(model.stoppingCapture)
+            } else if model.mode == .timeFreeze && !model.settings.video.freezeBackground && model.isRecording {
+                // Congelar tiempo grabando: el botón de congelar va al lado del obturador, como MIUI.
+                Button { model.xiaomiFreeze() } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "snowflake").font(.title2)
+                        Text("\(model.xiaomiCount)/\(XiaomiEngine.maxSubjects)").font(.caption2.bold())
+                    }
+                    .foregroundColor(.black)
+                    .frame(width: 56, height: 56)
+                    .background(Circle().fill(Color.yellow))
+                }
             } else {
             Button { PhotoSaver.openGallery() } label: {
                 Group {
@@ -2716,6 +3050,7 @@ struct SettingsView: View {
     @State private var xmlResult = ""
     @State private var importResult = ""
     @State private var confirmReset = false
+    @State private var depthStatus = ""
     @State private var logsURL: URL?
 
     var body: some View {
@@ -2764,6 +3099,7 @@ struct SettingsView: View {
                     Toggle("Tono real de MGC (pack)", isOn: $model.settings.mgcTone)
                     slider("Exposición", $model.tuning.evPhoto, -2...2, "%+.1f EV")
                     qualityPicker("Calidad HEIC", $model.tuning.qualityPhoto)
+                    Toggle("HEIF de 10 bits (degradés más suaves, más peso)", isOn: $model.settings.output.heif10)
                     slider("Subexposición", $model.tuning.underexposureEV, 0...3, "%.1f EV")
                     slider("Sombras (exposición larga)", $model.tuning.maxShadowBoostEV, 0...3, "hasta +%.1f EV")
                     slider("Intensidad HDR", $model.tuning.hdrStrength, 0...2, "×%.2f")
@@ -2836,6 +3172,23 @@ struct SettingsView: View {
                     Text("Procesado avanzado")
                 } footer: {
                     Text("Antibanding: ajusta los tiempos de la ráfaga al parpadeo de las luces de la red (50 Hz en Argentina) para que no queden franjas. Modelo de ruido: más escala = más reducción de ruido. Restablecer procesado: vuelve cuadros, exposición, saturación, contraste, nitidez y botones a los de fábrica y vuelve a aplicar la config elegida limpia. El manual usa los mismos valores que LMC (opción 118, en unidades de Android): escribilos o cargá una config que los traiga.")
+                }
+                Section {
+                    Text(MonoDepth.shared.isAvailable ? "Modelo de profundidad listo" : "Sin modelo de profundidad")
+                        .foregroundColor(MonoDepth.shared.isAvailable ? .green : .secondary)
+                    if !MonoDepth.shared.isAvailable {
+                        Button(depthStatus.isEmpty ? "Bajar modelo (≈ 50 MB)" : depthStatus) {
+                            depthStatus = "Bajando…"
+                            MonoDepth.shared.download(progress: { t in DispatchQueue.main.async { depthStatus = t } }) { ok in
+                                DispatchQueue.main.async { depthStatus = ok ? "Listo" : "No se pudo bajar: probá con wifi" }
+                            }
+                        }
+                        .disabled(!depthStatus.isEmpty && depthStatus != "No se pudo bajar: probá con wifi")
+                    }
+                } header: {
+                    Text("Retrato: profundidad AI")
+                } footer: {
+                    Text("Con la ultra gran angular, el tele o 2× no hay profundidad de dos cámaras: el modelo Depth Anything de Apple la estima y el fondo se desenfoca más cuanto más lejos está, como en Pixel.")
                 }
                 Section("Avanzado") {
                     slider("Robustez del merge", $model.tuning.mergeRobustness, 0.5...20, "%.1f")
@@ -2952,7 +3305,7 @@ struct SettingsView: View {
 
     private func qualityPicker(_ title: String, _ value: Binding<Int>) -> some View {
         Picker(title, selection: value) {
-            Text("Automática").tag(0)
+            Text("Alta (95, por defecto)").tag(0)
             ForEach([80, 85, 90, 95, 100], id: \.self) { Text("\($0)").tag($0) }
         }
     }

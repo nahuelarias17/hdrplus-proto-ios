@@ -31,7 +31,9 @@ final class DollyPreviewSink {
             CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
-        if layer.status == .failed { layer.flush() }
+        // Después de segundo plano o de una interrupción la capa deja de decodificar y
+        // queda en negro o en el último cuadro hasta que se la vacía.
+        if layer.status == .failed || layer.requiresFlushToResumeDecoding { layer.flush() }
         layer.enqueue(sample)
     }
 
