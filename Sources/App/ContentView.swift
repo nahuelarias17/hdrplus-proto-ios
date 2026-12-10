@@ -2537,11 +2537,7 @@ struct ContentView: View {
                       systemImage: "square.stack.3d.up").chip()
             }
         }
-        if m == .portrait {
-            Button { model.settings.rn8pLook.toggle() } label: {
-                Text("Look RN8P").chip(highlight: model.settings.rn8pLook)
-            }
-        }
+        // "Look RN8P" no se muestra: con el tono MGC real (el normal) el ajuste no se aplica.
         if m == .macro {
             Button { model.settings.macroBokeh.toggle() } label: {
                 Label("Fondo", systemImage: "camera.aperture").chip(highlight: model.settings.macroBokeh)
