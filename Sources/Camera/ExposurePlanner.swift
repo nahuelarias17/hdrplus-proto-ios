@@ -60,13 +60,25 @@ enum ExposurePlanner {
         var frames: Int
         switch kind {
         case .normal:
-            let ratio = min(pow(2, Double(tuning.underexposureEV) + protect), Double(tuning.maxHdrRatio))
             // Exposición larga de HDR+ (la de las sombras): sobre el AE del visor si las
             // sombras quedan oscuras, sin que larga/corta pase max_hdr_ratio.
-            let room = Float(log2(Double(tuning.maxHdrRatio) / ratio))
-            shadowBoost = min(HighlightMeter.shadowBoostEV(level: shadowLevel, bias: bias,
-                                                           target: tuning.shadowTargetLinear,
-                                                           maxEV: tuning.maxShadowBoostEV), max(room, 0))
+            let want = HighlightMeter.shadowBoostEV(level: shadowLevel, bias: bias,
+                                                    target: tuning.shadowTargetLinear,
+                                                    maxEV: tuning.maxShadowBoostEV)
+            var under = Double(tuning.underexposureEV)
+            var ratio = min(pow(2, under + protect), Double(tuning.maxHdrRatio))
+            var room = Float(log2(Double(tuning.maxHdrRatio) / ratio))
+            // Contraluz: si las sombras piden más de lo que deja max_hdr_ratio (9.8), el
+            // tope se extiende hasta backlitMaxHdrRatio (16, rango verificado del tono MGC)
+            // y la subexposición base baja hasta 0,5 EV (la corta se aclara; las luces
+            // quemadas siguen protegidas por `protect`). Si no hace falta, nada cambia.
+            if Double(want) > Double(room) {
+                let cap = Double(max(tuning.maxHdrRatio, tuning.backlitMaxHdrRatio))
+                under -= min(max(Double(want - room), 0), max(under - 0.5, 0))
+                ratio = min(pow(2, under + protect), cap)
+                room = Float(log2(cap / ratio))
+            }
+            shadowBoost = min(want, max(room, 0))
             targetTET = autoTET * pow(2, Double(shadowBoost))
             shortTET = captureTET / ratio
             maxDur = min(tuning.maxHandheldExposureMs / 1000, sensorMax)
