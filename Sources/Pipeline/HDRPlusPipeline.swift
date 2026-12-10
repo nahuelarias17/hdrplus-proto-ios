@@ -818,7 +818,7 @@ final class BurstSession {
         // satura mucho los colores ya fuertes (cielo, pileta, verdes). Como vibrance al revés:
         // solo se bajan los colores muy saturados, de a poco según el hdr; la piel y los colores
         // suaves no cambian. Noche y fotos con hdr ≤ 4,5 quedan idénticas.
-        if mgcFinished && plan.kind == .normal {
+        if mgcFinished && plan.kind == .normal && tuning.chromaTame {
             var k = min(max((restore - 4.5) / 5, 0), 1) * 0.5
             if k > 0.01, let enc = cb.makeComputeCommandEncoder() {
                 enc.setTexture(a, index: 0)
