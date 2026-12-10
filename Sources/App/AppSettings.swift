@@ -201,9 +201,6 @@ extension ProcessingPrefs {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         func get<T: Decodable>(_ k: CodingKeys, _ d: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)) ?? d }
         framesPhoto = get(.framesPhoto, framesPhoto)
-        aiSubjects = get(.aiSubjects, aiSubjects)
-        aiSceneMIUI = get(.aiSceneMIUI, aiSceneMIUI)
-        plantGreenStyle = get(.plantGreenStyle, plantGreenStyle)
         framesNight = get(.framesNight, framesNight)
         framesPortrait = get(.framesPortrait, framesPortrait)
         astroMaxFrames = get(.astroMaxFrames, astroMaxFrames)
