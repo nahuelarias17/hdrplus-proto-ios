@@ -1,6 +1,7 @@
 import Combine
 import AVFoundation
 import CoreLocation
+import ImageIO
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -16,6 +17,55 @@ final class ShotState: @unchecked Sendable {
     /// Tiempos para el registro: obturador, fin de la ráfaga.
     var started = Date()
     var captured: Date?
+
+    /// DNG entregados por la cámara que esperan en la cola de proceso. Si el pipeline
+    /// es más lento que la ráfaga se acumulan (cada uno ~24 MB a 12 MP): el máximo
+    /// va al log para ver cuánto pesa la cola en el pico de memoria.
+    private let lock = NSLock()
+    private var queued = 0
+    private var queuedBytes = 0
+    private(set) var maxQueued = 0
+    private(set) var maxQueuedBytes = 0
+
+    func enqueue(_ bytes: Int) {
+        lock.lock(); defer { lock.unlock() }
+        queued += 1; queuedBytes += bytes
+        maxQueued = max(maxQueued, queued); maxQueuedBytes = max(maxQueuedBytes, queuedBytes)
+    }
+
+    func dequeue(_ bytes: Int) {
+        lock.lock(); defer { lock.unlock() }
+        queued -= 1; queuedBytes -= bytes
+    }
+
+    /// Resumen para el log; deja el máximo de la cola como referencia para la toma siguiente.
+    var queueSummary: String {
+        lock.lock(); defer { lock.unlock() }
+        Self.statsLock.lock(); Self.lastQueue = maxQueuedBytes; Self.statsLock.unlock()
+        return "cola máx \(maxQueued) DNG (\(PipelineTelemetry.mb(UInt64(maxQueuedBytes))))"
+    }
+
+    private static let statsLock = NSLock()
+    private static var lastQueue = 0
+    /// Bytes máximos de DNG en espera en la última toma terminada.
+    static var lastQueueBytes: Int {
+        statsLock.lock(); defer { statsLock.unlock() }
+        return lastQueue
+    }
+}
+
+/// Miniatura para el botón de la galería: decodifica solo ~256 px con ImageIO en vez
+/// de la foto entera (un UIImage de 48 MP quedaba residente: ~190 MB).
+func galleryThumbnail(_ data: Data?, maxPixel: Int = 256) -> UIImage? {
+    guard let data, let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let opts: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+    ]
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+    return UIImage(cgImage: cg)
 }
 
 @MainActor
@@ -1360,12 +1410,16 @@ final class AppModel: ObservableObject {
     private func shoot() {
         // Como máximo una foto esperando detrás de la que se procesa (memoria).
         guard !busy, pipeline != nil, processingShots < 2 else { return }
+        if processingShots > 0 && mode.pipeline == .raw && !memoryAllowsAnotherShot() {
+            message = "Procesando la foto anterior…"
+            return
+        }
         shutterAt = Date()
         if mode == .highRes && !camera.hasRaw && !camera.processedBurst {
             busy = true
             message = "Alta resolución…"
             camera.captureProcessedMax { [weak self] data in
-                Task { @MainActor in self?.saveFinished(data, image: data.flatMap { UIImage(data: $0) }, summary: "Alta resolución (HEIF del sensor)") }
+                Task { @MainActor in self?.saveFinished(data, image: galleryThumbnail(data), summary: "Alta resolución (HEIF del sensor)") }
             }
             return
         }
@@ -1552,7 +1606,10 @@ final class AppModel: ObservableObject {
         let srZoom = output.cropZoom >= SuperRes.minZoom && plan.frameCount >= 2
             && kind != .astro && kind != .longExposure
         camera.captureBurst(plan: plan, keepBayer: srZoom, onFrame: { [weak self] frame, n in
+            let bytes = frame.dng.count
+            state.enqueue(bytes)
             queue.async {
+                defer { state.dequeue(bytes) }
                 if n == 1 && keepRAW { state.firstDNG = frame.dng }
                 guard state.error == nil, !state.discarded else { return }
                 do { try session.add(frame) } catch { state.error = error }
@@ -1594,9 +1651,10 @@ final class AppModel: ObservableObject {
                     }
                     return
                 }
+                ShotLog.write("[mem] " + state.queueSummary)
                 do {
                     let out = try session.finish()
-                    let image = UIImage(data: out.heic)
+                    let image = galleryThumbnail(out.heic)
                     Task { @MainActor in
                         self?.saveFinished(out.heic, image: image, summary: out.report.summary, raw: state.firstDNG,
                                            original: out.report.original, aperture: apertureText, state: state)
@@ -1623,6 +1681,22 @@ final class AppModel: ObservableObject {
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
         let s = px.sorted()
         return " · luma mediana \(s[s.count / 2]) p25 \(s[s.count / 4])"
+    }
+
+    /// Con una toma procesándose, la siguiente se acumula en la cola en serie: sus DNG
+    /// esperan en RAM mientras la anterior pasa por su pico (el terminado). Solo se
+    /// dispara si la memoria libre cubre lo que midió la telemetría en la toma anterior
+    /// (crecimiento de la huella + cola de DNG) con 150 MB de margen. Sin medición
+    /// previa (primera toma de la sesión) no se bloquea.
+    private func memoryAllowsAnotherShot() -> Bool {
+        let grown = PipelineTelemetry.lastShotGrowth
+        let free = PipelineTelemetry.available()
+        guard grown > 0, free > 0 else { return true }
+        let need = grown + UInt64(ShotState.lastQueueBytes) + 150 * 1_048_576
+        if free >= need { return true }
+        ShotLog.write("[mem] obturador en espera: libre \(PipelineTelemetry.mb(free)) < necesario \(PipelineTelemetry.mb(need))"
+                      + " (toma anterior +\(PipelineTelemetry.mb(grown)), cola \(PipelineTelemetry.mb(UInt64(ShotState.lastQueueBytes))))")
+        return false
     }
 
     /// Fin de una toma. Si el obturador ya se había liberado no se toca `busy`,
@@ -1682,7 +1756,8 @@ final class AppModel: ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd_HHmmss"
         try? data.write(to: dir.appendingPathComponent("rechazada_\(f.string(from: Date())).heic"))
-        guard let jpeg = image?.jpegData(compressionQuality: 0.95) else {
+        // `image` es solo la miniatura: el JPEG de respaldo sale del HEIC a resolución completa.
+        guard let jpeg = autoreleasepool(invoking: { UIImage(data: data)?.jpegData(compressionQuality: 0.95) }) else {
             message = "\(e.localizedDescription) (\(e.domain) \(e.code), \(data.count / 1024) KB)"
             endShot(state)
             return
@@ -1903,7 +1978,7 @@ final class AppModel: ObservableObject {
             processingQueue.async { [weak self] in
                 do {
                     let out = try s.render(ciContext: ctx)
-                    let img = UIImage(data: out.data)
+                    let img = galleryThumbnail(out.data)
                     Task { @MainActor in
                         self?.saveFinished(out.data, image: img,
                                            summary: "\(s.kind == .panorama ? "Panorama" : "Photo Sphere") · \(s.count) fotos")

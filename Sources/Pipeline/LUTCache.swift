@@ -13,6 +13,12 @@ final class LUTCache {
     private var cache: [String: (size: Int, data: Data)] = [:]
     private let lock = NSLock()
 
+    /// Suelta las LUT decodificadas (se vuelven a leer del disco al usarlas).
+    /// Lo llama `MemoryPressure` ante un aviso de memoria o al ir a segundo plano.
+    func clear() {
+        lock.lock(); cache.removeAll(); lock.unlock()
+    }
+
     func filter(named name: String) -> CIFilter? {
         lock.lock(); defer { lock.unlock() }
         if cache[name] == nil, let url = GCamXMLStore.lutURL(name) {

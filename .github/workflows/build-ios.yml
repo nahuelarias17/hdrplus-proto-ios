@@ -61,6 +61,18 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build | tee build.log
 
+      - name: Warnings de Metal y Swift del pipeline
+        if: always()
+        run: |
+          # Los .metal se compilan con `metal`; sus warnings quedan en el log con la ruta del shader.
+          metal_w=$(grep -E "\.metal:[0-9]+:[0-9]+: warning" build.log | sort -u || true)
+          swift_w=$(grep -E "Sources/Pipeline/.*\.swift:[0-9]+:[0-9]+: warning" build.log | sort -u || true)
+          echo "### Warnings" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Metal: $(printf '%s' "$metal_w" | grep -c . || true)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Swift (Pipeline): $(printf '%s' "$swift_w" | grep -c . || true)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$metal_w" ]; then echo "$metal_w" | sed 's/^/::warning::/'; fi
+          if [ -n "$swift_w" ]; then echo "$swift_w" | sed 's/^/::warning::/'; fi
+
       - name: Empaquetar IPA sin firmar
         run: |
           mkdir -p Payload

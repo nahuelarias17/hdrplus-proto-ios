@@ -2,6 +2,7 @@ import CoreImage
 import ImageIO
 import Metal
 import MetalPerformanceShaders
+import UIKit
 import UniformTypeIdentifiers
 
 struct MergeParams {
@@ -147,6 +148,31 @@ final class HDRPlusPipeline {
         portrait = PortraitProcessor(metal: metal, ciContext: decoder.ciContext)
         sky = SkyProcessor(metal: metal, ciContext: decoder.ciContext)
         self.tuning = tuning
+        // Presión de memoria: ante el aviso del sistema o al ir a segundo plano se sueltan
+        // las cachés que se pueden rehacer (Core Image y LUTs). Así iOS no cierra la app
+        // en segundo plano y vuelve con más margen para la próxima ráfaga.
+        let nc = NotificationCenter.default
+        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
+            pressureTokens.append(nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                self?.releaseCaches(reason: note.name == UIApplication.didReceiveMemoryWarningNotification
+                                    ? "aviso de memoria" : "segundo plano")
+            })
+        }
+    }
+
+    deinit { for t in pressureTokens { NotificationCenter.default.removeObserver(t) } }
+
+    private var pressureTokens: [NSObjectProtocol] = []
+
+    /// Suelta lo que se puede volver a armar. No toca las texturas de un disparo en curso
+    /// (las tiene la BurstSession, que las libera sola al terminar).
+    func releaseCaches(reason: String) {
+        let before = PipelineTelemetry.footprint()
+        decoder.ciContext.clearCaches()
+        LUTCache.shared.clear()
+        let after = PipelineTelemetry.footprint()
+        ShotLog.write("[mem] \(reason): cachés liberadas · huella \(PipelineTelemetry.mb(before)) → "
+                      + "\(PipelineTelemetry.mb(after)) · libre \(PipelineTelemetry.mb(PipelineTelemetry.available()))")
     }
 
     func makeSession(plan: ExposurePlan, portraitMode: Bool, depth: CIImage? = nil, matte: CIImage? = nil, output: OutputOptions = OutputOptions(),
@@ -225,8 +251,19 @@ final class BurstSession {
     var onPreview: ((CGImage) -> Void)?
     private var previewTex: MTLTexture?
 
+    /// Texturas por frame (decodificado, hot pixels, pirámide) que se reusan en la ráfaga.
+    private let pool: TexturePool
+    /// Tiempo y memoria por etapa (ShotLog "[mem]", consola y signposts).
+    private let telemetry: PipelineTelemetry
+    private static let rw: MTLTextureUsage = [.shaderRead, .shaderWrite]
+    /// Base y salida del terminado: permiten ver la misma memoria como rgba16Uint
+    /// (salida lineal del LTM de MGC) sin reservar otra imagen completa.
+    private static let rwView: MTLTextureUsage = [.shaderRead, .shaderWrite, .pixelFormatView]
+
     init(pipeline: HDRPlusPipeline, tuning: Tuning, plan: ExposurePlan, portraitMode: Bool,
          depth: CIImage?, matte: CIImage?, output: OutputOptions, progress: @escaping (String) -> Void) {
+        pool = TexturePool(metal: pipeline.metal)
+        telemetry = PipelineTelemetry(label: "\(plan.kind.rawValue) · \(plan.frameCount) frames")
         self.depth = depth
         self.matte = matte
         self.output = output
@@ -252,30 +289,44 @@ final class BurstSession {
 
     private func chooseBaseAndFlush() throws {
         progress("Eligiendo frame base…")
-        let sel = BaseFrameSelector.select(frames: pending, decoder: p.decoder, candidates: pending.count)
+        let sel = telemetry.stage("elegir base", "\(pending.count) candidatos") {
+            BaseFrameSelector.select(frames: pending, decoder: p.decoder, candidates: pending.count)
+        }
         report.baseIndex = sel.index
         let base = pending[sel.index]
         try setBase(base)
-        let others = pending.enumerated().filter { $0.offset != sel.index }.map { $0.element }
+        var others = pending.enumerated().filter { $0.offset != sel.index }.map { $0.element }
         pending.removeAll()
-        for f in others { try merge(f) }
+        // Cada DNG candidato (~24 MB a 12 MP) se suelta apenas se fusiona.
+        while !others.isEmpty { try merge(others.removeFirst()) }
     }
 
-    private func decodeClean(_ frame: CapturedFrame) throws -> MTLTexture {
-        let tex = try p.decoder.decode(frame.dng)
-        guard cleansHotPixels else { return tex }
-        let out = try p.metal.makeTexture(.rgba16Float, width: tex.width, height: tex.height)
+    /// Decodifica (y limpia hot pixels en Noche/Astro) encolando todo en `cb`, sin enviarlo.
+    /// `scratch`: textura intermedia a devolver al pool cuando la GPU termine.
+    private func decodeClean(_ frame: CapturedFrame, into cb: MTLCommandBuffer,
+                             usage: MTLTextureUsage = BurstSession.rw) throws -> (tex: MTLTexture, scratch: MTLTexture?) {
+        guard cleansHotPixels else {
+            return (try p.decoder.decode(frame.dng, into: cb, pool: pool, usage: usage), nil)
+        }
+        let tex = try p.decoder.decode(frame.dng, into: cb, pool: pool)
+        let out = try pool.take(.rgba16Float, width: tex.width, height: tex.height, usage: usage)
         var hp = HotPixelParams(scale: tuning.hotPixelScale, offset: tuning.hotPixelOffset)
-        guard let cb = p.metal.queue.makeCommandBuffer(),
-              let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
+        guard let enc = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
         enc.setTexture(tex, index: 0)
         enc.setTexture(out, index: 1)
         enc.setBytes(&hp, length: MemoryLayout<HotPixelParams>.stride, index: 0)
         p.metal.dispatch(enc, "hot_pixels", width: tex.width, height: tex.height)
         enc.endEncoding()
+        return (out, tex)
+    }
+
+    /// Envía y espera; si la GPU falló (p. ej. sin memoria) queda en el log.
+    private func commitAndWait(_ cb: MTLCommandBuffer, _ what: String) {
         cb.commit()
         cb.waitUntilCompleted()
-        return out
+        if cb.status == .error {
+            ShotLog.write("ERROR GPU en \(what): \(cb.error?.localizedDescription ?? "?")")
+        }
     }
 
     private func setBase(_ base: CapturedFrame) throws {
@@ -286,9 +337,19 @@ final class BurstSession {
         report.snrBase = tuning.noise.snr(analogGain: g)
 
         progress("Decodificando base…")
-        let tex = try decodeClean(base)
-        if let f = p.decoder.makeFilter(base.dng) {
-            ShotLog.write(String(format: "DNG base: baselineExposure %+.2f EV · exposure %+.2f", f.baselineExposure, f.exposure))
+        let tex: MTLTexture = try telemetry.stage("decodificar base") {
+            try autoreleasepool { () throws -> MTLTexture in
+                guard let cb = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
+                let d = try decodeClean(base, into: cb, usage: Self.rwView)
+                commitAndWait(cb, "decodificar base")
+                pool.recycle(d.scratch)
+                return d.tex
+            }
+        }
+        autoreleasepool {
+            if let f = p.decoder.makeFilter(base.dng) {
+                ShotLog.write(String(format: "DNG base: baselineExposure %+.2f EV · exposure %+.2f", f.baselineExposure, f.exposure))
+            }
         }
         if plan.kind == .highRes {
             let planTET = plan.durationSeconds * Double(plan.iso)
@@ -332,8 +393,9 @@ final class BurstSession {
             p.metal.dispatch(enc, "merge_init", width: tex.width, height: tex.height)
             enc.endEncoding()
         }
-        cb.commit()
-        cb.waitUntilCompleted()
+        commitAndWait(cb, "pirámide base")
+        telemetry.mark(acc.map { "base lista · acumulador \(PipelineTelemetry.mb(UInt64($0.length)))" }
+                       ?? "base lista (sin acumulador)")
 
         // σ del kernel con la SNR esperada al final (SpatialBayer, MAPA 5.7).
         let snrMerged = sqrt(Float(plan.frameCount)) * report.snrBase
@@ -358,11 +420,21 @@ final class BurstSession {
         }
         guard let refTex, let refPyr, let aligner, let accum, let mp else { return }
         progress("Fusionando \(mergedCount + 1)/\(plan.frameCount)…")
-        try autoreleasepool {
-            let altTex = try decodeClean(frame)
-            guard altTex.width == refTex.width, altTex.height == refTex.height else { return }
+        // Primeros frames y uno de cada 10 al log (astro puede tener cientos).
+        let logThis = mergedCount < 4 || mergedCount % 10 == 0
+        let which = "\(mergedCount + 1)/\(plan.frameCount)"
+        func work() throws { try autoreleasepool {
+            // Un solo command buffer por frame: decodificado + hot pixels + pirámide +
+            // alineado + fusión, con una sola espera (antes eran tres).
             guard let cb = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
-            let altPyr = try aligner.buildPyramid(from: altTex, commandBuffer: cb)
+            let d = try decodeClean(frame, into: cb)
+            let altTex = d.tex
+            guard altTex.width == refTex.width, altTex.height == refTex.height else {
+                commitAndWait(cb, "frame descartado")
+                pool.recycle([altTex]); pool.recycle(d.scratch)
+                return
+            }
+            let altPyr = try aligner.buildPyramid(from: altTex, commandBuffer: cb, pool: pool)
             let aligned = try aligner.align(reference: refPyr, alternate: altPyr, commandBuffer: cb)
 
             // Peso por frame (GCam): min(50, var_base / var_i).
@@ -381,13 +453,21 @@ final class BurstSession {
             enc.setBytes(&params, length: MemoryLayout<MergeParams>.stride, index: 2)
             p.metal.dispatch(enc, "merge_accumulate", width: refTex.width, height: refTex.height)
             enc.endEncoding()
-            cb.commit()
-            cb.waitUntilCompleted()
+            commitAndWait(cb, "fusionar")
+            // La GPU ya terminó: el frame decodificado y su pirámide vuelven al pool
+            // (el DNG de este frame se suelta al salir de `add`).
+            pool.recycle([altTex] + altPyr.levels)
+            pool.recycle(d.scratch)
             mergedCount += 1
             // Astro: cada cuadro; Noche: cada 3 (son cortos).
             if onPreview != nil, plan.kind == .astro || (plan.kind == .night && mergedCount % 3 == 0) {
                 makePreview()
             }
+        } }
+        if logThis {
+            try telemetry.stage("fusionar", which, work)
+        } else {
+            try work()
         }
     }
 
@@ -425,17 +505,27 @@ final class BurstSession {
             guard !pending.isEmpty else { throw CameraError.noFrames }
             try chooseBaseAndFlush()
         }
-        guard let refTex, var mp else { throw CameraError.noFrames }
-        let width = refTex.width, height = refTex.height
+        guard let width = refTex?.width, let height = refTex?.height, var mp else { throw CameraError.noFrames }
+        // Opcional local: con superresolución se suelta apenas la SR la usó de referencia.
+        var baseTex: MTLTexture? = refTex
+        // Todo lo de la fusión que ya no se usa se suelta antes de reservar el terminado.
         self.refTex = nil
         refPyr = nil
+        aligner = nil
+        previewTex = nil
+        pool.drain()
         report.frames = mergedCount
         let snrMerged = sqrt(Float(mergedCount)) * report.snrBase
         report.snrMerged = snrMerged
+        telemetry.mark("fusión lista: \(mergedCount) frames")
 
         progress("Terminando (denoise, tono local, nitidez)…")
-        let a = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
-        let b = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
+        // `a`: sin superresolución se reusa la textura del frame base, que después de
+        // fusionar ya no se lee (el acumulador se normaliza sobre ella). Ahorra una
+        // imagen rgba16 completa: 96 MB a 12 MP, 384 MB a 48 MP.
+        let a: MTLTexture
+        if sr == nil, let baseTex { a = baseTex }
+        else { a = try p.metal.makeTexture(.rgba16Float, width: width, height: height, usage: Self.rwView) }
 
         let nEff = Float(mergedCount)
         var dn = DenoiseParams(shot: mp.shot / nEff,
@@ -459,11 +549,16 @@ final class BurstSession {
         // Superresolución: la imagen ya sale ampliada en `a` (sin recorte posterior).
         var srDone = false
         var srZoom: Float = 1
-        if let sr {
+        if let sr, let ref = baseTex {
             progress("Superresolución: juntando y ajustando color…")
             do {
-                ShotLog.write(try sr.finish(reference: refTex, destination: a))
+                ShotLog.write(try telemetry.stage("superresolución") { try sr.finish(reference: ref, destination: a) })
                 srDone = true
+                // La imagen ya está en `a`: el frame base y el acumulador de HDR+ (que
+                // quedaba solo por si la SR fallaba) se sueltan antes del denoise.
+                // A 12 MP: 96 + 192 MB.
+                baseTex = nil
+                self.accum = nil
                 srZoom = output.cropZoom
                 report.extra = [report.extra, String(format: "SR ×%.1f", output.cropZoom)]
                     .filter { !$0.isEmpty }.joined(separator: " · ")
@@ -474,38 +569,57 @@ final class BurstSession {
             self.sr = nil
         }
 
-        guard let cb0 = p.metal.queue.makeCommandBuffer(),
-              let enc = cb0.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
-        var cb = cb0
-        var dnSrc: MTLTexture = a
-        if srDone {
-            enc.setTexture(a, index: 0)
-        } else if let accum {
-            enc.setBuffer(accum, offset: 0, index: 0)
-            enc.setTexture(a, index: 0)
-            enc.setBytes(&mp, length: MemoryLayout<MergeParams>.stride, index: 1)
-            p.metal.dispatch(enc, "merge_normalize", width: width, height: height)
-            enc.setTexture(a, index: 0)
-        } else {
-            // ProRAW ya viene fusionado y con ruido bajo: denoise suave.
-            dn.lumaStrength *= 0.5
-            dn.chromaMultiplier *= 0.5
-            enc.setTexture(refTex, index: 0)
-            dnSrc = refTex
-        }
-        // Camino MGC completo: denoise de libgcam (etapas 1-2 de FinishRawHalide).
-        if tuning.mgcTone, p.mgcCurve2 != nil, p.mgcRaw != nil, p.mgcFinish != nil {
-            enc.endEncoding()
-            ShotLog.write(try p.mgcDenoise.apply(source: dnSrc, destination: b, shot: dn.shot, read: dn.read,
-                                                 snr: snrMerged, commandBuffer: cb))
-        } else {
-            enc.setTexture(b, index: 1)
-            enc.setBytes(&dn, length: MemoryLayout<DenoiseParams>.stride, index: 0)
-            p.metal.dispatch(enc, "denoise", width: width, height: height)
-            enc.endEncoding()
+        // `b` se reserva recién acá (no hace falta durante la SR, que es el pico de ese
+        // camino) y es opcional para poder soltarlo antes del acabado MGC (ver más abajo).
+        var b: MTLTexture? = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
+        func needB() throws -> MTLTexture {
+            if let b { return b }
+            let t = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
+            b = t
+            return t
         }
 
-        // Tono local (exposure fusion): b (lineal) → a (sRGB).
+        // 1) Acumulador normalizado (o el frame base) y denoise: a → b, en un command buffer.
+        let useMGCDenoise = tuning.mgcTone && p.mgcCurve2 != nil && p.mgcRaw != nil && p.mgcFinish != nil
+        try telemetry.stage("normalizar + denoise", useMGCDenoise ? "MGC" : "bilateral") {
+            guard let cb0 = p.metal.queue.makeCommandBuffer(),
+                  let enc = cb0.makeComputeCommandEncoder() else { throw PipelineError.allocation("command buffer") }
+            let bT = try needB()
+            var dnSrc: MTLTexture = a
+            if srDone {
+                // La superresolución ya dejó la imagen en `a`.
+            } else if let accum {
+                enc.setBuffer(accum, offset: 0, index: 0)
+                enc.setTexture(a, index: 0)
+                enc.setBytes(&mp, length: MemoryLayout<MergeParams>.stride, index: 1)
+                p.metal.dispatch(enc, "merge_normalize", width: width, height: height)
+            } else {
+                // ProRAW ya viene fusionado y con ruido bajo: denoise suave.
+                dn.lumaStrength *= 0.5
+                dn.chromaMultiplier *= 0.5
+                dnSrc = baseTex ?? a
+            }
+            // Camino MGC completo: denoise de libgcam (etapas 1-2 de FinishRawHalide).
+            if useMGCDenoise {
+                enc.endEncoding()
+                ShotLog.write(try p.mgcDenoise.apply(source: dnSrc, destination: bT, shot: dn.shot, read: dn.read,
+                                                     snr: snrMerged, commandBuffer: cb0))
+            } else {
+                enc.setTexture(dnSrc, index: 0)
+                enc.setTexture(bT, index: 1)
+                enc.setBytes(&dn, length: MemoryLayout<DenoiseParams>.stride, index: 0)
+                p.metal.dispatch(enc, "denoise", width: width, height: height)
+                enc.endEncoding()
+            }
+            // El acumulador (16 B/píxel: 192 MB a 12 MP) ya está en `a`: el command buffer
+            // lo retiene hasta terminar y después se libera, antes de reservar el tono.
+            self.accum = nil
+            commitAndWait(cb0, "denoise")
+        }
+
+        // 2) Tono local (exposure fusion): b (lineal) → a (sRGB).
+        guard var cb = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
+        let toneSpan = telemetry.begin("tono + acabado")
         // Como HDR+: la exposición corta sintética llega hasta la que se capturó,
         // así lo que se subexpuso para proteger las luces se recupera entero.
         var style = tuning.toneStyle(for: plan.kind)
@@ -520,23 +634,28 @@ final class BurstSession {
             let hdr = max(restore, 1)
             if let raw = p.mgcRaw {
                 // Caras como las pasa GCam a FinishRaw: se detectan sobre la imagen ya
-                // fusionada, así que primero se termina el denoise.
-                cb.commit()
-                cb.waitUntilCompleted()
-                guard let next = p.metal.queue.makeCommandBuffer() else { throw PipelineError.allocation("command buffer") }
-                cb = next
-                ShotLog.write("ETAPA fusión lineal ×hdr: " + Self.lumaStats(b, gain: hdr, linear: true, context: p.decoder.ciContext))
-                let faces = MGCLtm.detectFaces(b, gain: hdr, context: p.decoder.ciContext)
+                // fusionada (el denoise ya terminó arriba).
+                let fused = try needB()
+                ShotLog.write("ETAPA fusión lineal ×hdr: " + Self.lumaStats(fused, gain: hdr, linear: true, context: p.decoder.ciContext))
+                let faces = MGCLtm.detectFaces(fused, gain: hdr, context: p.decoder.ciContext)
                 caras = faces.count
                 // Con caras, BuildTonemapAndWeightCurves recibe flag = true (vector de caras no vacío).
                 let curves = MGCTone.build(hdr: hdr, flag: !faces.isEmpty, t2: t2)
                 // LTM completo de libgcam (RunHdrAndLcaRaw); sin caras el lcf vale 255.
                 if let fin = p.mgcFinish {
                     // Como FinishRawHalide: LTM lineal → dehaze, curva raw, nitidez, CA, chroma_lut y dither.
-                    let lin = try p.metal.makeTexture(.rgba16Uint, width: width, height: height)
-                    let info = try p.mgcLtm.apply(source: b, destination: lin, curves: curves, raw: raw,
+                    // La salida lineal (rgba16Uint) va sobre la memoria de `a`, vista como entero:
+                    // `a` no se lee en el LTM y el acabado la vuelve a escribir recién en mf_final,
+                    // después de leer `lin` (mismo encoder, dispatch en serie).
+                    let view = a.usage.contains(.pixelFormatView) ? a.makeTextureView(pixelFormat: .rgba16Uint) : nil
+                    let lin = try view ?? p.metal.makeTexture(.rgba16Uint, width: width, height: height)
+                    let info = try p.mgcLtm.apply(source: needB(), destination: lin, curves: curves, raw: raw,
                                                   faces: faces, linear: true, commandBuffer: cb)
-                    ShotLog.write(String(format: "MGC LTM: hdr %.3f nexp %d ", hdr, curves.tones.count) + info)
+                    ShotLog.write(String(format: "MGC LTM: hdr %.3f nexp %d ", hdr, curves.tones.count) + info
+                                  + (view != nil ? " · lin sobre a" : ""))
+                    // `b` ya no se usa: el command buffer del LTM lo retiene hasta terminar y
+                    // `fin.apply` espera ese buffer antes de reservar sus intermedios.
+                    b = nil
                     // normalized_max_exposure_ = exposición × ganancia de la toma (FinishRaw: param_2·param_3·param_4).
                     let nme = Float(plan.durationSeconds * 1000) * plan.analogGain
                     let r = try fin.apply(source: lin, destination: a, raw: raw, snr: snrMerged,
@@ -545,7 +664,7 @@ final class BurstSession {
                     mgcFinished = true
                     ShotLog.write(r.1)
                 } else {
-                    let info = try p.mgcLtm.apply(source: b, destination: a, curves: curves, raw: raw,
+                    let info = try p.mgcLtm.apply(source: needB(), destination: a, curves: curves, raw: raw,
                                                   faces: faces, commandBuffer: cb)
                     ShotLog.write(String(format: "MGC LTM: hdr %.3f nexp %d ", hdr, curves.tones.count) + info)
                 }
@@ -559,73 +678,82 @@ final class BurstSession {
             }
         }
         if !mgcDone {
-            try p.toneMapper.apply(source: b, destination: a, gain: restore,
+            try p.toneMapper.apply(source: needB(), destination: a, gain: restore,
                                    style: style, mgc: mgcLUT, commandBuffer: cb)
         }
 
-        // Look de GCam: claridad + saturación por luminancia (a → b), con la luma
-        // desenfocada a 1/4 de resolución como referencia de contraste local.
-        let qw = max(width / 4, 1), qh = max(height / 4, 1)
-        let q1 = try p.metal.makeTexture(.rgba16Float, width: qw, height: qh)
-        let q2 = try p.metal.makeTexture(.rgba16Float, width: qw, height: qh)
-        MPSImageBilinearScale(device: p.metal.device).encode(commandBuffer: cb, sourceTexture: a, destinationTexture: q1)
-        MPSImageGaussianBlur(device: p.metal.device, sigma: Float(qw) * 0.012)
-            .encode(commandBuffer: cb, sourceTexture: q1, destinationTexture: q2)
-        var ls = tuning.lookStyle(for: plan.kind)
-        if mgcDone {
-            // El LTM de MGC ya da el contraste local (lcf); sin el acabado MGC, la claridad
-            // propia encima lo duplicaba (fotos muy contrastadas). Saturación extra a la mitad.
-            ls.clarity = 0
-            ls.satShadows = 1 + (ls.satShadows - 1) * 0.5
-            ls.satHighlights = 1 + (ls.satHighlights - 1) * 0.5
-        }
-        var lp = LookParams(satShadows: ls.satShadows, satHighlights: ls.satHighlights,
-                            vibrance: ls.vibrance, clarity: ls.clarity)
-        // Color de la config XML: balance, exposición, curva y color por tono.
-        let g = tuning.channelGains * tuning.exposureGain
-        lp.gains = SIMD4(g.x, g.y, g.z, tuning.toneCurve != nil ? 1 : 0)
-        let hs = tuning.hueSat, hh = tuning.hueShift
-        lp.hueSatA = SIMD4(hs[0], hs[1], hs[2], hs[3])
-        lp.hueSatB = SIMD4(hs[4], hs[5], 1, 1)
-        lp.hueShiftA = SIMD4(hh[0], hh[1], hh[2], hh[3])
-        lp.hueShiftB = SIMD4(hh[4], hh[5], 0, 0)
-        lp.extra = SIMD4(min(max(tuning.vignette, 0), 0.8), min(max(tuning.vibranceBoost, -1), 1), 0, 0)
-        var curve = tuning.toneCurve ?? (0...32).map { Float($0) / 32 }
-        guard let enc2 = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
+        // 3) Look de GCam + nitidez (a → b → a). Con el acabado MGC la foto ya sale con
+        // su nitidez y color: no se reservan ni se calculan las texturas del look.
         if !mgcFinished {
-            // (Con el acabado MGC la foto ya sale con su nitidez y color: sin look ni nitidez propios.)
+            let bT = try needB()
+            // Claridad + saturación por luminancia, con la luma desenfocada a 1/4 de
+            // resolución como referencia de contraste local.
+            let qw = max(width / 4, 1), qh = max(height / 4, 1)
+            let q1 = try p.metal.makeTexture(.rgba16Float, width: qw, height: qh)
+            let q2 = try p.metal.makeTexture(.rgba16Float, width: qw, height: qh)
+            MPSImageBilinearScale(device: p.metal.device).encode(commandBuffer: cb, sourceTexture: a, destinationTexture: q1)
+            MPSImageGaussianBlur(device: p.metal.device, sigma: Float(qw) * 0.012)
+                .encode(commandBuffer: cb, sourceTexture: q1, destinationTexture: q2)
+            var ls = tuning.lookStyle(for: plan.kind)
+            if mgcDone {
+                // El LTM de MGC ya da el contraste local (lcf); sin el acabado MGC, la claridad
+                // propia encima lo duplicaba (fotos muy contrastadas). Saturación extra a la mitad.
+                ls.clarity = 0
+                ls.satShadows = 1 + (ls.satShadows - 1) * 0.5
+                ls.satHighlights = 1 + (ls.satHighlights - 1) * 0.5
+            }
+            var lp = LookParams(satShadows: ls.satShadows, satHighlights: ls.satHighlights,
+                                vibrance: ls.vibrance, clarity: ls.clarity)
+            // Color de la config XML: balance, exposición, curva y color por tono.
+            let g = tuning.channelGains * tuning.exposureGain
+            lp.gains = SIMD4(g.x, g.y, g.z, tuning.toneCurve != nil ? 1 : 0)
+            let hs = tuning.hueSat, hh = tuning.hueShift
+            lp.hueSatA = SIMD4(hs[0], hs[1], hs[2], hs[3])
+            lp.hueSatB = SIMD4(hs[4], hs[5], 1, 1)
+            lp.hueShiftA = SIMD4(hh[0], hh[1], hh[2], hh[3])
+            lp.hueShiftB = SIMD4(hh[4], hh[5], 0, 0)
+            lp.extra = SIMD4(min(max(tuning.vignette, 0), 0.8), min(max(tuning.vibranceBoost, -1), 1), 0, 0)
+            var curve = tuning.toneCurve ?? (0...32).map { Float($0) / 32 }
+            guard let enc2 = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
             enc2.setTexture(a, index: 0)
             enc2.setTexture(q2, index: 1)
-            enc2.setTexture(b, index: 2)
+            enc2.setTexture(bT, index: 2)
             enc2.setBytes(&lp, length: MemoryLayout<LookParams>.stride, index: 0)
             enc2.setBytes(&curve, length: MemoryLayout<Float>.stride * curve.count, index: 1)
             p.metal.dispatch(enc2, "look", width: width, height: height)
             // Nitidez (b → a).
-            enc2.setTexture(b, index: 0)
+            enc2.setTexture(bT, index: 0)
             enc2.setTexture(a, index: 1)
             enc2.setBytes(&sp, length: MemoryLayout<SharpenParams>.stride, index: 0)
             p.metal.dispatch(enc2, "sharpen", width: width, height: height)
+            enc2.endEncoding()
         }
         // Zoom digital del RAW (a → b), antes del retrato para que coincida con la
         // profundidad y el matte, que salen de una toma procesada ya con zoom.
-        var cur = a, other = b
+        var cur = a
         if output.cropDoneInPipeline && output.cropZoom > 1.01 {
+            let bT = try needB()
             var zp = ZoomParams(zoom: output.cropZoom)
-            enc2.setTexture(a, index: 0)
-            enc2.setTexture(b, index: 1)
-            enc2.setBytes(&zp, length: MemoryLayout<ZoomParams>.stride, index: 0)
-            p.metal.dispatch(enc2, "zoom_crop", width: width, height: height)
-            cur = b
-            other = a
+            guard let enc3 = cb.makeComputeCommandEncoder() else { throw PipelineError.allocation("encoder") }
+            enc3.setTexture(a, index: 0)
+            enc3.setTexture(bT, index: 1)
+            enc3.setBytes(&zp, length: MemoryLayout<ZoomParams>.stride, index: 0)
+            p.metal.dispatch(enc3, "zoom_crop", width: width, height: height)
+            enc3.endEncoding()
+            cur = bT
         }
-        enc2.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
+        commitAndWait(cb, "tono + acabado")
+        telemetry.end(toneSpan)
+
+        // La otra textura de trabajo (retrato, cielo, RN8P). Tras el acabado MGC `b` ya
+        // se soltó y se vuelve a reservar recién acá, si hace falta.
+        let needsOther = portraitMode || plan.kind == .night || plan.kind == .astro || tuning.matchRN8P
+        let other: MTLTexture? = try needsOther ? (cur === a ? needB() : a) : nil
 
         ShotLog.write("ETAPA tono + look: " + Self.lumaStats(cur, gain: 1, linear: false, context: p.decoder.ciContext))
         var final = cur
         var sharp: MTLTexture?
-        if portraitMode {
+        if portraitMode, let other {
             progress("Retrato: segmentando y desenfocando…")
             // Con superresolución la imagen ya está ampliada: profundidad y matte (a 1×)
             // se recortan igual para que sigan calzando con la persona.
@@ -637,7 +765,7 @@ final class BurstSession {
                 + (r.refined ? " · refinada GCam" : "") + " · " + r.extra
             final = other
             if output.editableOriginal { sharp = cur }
-        } else if plan.kind == .night || plan.kind == .astro {
+        } else if plan.kind == .night || plan.kind == .astro, let other {
             progress("Cielo: segmentando y limpiando…")
             if let how = try p.sky.process(source: cur, destination: other, kind: plan.kind, tuning: tuning) {
                 report.extra = "cielo \(how)"
@@ -646,7 +774,7 @@ final class BurstSession {
         }
 
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        if tuning.matchRN8P, mgcLUT == nil, !mgcDone, plan.kind != .astro,
+        if tuning.matchRN8P, let other, mgcLUT == nil, !mgcDone, plan.kind != .astro,
            let measured = CIImage(mtlTexture: final, options: [.colorSpace: srgb]),
            let stats = RN8PLook.measure(measured, context: p.decoder.ciContext) {
             progress("Look RN8P…")
@@ -681,13 +809,22 @@ final class BurstSession {
             ShotLog.write(RN8PLook.describe(stats, rp))
         }
 
+        // Lo que no se va a codificar se suelta antes del HEIC (Core Image reserva ahí
+        // su propio bitmap RGBA8 de la foto entera).
+        if let bb = b, bb !== final, bb !== sharp { b = nil }
+
         progress("Codificando HEIC…")
-        let heic = try encode(final, srgb: srgb, note: true, caras: caras)
+        let heic = try telemetry.stage("codificar HEIC") {
+            try autoreleasepool { try encode(final, srgb: srgb, note: true, caras: caras) }
+        }
         if let sharp {
             progress("Retrato editable: guardando la original con profundidad…")
-            report.original = try? encode(sharp, srgb: srgb, note: false, caras: caras, withDepth: true)
+            report.original = telemetry.stage("codificar original") {
+                autoreleasepool { try? encode(sharp, srgb: srgb, note: false, caras: caras, withDepth: true) }
+            }
         }
         report.seconds = Date().timeIntervalSince(start)
+        telemetry.finish(String(format: "%d frames · %dx%d", mergedCount, width, height))
         return (heic, report)
     }
 

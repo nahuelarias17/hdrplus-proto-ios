@@ -5,6 +5,11 @@ import UIKit
 struct HDRPlusProtoApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        // Cierres por memoria y crashes del uso real (MetricKit) → ShotLog.
+        FieldDiagnostics.shared.start()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
