@@ -80,7 +80,10 @@ enum ExposurePlanner {
             if Double(want) > Double(room) {
                 let cap = Double(max(tuning.maxHdrRatio, tuning.backlitMaxHdrRatio))
                 under -= min(max(Double(want - room), 0), max(under - 0.5, 0))
-                ratio = min(pow(2, under + protect), cap)
+                // Contraluz con una cara (Retrato): como la medición por caras de Pixel, la
+                // cara manda y las luces quemadas (ventana, cielo) se protegen 1 EV menos.
+                let shield = tuning.faceBacklitPriority ? max(protect - 1, 0) : protect
+                ratio = min(pow(2, under + shield), cap)
                 room = Float(log2(cap / ratio))
             }
             shadowBoost = min(want, max(room, 0))

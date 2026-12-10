@@ -1541,7 +1541,9 @@ final class AppModel: ObservableObject {
             t.shotEV = t.evPortrait; t.heicQuality = t.qualityPortrait
             // Retrato: el contraluz extendido (hasta ×16) solo hasta ×12,5. Las tomas que no
             // pasan de ×9,8 (la gran mayoría) no cambian; solo se suaviza el extremo.
-            t.backlitMaxHdrRatio = min(t.backlitMaxHdrRatio, 12.5)
+            // Con una cara a la vista el contraluz vuelve a ×16 y la cara manda sobre la ventana.
+            t.faceBacklitPriority = lastSubjects.contains { $0.kind == .face }
+            if !t.faceBacklitPriority { t.backlitMaxHdrRatio = min(t.backlitMaxHdrRatio, 12.5) }
         default: t.shotEV = t.evPhoto; t.heicQuality = t.qualityPhoto
         }
         let sceneNote = applyScene(to: &t)

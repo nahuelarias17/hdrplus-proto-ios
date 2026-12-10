@@ -148,6 +148,8 @@ struct Tuning {
     var whitePointScale: Float = 1
     /// Sumar la ganancia que marca BaselineExposure por encima de 1,2 EV (solo Macro con gran angular).
     var compensateBaseline = false
+    /// Retrato con una cara a contraluz: la cara manda sobre las luces (tope ×16).
+    var faceBacklitPriority = false
     /// Escala de la exposición sintética larga (sombras) y corta (luces).
     var shadowsScale: Float = 1
     var highlightsScale: Float = 1
