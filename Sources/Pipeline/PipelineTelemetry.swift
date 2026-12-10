@@ -18,10 +18,21 @@ final class PipelineTelemetry {
     private let label: String
     private(set) var peak: UInt64 = 0
     private var minAvailable: UInt64 = .max
+    private var f0: UInt64 = 0
+
+    /// Cuánto creció la huella en el último disparo (pico − huella al empezar). El
+    /// obturador lo usa para no arrancar otra toma si no hay memoria para las dos.
+    private static let growthLock = NSLock()
+    private static var growth: UInt64 = 0
+    static var lastShotGrowth: UInt64 {
+        growthLock.lock(); defer { growthLock.unlock() }
+        return growth
+    }
 
     init(label: String) {
         self.label = label
         sample()
+        f0 = peak
         emit("▶︎ \(label) · huella \(Self.mb(peak)) · libre \(Self.mb(minAvailable))")
     }
 
@@ -93,6 +104,7 @@ final class PipelineTelemetry {
     /// Resumen del disparo: tiempo total, pico de huella medido y mínimo libre.
     func finish(_ extra: String = "") {
         sample()
+        Self.growthLock.lock(); Self.growth = peak > f0 ? peak - f0 : 0; Self.growthLock.unlock()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
         emit("■ \(label) · total " + String(format: "%.0f ms", ms)
              + " · pico medido \(Self.mb(peak)) · mínimo libre \(Self.mb(minAvailable))"

@@ -38,9 +38,19 @@ final class ShotState: @unchecked Sendable {
         queued -= 1; queuedBytes -= bytes
     }
 
+    /// Resumen para el log; deja el máximo de la cola como referencia para la toma siguiente.
     var queueSummary: String {
         lock.lock(); defer { lock.unlock() }
+        Self.statsLock.lock(); Self.lastQueue = maxQueuedBytes; Self.statsLock.unlock()
         return "cola máx \(maxQueued) DNG (\(PipelineTelemetry.mb(UInt64(maxQueuedBytes))))"
+    }
+
+    private static let statsLock = NSLock()
+    private static var lastQueue = 0
+    /// Bytes máximos de DNG en espera en la última toma terminada.
+    static var lastQueueBytes: Int {
+        statsLock.lock(); defer { statsLock.unlock() }
+        return lastQueue
     }
 }
 
@@ -1186,6 +1196,10 @@ final class AppModel: ObservableObject {
     private func shoot() {
         // Como máximo una foto esperando detrás de la que se procesa (memoria).
         guard !busy, pipeline != nil, processingShots < 2 else { return }
+        if processingShots > 0 && mode.pipeline == .raw && !memoryAllowsAnotherShot() {
+            message = "Procesando la foto anterior…"
+            return
+        }
         shutterAt = Date()
         if mode == .highRes && !camera.hasRaw && !camera.processedBurst {
             busy = true
@@ -1444,6 +1458,22 @@ final class AppModel: ObservableObject {
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
         let s = px.sorted()
         return " · luma mediana \(s[s.count / 2]) p25 \(s[s.count / 4])"
+    }
+
+    /// Con una toma procesándose, la siguiente se acumula en la cola en serie: sus DNG
+    /// esperan en RAM mientras la anterior pasa por su pico (el terminado). Solo se
+    /// dispara si la memoria libre cubre lo que midió la telemetría en la toma anterior
+    /// (crecimiento de la huella + cola de DNG) con 150 MB de margen. Sin medición
+    /// previa (primera toma de la sesión) no se bloquea.
+    private func memoryAllowsAnotherShot() -> Bool {
+        let grown = PipelineTelemetry.lastShotGrowth
+        let free = PipelineTelemetry.available()
+        guard grown > 0, free > 0 else { return true }
+        let need = grown + UInt64(ShotState.lastQueueBytes) + 150 * 1_048_576
+        if free >= need { return true }
+        ShotLog.write("[mem] obturador en espera: libre \(PipelineTelemetry.mb(free)) < necesario \(PipelineTelemetry.mb(need))"
+                      + " (toma anterior +\(PipelineTelemetry.mb(grown)), cola \(PipelineTelemetry.mb(UInt64(ShotState.lastQueueBytes))))")
+        return false
     }
 
     /// Fin de una toma. Si el obturador ya se había liberado no se toca `busy`,

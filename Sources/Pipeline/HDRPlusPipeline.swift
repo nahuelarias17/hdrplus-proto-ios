@@ -493,8 +493,9 @@ final class BurstSession {
             guard !pending.isEmpty else { throw CameraError.noFrames }
             try chooseBaseAndFlush()
         }
-        guard let refTex, var mp else { throw CameraError.noFrames }
-        let width = refTex.width, height = refTex.height
+        guard let width = refTex?.width, let height = refTex?.height, var mp else { throw CameraError.noFrames }
+        // Opcional local: con superresolución se suelta apenas la SR la usó de referencia.
+        var baseTex: MTLTexture? = refTex
         // Todo lo de la fusión que ya no se usa se suelta antes de reservar el terminado.
         self.refTex = nil
         refPyr = nil
@@ -510,16 +511,9 @@ final class BurstSession {
         // `a`: sin superresolución se reusa la textura del frame base, que después de
         // fusionar ya no se lee (el acumulador se normaliza sobre ella). Ahorra una
         // imagen rgba16 completa: 96 MB a 12 MP, 384 MB a 48 MP.
-        let a: MTLTexture = sr == nil ? refTex
-            : try p.metal.makeTexture(.rgba16Float, width: width, height: height, usage: Self.rwView)
-        // `b` es opcional para poder soltarlo antes del acabado MGC (ver más abajo).
-        var b: MTLTexture? = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
-        func needB() throws -> MTLTexture {
-            if let b { return b }
-            let t = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
-            b = t
-            return t
-        }
+        let a: MTLTexture
+        if sr == nil, let baseTex { a = baseTex }
+        else { a = try p.metal.makeTexture(.rgba16Float, width: width, height: height, usage: Self.rwView) }
 
         let nEff = Float(mergedCount)
         var dn = DenoiseParams(shot: mp.shot / nEff,
@@ -543,11 +537,16 @@ final class BurstSession {
         // Superresolución: la imagen ya sale ampliada en `a` (sin recorte posterior).
         var srDone = false
         var srZoom: Float = 1
-        if let sr {
+        if let sr, let ref = baseTex {
             progress("Superresolución: juntando y ajustando color…")
             do {
-                ShotLog.write(try sr.finish(reference: refTex, destination: a))
+                ShotLog.write(try telemetry.stage("superresolución") { try sr.finish(reference: ref, destination: a) })
                 srDone = true
+                // La imagen ya está en `a`: el frame base y el acumulador de HDR+ (que
+                // quedaba solo por si la SR fallaba) se sueltan antes del denoise.
+                // A 12 MP: 96 + 192 MB.
+                baseTex = nil
+                self.accum = nil
                 srZoom = output.cropZoom
                 report.extra = [report.extra, String(format: "SR ×%.1f", output.cropZoom)]
                     .filter { !$0.isEmpty }.joined(separator: " · ")
@@ -556,6 +555,16 @@ final class BurstSession {
                 ShotLog.write("SR falló: \(error.localizedDescription)")
             }
             self.sr = nil
+        }
+
+        // `b` se reserva recién acá (no hace falta durante la SR, que es el pico de ese
+        // camino) y es opcional para poder soltarlo antes del acabado MGC (ver más abajo).
+        var b: MTLTexture? = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
+        func needB() throws -> MTLTexture {
+            if let b { return b }
+            let t = try p.metal.makeTexture(.rgba16Float, width: width, height: height)
+            b = t
+            return t
         }
 
         // 1) Acumulador normalizado (o el frame base) y denoise: a → b, en un command buffer.
@@ -576,7 +585,7 @@ final class BurstSession {
                 // ProRAW ya viene fusionado y con ruido bajo: denoise suave.
                 dn.lumaStrength *= 0.5
                 dn.chromaMultiplier *= 0.5
-                dnSrc = refTex
+                dnSrc = baseTex ?? a
             }
             // Camino MGC completo: denoise de libgcam (etapas 1-2 de FinishRawHalide).
             if useMGCDenoise {
