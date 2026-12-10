@@ -98,7 +98,7 @@ final class SubjectDetector {
             found.append((l.identifier == VNAnimalIdentifier.cat.rawValue ? .cat : .dog, toDevice(a.boundingBox)))
         }
         let faceRects = found.filter { $0.0 == .face }.map(\.1)
-        for h in (humans.results ?? []).prefix(4) where h.confidence > 0.5 {
+        for h in (humans.results ?? []).prefix(4) where h.confidence > 0.75 {
             let r = toDevice(h.boundingBox)
             // Una persona con la cara visible se marca solo por la cara (menos cajas).
             if faceRects.contains(where: { r.intersects($0) }) { continue }

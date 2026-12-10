@@ -1016,7 +1016,7 @@ final class AppModel: ObservableObject {
         // grande o con que el clasificador vea gente (antes ganaba "Edificio").
         else if mode == .portrait && (area([.face]) > 0 || area([.person]) > 0) { c = .human }
         else if area([.person]) > 0.05 { c = .human }
-        else if labels.contains(where: { ["people", "person", "adult", "child", "baby", "portrait", "selfie"].contains($0.0) && $0.1 >= 0.3 }) { c = .human }
+        else if labels.contains(where: { ["people", "person", "adult", "child", "baby", "portrait", "selfie"].contains($0.0) && $0.1 >= 0.5 }) { c = .human }
         else if camera.isDark { c = .night }
         else if camera.highlights.clippedFraction > 0.03 { c = .backlight }
         else { c = AIScene.classify(labels) }
