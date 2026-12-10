@@ -544,5 +544,12 @@ kernel void shadow_lift(texture2d<half, access::read_write> t [[texture(0)]],
     float y = max(dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);
     float s = smoothstep(0.0f, 1.0f, (log2(y) - p.y) / p.z);
     float g = exp2(p.x * (1.0f - s));
-    t.write(half4(half3(c.rgb * g), half(c.a)), gid);
+    // Lo que se sube viene casi del negro: ahí un error chico por canal (negro, balance
+    // de blancos) se vuelve un tinte azul fuerte. Se le baja el color en proporción a
+    // cuánto se subió (subida entera de 2 pasos o más → 30 % del color).
+    float lift = (1.0f - s) * min(p.x / 2.0f, 1.0f);
+    float3 rgb = c.rgb * g;
+    float yl = y * g;
+    rgb = yl + (rgb - yl) * (1.0f - 0.7f * lift);
+    t.write(half4(half3(max(rgb, 0.0f)), half(c.a)), gid);
 }
