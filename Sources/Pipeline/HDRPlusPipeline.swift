@@ -268,7 +268,7 @@ final class BurstSession {
         }
         let useFace = faceL > 0
         let level = (useFace ? faceL : med) * hdr
-        let target: Float = useFace ? 0.20 : 0.12
+        let target: Float = useFace ? 0.16 : 0.12
         let kMax = min(max(4000 / max(iso * hdr, 1), 1), 8)
         let k = min(max(target / max(level, 1e-5), 1), kMax)
         let range = max(2, 1.6 * log2(k))

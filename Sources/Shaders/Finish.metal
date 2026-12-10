@@ -550,6 +550,6 @@ kernel void shadow_lift(texture2d<half, access::read_write> t [[texture(0)]],
     float lift = (1.0f - s) * min(p.x / 2.0f, 1.0f);
     float3 rgb = c.rgb * g;
     float yl = y * g;
-    rgb = yl + (rgb - yl) * (1.0f - 0.7f * lift);
+    rgb = yl + (rgb - yl) * (1.0f - 0.35f * lift);
     t.write(half4(half3(max(rgb, 0.0f)), half(c.a)), gid);
 }
