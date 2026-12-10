@@ -56,7 +56,10 @@ final class MetalContext {
         if let p = pipelines[name] { return p }
         guard let fn = library.makeFunction(name: name),
               let p = try? device.makeComputePipelineState(function: fn) else {
-            fatalError("Kernel de Metal inexistente: (name)")
+            // Los nombres son constantes del código: si falta uno es un error de compilación
+            // de los .metal, no de los datos. Queda en el log antes de cerrar.
+            ShotLog.write("ERROR: kernel de Metal inexistente: \(name)")
+            fatalError("Kernel de Metal inexistente: \(name)")
         }
         pipelines[name] = p
         return p

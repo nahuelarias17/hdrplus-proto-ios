@@ -27,6 +27,7 @@ targets:
       - sdk: CoreImage.framework
       - sdk: Accelerate.framework
       - sdk: AVFoundation.framework
+      - sdk: MetricKit.framework
     info:
       path: Support/Info.plist
       properties:

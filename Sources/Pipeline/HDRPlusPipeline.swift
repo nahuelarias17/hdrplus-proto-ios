@@ -2,6 +2,7 @@ import CoreImage
 import ImageIO
 import Metal
 import MetalPerformanceShaders
+import UIKit
 import UniformTypeIdentifiers
 
 struct MergeParams {
@@ -147,6 +148,31 @@ final class HDRPlusPipeline {
         portrait = PortraitProcessor(metal: metal, ciContext: decoder.ciContext)
         sky = SkyProcessor(metal: metal, ciContext: decoder.ciContext)
         self.tuning = tuning
+        // Presión de memoria: ante el aviso del sistema o al ir a segundo plano se sueltan
+        // las cachés que se pueden rehacer (Core Image y LUTs). Así iOS no cierra la app
+        // en segundo plano y vuelve con más margen para la próxima ráfaga.
+        let nc = NotificationCenter.default
+        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
+            pressureTokens.append(nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                self?.releaseCaches(reason: note.name == UIApplication.didReceiveMemoryWarningNotification
+                                    ? "aviso de memoria" : "segundo plano")
+            })
+        }
+    }
+
+    deinit { for t in pressureTokens { NotificationCenter.default.removeObserver(t) } }
+
+    private var pressureTokens: [NSObjectProtocol] = []
+
+    /// Suelta lo que se puede volver a armar. No toca las texturas de un disparo en curso
+    /// (las tiene la BurstSession, que las libera sola al terminar).
+    func releaseCaches(reason: String) {
+        let before = PipelineTelemetry.footprint()
+        decoder.ciContext.clearCaches()
+        LUTCache.shared.clear()
+        let after = PipelineTelemetry.footprint()
+        ShotLog.write("[mem] \(reason): cachés liberadas · huella \(PipelineTelemetry.mb(before)) → "
+                      + "\(PipelineTelemetry.mb(after)) · libre \(PipelineTelemetry.mb(PipelineTelemetry.available()))")
     }
 
     func makeSession(plan: ExposurePlan, portraitMode: Bool, depth: CIImage? = nil, matte: CIImage? = nil, output: OutputOptions = OutputOptions(),
@@ -356,8 +382,8 @@ final class BurstSession {
             enc.endEncoding()
         }
         commitAndWait(cb, "pirámide base")
-        telemetry.mark(acc == nil ? "base lista (sin acumulador)"
-                       : "base lista · acumulador \(PipelineTelemetry.mb(UInt64(acc!.length)))")
+        telemetry.mark(acc.map { "base lista · acumulador \(PipelineTelemetry.mb(UInt64($0.length)))" }
+                       ?? "base lista (sin acumulador)")
 
         // σ del kernel con la SNR esperada al final (SpatialBayer, MAPA 5.7).
         let snrMerged = sqrt(Float(plan.frameCount)) * report.snrBase
