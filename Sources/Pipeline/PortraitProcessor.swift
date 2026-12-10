@@ -66,11 +66,24 @@ final class PortraitProcessor {
         // Matte fino (borde y pelo): el de Apple si vino con la toma de profundidad;
         // si no, la máscara de Vision. Sin gestión de color: son valores 0…1.
         var fineMatte: CIImage?
-        if let pb = seg.results?.first?.pixelBuffer, coverage(pb) > 0.01 {
-            mask = CIImage(cvPixelBuffer: pb)
-            fineMatte = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()])
+        // La imagen llega acostada (sensor apaisado): a veces Vision no ve a la persona así.
+        // Si no la encuentra, se prueba girada 90° y la máscara se vuelve a girar.
+        var personPB = seg.results?.first?.pixelBuffer.flatMap { coverage($0) > 0.01 ? $0 : nil }
+        var personTurned = false
+        if personPB == nil {
+            let seg2 = VNGeneratePersonSegmentationRequest()
+            seg2.qualityLevel = .accurate
+            seg2.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            try? VNImageRequestHandler(ciImage: image.oriented(.right), options: [:]).perform([seg2])
+            if let pb2 = seg2.results?.first?.pixelBuffer, coverage(pb2) > 0.01 { personPB = pb2; personTurned = true }
+        }
+        if let pb = personPB {
+            mask = personTurned ? CIImage(cvPixelBuffer: pb).oriented(.left) : CIImage(cvPixelBuffer: pb)
+            fineMatte = personTurned ? CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()]).oriented(.left)
+                                     : CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()])
+            if personTurned { result.extra = "persona (girada)" }
             result.subject = "persona"
-            if let appleMatte {
+            if let appleMatte, !personTurned {
                 fineMatte = appleMatte
                 result.appleMatte = true
             }
