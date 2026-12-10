@@ -87,6 +87,12 @@ struct AppSettings: Codable, Equatable {
         get { aiSceneMIUI ?? true }
         set { aiSceneMIUI = newValue }
     }
+    /// Verde de la escena Plantas/Bichos: natural (MIUI), vivo (Universal Click) o profundo.
+    var plantGreenStyle: String?
+    var plantGreen: PlantGreen {
+        get { PlantGreen(rawValue: plantGreenStyle ?? "") ?? .vivid }
+        set { plantGreenStyle = newValue.rawValue }
+    }
     var nightAuto: Bool {
         get { autoNight ?? true }
         set { autoNight = newValue }
@@ -195,6 +201,9 @@ extension ProcessingPrefs {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         func get<T: Decodable>(_ k: CodingKeys, _ d: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)) ?? d }
         framesPhoto = get(.framesPhoto, framesPhoto)
+        aiSubjects = get(.aiSubjects, aiSubjects)
+        aiSceneMIUI = get(.aiSceneMIUI, aiSceneMIUI)
+        plantGreenStyle = get(.plantGreenStyle, plantGreenStyle)
         framesNight = get(.framesNight, framesNight)
         framesPortrait = get(.framesPortrait, framesPortrait)
         astroMaxFrames = get(.astroMaxFrames, astroMaxFrames)
@@ -212,5 +221,25 @@ extension ProcessingPrefs {
         manualNoise = (try? c.decodeIfPresent(ManualNoise.self, forKey: .manualNoise)) ?? nil
         // Clave nueva: el tope pasó de 2 a 3 EV; el valor viejo guardado no se arrastra.
         shadowBoost3 = get(.shadowBoost3, shadowBoost3)
+    }
+}
+
+/// Estilos de verde para la escena Plantas (un solo desplegable en Config).
+enum PlantGreen: String, CaseIterable, Identifiable {
+    case natural, vivid, deep
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .natural: return "Natural (MIUI)"
+        case .vivid: return "Vivo (Universal Click)"
+        case .deep: return "Profundo (oscuro, verde azulado)"
+        }
+    }
+    var lut: String {
+        switch self {
+        case .natural: return "A-GREEN_PLANTS.png"
+        case .vivid: return "A-GREEN_PLANTS_ICAM.png"
+        case .deep: return "A-GREEN_DEEP_ICAM.png"
+        }
     }
 }

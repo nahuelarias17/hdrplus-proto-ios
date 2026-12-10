@@ -1052,10 +1052,16 @@ final class AppModel: ObservableObject {
         let top = lastSceneLabels.prefix(3).map { String(format: "%@ %.2f", $0.0, $0.1) }.joined(separator: ", ")
         guard let s = aiScene else { return " · escena — [\(top)]" }
         var note = " · escena \(s.name)"
+        // Escena Noche + toma de Noche/Astro: el procesado nocturno ya hace ese trabajo;
+        // el filtro A-NIGHT encima era un segundo procesado. Queda solo el ícono.
+        if s == .night, shotKind == .night || shotKind == .astro {
+            return note + " (sin filtro: ya es toma de Noche) [\(top)]"
+        }
         if mode == .photo || mode == .portrait {
             if var lut = s.lut {
+                if s == .greenPlants || s == .insect { lut = settings.plantGreen.lut }
                 if LUTCache.shared.filter(named: lut) == nil, lut.hasSuffix("_ICAM.png") {
-                    lut = lut.replacingOccurrences(of: "_ICAM.png", with: ".png")
+                    lut = "A-GREEN_PLANTS.png"
                 }
                 if t.lutName != nil {
                     note += " (sin filtro: la config tiene LUT)"
@@ -3201,6 +3207,11 @@ struct SettingsView: View {
                     Toggle("Guía de nivel", isOn: $model.settings.showLevel)
                     Toggle("AI de sujetos (caras, personas y mascotas)", isOn: $model.settings.subjectAI)
                     Toggle("Cámara AI (escenas y filtros de MIUI)", isOn: $model.settings.sceneAI)
+                    if model.settings.sceneAI {
+                        Picker("Verde de Plantas", selection: $model.settings.plantGreen) {
+                            ForEach(PlantGreen.allCases) { Text($0.label).tag($0) }
+                        }
+                    }
                     Toggle("Guardar ubicación", isOn: $model.settings.saveLocation)
                     Toggle("Botones de volumen disparan", isOn: $model.settings.volumeShutter)
                     Toggle("Espejar fotos de la frontal", isOn: $model.settings.mirrorFront)

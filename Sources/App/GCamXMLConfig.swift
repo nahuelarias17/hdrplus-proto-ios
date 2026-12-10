@@ -1268,7 +1268,9 @@ enum GCamXMLStore {
             let u = dir.appendingPathComponent(name)
             if fm.fileExists(atPath: u.path) { return u }
         }
-        return nil
+        // Filtros propios de iCam que vienen en la app (p. ej. A-GREEN_DEEP_ICAM.png).
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        return Bundle.main.url(forResource: base, withExtension: ext)
     }
 }
 
