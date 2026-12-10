@@ -532,3 +532,17 @@ kernel void chroma_tame(texture2d<half, access::read_write> t [[texture(0)]],
     float s = 1.0f - k * smoothstep(0.08f, 0.35f, C);
     t.write(half4(half3(y + d * s), half(c.a)), gid);
 }
+
+// Sube las sombras del RAW fusionado (lineal) antes del tono local: ganancia 2^p.x
+// hasta la luma 2^p.y y se apaga en p.z pasos hacia arriba (p.z ≥ 1,6·p.x: curva
+// siempre creciente). Mismo factor en R, G y B: no cambia el color.
+kernel void shadow_lift(texture2d<half, access::read_write> t [[texture(0)]],
+                        constant float4 &p [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= t.get_width() || gid.y >= t.get_height()) return;
+    float4 c = float4(t.read(gid));
+    float y = max(dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);
+    float s = smoothstep(0.0f, 1.0f, (log2(y) - p.y) / p.z);
+    float g = exp2(p.x * (1.0f - s));
+    t.write(half4(half3(c.rgb * g), half(c.a)), gid);
+}

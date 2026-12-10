@@ -150,6 +150,9 @@ struct Tuning {
     var compensateBaseline = false
     /// Retrato con una cara a contraluz: la cara manda sobre las luces (tope ×16).
     var faceBacklitPriority = false
+    /// De día (tipo normal): si el RAW fusionado sale oscuro (cara o mediana), sube las
+    /// sombras antes del tono local según lo que mide el RAW, no el visor de Apple.
+    var rawShadowLift = true
     /// Escala de la exposición sintética larga (sombras) y corta (luces).
     var shadowsScale: Float = 1
     var highlightsScale: Float = 1

@@ -219,6 +219,59 @@ final class BurstSession {
         ys.sort()
         return String(format: "luma mediana %.0f p25 %.0f", ys[ys.count / 2], ys[ys.count / 4])
     }
+    /// Luma lineal (blanco = 1) de la textura en una grilla de 64×48, orientada como la
+    /// ve `MGCLtm.detectFaces` (fila 0 = arriba), para medir la mediana y las caras.
+    static func lumaGrid(_ tex: MTLTexture, context: CIContext) -> (w: Int, h: Int, y: [Float])? {
+        guard let base = CIImage(mtlTexture: tex, options: [.colorSpace: NSNull()]) else { return nil }
+        let img = base.oriented(.downMirrored)
+        let w = 64, h = 48
+        let small = img.transformed(by: CGAffineTransform(scaleX: CGFloat(w) / img.extent.width,
+                                                          y: CGFloat(h) / img.extent.height))
+        let sx = small.extent.origin.x, sy = small.extent.origin.y
+        var px = [Float](repeating: 0, count: w * h * 4)
+        context.render(small, toBitmap: &px, rowBytes: w * 16, bounds: CGRect(x: sx, y: sy, width: CGFloat(w), height: CGFloat(h)),
+                       format: .RGBAf, colorSpace: nil)
+        let y = (0..<(w * h)).map { i in max(0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2], 0) }
+        return (w, h, y)
+    }
+
+    /// Subida de sombras medida en el RAW (tipo normal): ganancia k para la cara (o la
+    /// mediana sin cara) hasta un objetivo, con tope por ruido. `pivot` es la luma lineal
+    /// (exposición de la captura) hasta donde se aplica k entera; arriba se apaga en
+    /// `range` pasos, así el cielo y las ventanas no cambian.
+    static func planShadowLift(grid: (w: Int, h: Int, y: [Float]), faces: [MGCLtm.Face], hdr: Float,
+                               iso: Float, width: Int, height: Int) -> (k: Float, pivot: Float, range: Float, note: String) {
+        let sorted = grid.y.sorted()
+        let med = sorted[sorted.count / 2]
+        var faceL: Float = 0
+        if !faces.isEmpty {
+            let mx = Float(max(width, height))
+            var vals = [Float]()
+            for f in faces {
+                let hx = max(f.size * mx / Float(width) * 0.3, 0.5 / Float(grid.w))
+                let hy = max(f.size * mx / Float(height) * 0.3, 0.5 / Float(grid.h))
+                let x0 = max(Int((f.x - hx) * Float(grid.w)), 0), x1 = min(Int((f.x + hx) * Float(grid.w)), grid.w - 1)
+                let y0 = max(Int((f.y - hy) * Float(grid.h)), 0), y1 = min(Int((f.y + hy) * Float(grid.h)), grid.h - 1)
+                guard x0 <= x1, y0 <= y1 else { continue }
+                for yy in y0...y1 { for xx in x0...x1 { vals.append(grid.y[yy * grid.w + xx]) } }
+            }
+            if !vals.isEmpty { vals.sort(); faceL = vals[vals.count / 2] }
+        }
+        func srgb(_ l: Float) -> Float {
+            let v = min(max(l, 0), 1)
+            return (v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055) * 255
+        }
+        let useFace = faceL > 0
+        let level = (useFace ? faceL : med) * hdr
+        let target: Float = useFace ? 0.20 : 0.12
+        let kMax = min(max(4000 / max(iso * hdr, 1), 1), 8)
+        let k = min(max(target / max(level, 1e-5), 1), kMax)
+        let range = max(2, 1.6 * log2(k))
+        let note = (useFace ? "cara" : "mediana")
+            + String(format: " %.0f (mediana %.0f) → objetivo %.0f · k ×%.2f (tope ×%.1f por ruido)",
+                     srgb(level), srgb(med * hdr), srgb(target), k, kMax)
+        return (k, (useFace ? faceL : med), range, note)
+    }
     private let depth: CIImage?
     private let matte: CIImage?
     private var output: OutputOptions
@@ -651,6 +704,23 @@ final class BurstSession {
                 let faces = MGCLtm.detectFaces(fused, gain: hdr, context: p.decoder.ciContext)
                 caras = faces.count
                 // Con caras, BuildTonemapAndWeightCurves recibe flag = true (vector de caras no vacío).
+                // Sombras medidas en el RAW: el visor de Apple ya viene con su propio tono
+                // y no sirve para saber cuánta luz trajo el RAW (contraluz: visor 39, RAW 10).
+                if plan.kind == .normal && tuning.rawShadowLift,
+                   let grid = Self.lumaGrid(fused, context: p.decoder.ciContext) {
+                    let lift = Self.planShadowLift(grid: grid, faces: faces, hdr: hdr, iso: plan.iso,
+                                                   width: width, height: height)
+                    if lift.k > 1.05, let enc = cb.makeComputeCommandEncoder() {
+                        var prm = SIMD4<Float>(log2(lift.k), log2(max(lift.pivot, 1e-6)), lift.range, 0)
+                        enc.setTexture(fused, index: 0)
+                        enc.setBytes(&prm, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                        p.metal.dispatch(enc, "shadow_lift", width: width, height: height)
+                        enc.endEncoding()
+                        ShotLog.write("SOMBRAS RAW: " + lift.note)
+                    } else {
+                        ShotLog.write("SOMBRAS RAW: " + lift.note + " · sin cambio")
+                    }
+                }
                 let curves = MGCTone.build(hdr: hdr, flag: !faces.isEmpty, t2: t2)
                 // LTM completo de libgcam (RunHdrAndLcaRaw); sin caras el lcf vale 255.
                 if let fin = p.mgcFinish {
