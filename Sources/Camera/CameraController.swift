@@ -512,6 +512,12 @@ final class CameraController: NSObject, ObservableObject {
     private var photoGraph: (device: AVCaptureDevice, portraitPreview: Bool)?
     /// Si la cámara doble da RAW Bayer en este iPhone (se averigua la primera vez).
     private var dualHasRaw: Bool?
+    /// Retrato con muy poca luz: con la profundidad prendida la cámara doble llega a su
+    /// tope de exposición y el visor queda oscuro; se pasa a la principal sola (sin
+    /// profundidad de hardware, el desenfoque sale de la silueta). Vuelve al salir de Retrato.
+    private var portraitLowLight = false
+    private var portraitDarkChecks = 0
+    private var portraitChecks = 0
 
     /// Cuadros del visor de Retrato derechos (y espejados en la frontal).
     private func orientPortraitFrames() {
@@ -542,11 +548,15 @@ final class CameraController: NSObject, ObservableObject {
         }
         macroCrop = 1
         macroUsesTele = false
+        if m != .portrait { portraitLowLight = false }
+        portraitDarkChecks = 0
+        portraitChecks = 0
         switch m {
         case _ where useFront: use(front)
         case .portrait where lens == .ultraWide && ultraWide != nil: use(ultraWide)
         case .portrait where lens == .tele && telephoto != nil: use(telephoto)
         case .portrait where dualHasRaw == false: use(wide)
+        case .portrait where portraitLowLight: use(wide)
         case .portrait: use(dual ?? wide)
         case .macro where macroTele && telephoto != nil:
             use(telephoto)
@@ -1551,6 +1561,7 @@ final class CameraController: NSObject, ObservableObject {
         let maxDur = frameDur.isFinite && frameDur > 0 ? min(frameDur, maxExp) : maxExp
         // Solo cuando la exposición claramente no está intentando corregir (en una escena
         // oscura de verdad el AE ya está cerca del tope y no se toca nada).
+        watchPortraitLight(dev, median: median, dur: dur, maxDur: maxDur)
         let tooDark = median < 14 && dur < maxDur * 0.5 && dev.iso < f.maxISO * 0.5
         let tooBright = median > 240 && dur > 1.0 / 100 && dev.iso > f.minISO * 2
         let wrongMode = dev.exposureMode == .custom || dev.exposureMode == .locked
@@ -1574,6 +1585,33 @@ final class CameraController: NSObject, ObservableObject {
             if dev.isExposureModeSupported(.autoExpose) { dev.exposureMode = .autoExpose }
             if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
             if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+        }
+    }
+
+    /// Retrato: anota la exposición del visor una vez por entrada (para medir) y, si la
+    /// cámara doble está al tope con el visor oscuro ~2 s seguidos, pasa a la principal.
+    private func watchPortraitLight(_ dev: AVCaptureDevice, median: Int, dur: Double, maxDur: Double) {
+        guard mode == .portrait, !useFront else { portraitDarkChecks = 0; return }
+        let f = dev.activeFormat
+        let atLimit = dur >= maxDur * 0.9 || dev.iso >= f.maxISO * 0.9
+        let usesDepth = photoOutput.isDepthDataDeliveryEnabled
+        portraitChecks += 1
+        if portraitChecks == 4 {
+            ShotLog.write(String(format: "Retrato visor: mediana %ld · 1/%.0f s (tope 1/%.0f) · ISO %.0f (tope %.0f) · %@ · profundidad %@",
+                                 median, 1 / max(dur, 1e-6), 1 / max(maxDur, 1e-6), Double(dev.iso), Double(f.maxISO),
+                                 dev.localizedName, usesDepth ? "sí" : "no"))
+        }
+        guard !portraitLowLight, dev === dual, wide != nil else { portraitDarkChecks = 0; return }
+        if median < 22 && atLimit { portraitDarkChecks += 1 } else { portraitDarkChecks = 0 }
+        guard portraitDarkChecks >= 4 else { return }
+        portraitDarkChecks = 0
+        ShotLog.write(String(format: "Retrato: poca luz (mediana %ld, 1/%.0f s, ISO %.0f al tope con profundidad): pasa a la cámara principal sin profundidad",
+                             median, 1 / max(dur, 1e-6), Double(dev.iso)))
+        sessionQueue.async {
+            guard self.mode == .portrait, !self.portraitLowLight, self.activeBurst == nil else { return }
+            self.portraitLowLight = true
+            self.applyMode(.portrait, video: self.lastVideo)
+            self.publishAudio("Poca luz: Retrato con la cámara principal (el desenfoque sale de la silueta)")
         }
     }
 

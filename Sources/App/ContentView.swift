@@ -1002,7 +1002,7 @@ final class AppModel: ObservableObject {
     /// noche, contraluz y después lo que diga el clasificador). Cambia recién
     /// cuando la misma escena sale 2 veces seguidas (sin parpadeo del ícono).
     private func sceneLabels(_ labels: [(String, Float)]) {
-        guard settings.sceneAI, mode == .photo || mode == .portrait, !settings.useFront else { setScene(nil); return }
+        guard settings.sceneAI, mode == .photo || mode == .portrait || mode == .macro, !settings.useFront else { setScene(nil); return }
         lastSceneLabels = labels
         func area(_ k: [SubjectDetector.Kind]) -> CGFloat {
             lastSubjects.filter { k.contains($0.kind) }.map { $0.rect.width * $0.rect.height }.max() ?? 0
@@ -1057,7 +1057,7 @@ final class AppModel: ObservableObject {
         if s == .night, shotKind == .night || shotKind == .astro {
             return note + " (sin filtro: ya es toma de Noche) [\(top)]"
         }
-        if mode == .photo || mode == .portrait {
+        if mode == .photo || mode == .portrait || mode == .macro {
             if var lut = s.lut {
                 if s == .greenPlants || s == .insect { lut = settings.plantGreen.lut }
                 if LUTCache.shared.filter(named: lut) == nil, lut.hasSuffix("_ICAM.png") {
@@ -2142,14 +2142,9 @@ struct ContentView: View {
             .ignoresSafeArea()
 
             if model.resuming {
-                // Volviendo de segundo plano: se avisa en vez de dejar el último cuadro congelado.
-                ZStack {
-                    Color.black.opacity(0.55)
-                    VStack(spacing: 10) {
-                        ProgressView().tint(.white)
-                        Text("Reanudando cámara…").font(.footnote).foregroundColor(.white)
-                    }
-                }
+                // Volviendo de segundo plano: el último cuadro congelado se oscurece un
+                // momento hasta el primer cuadro nuevo (sin cartel: el usuario lo prefirió así).
+                Color.black.opacity(0.55)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
                 .transition(.opacity)
@@ -2285,6 +2280,7 @@ struct ContentView: View {
             nightLengthChip
             moonChip
         case .macro:
+            aiChip
             lookChip
             if model.camera.hasTelephoto {
                 Button { model.settings.macroTele.toggle() } label: {

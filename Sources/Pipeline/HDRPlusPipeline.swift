@@ -240,6 +240,10 @@ final class BurstSession {
     /// 48MP (ProRAW): Apple elige su propia exposición y no la del plan; se corrige
     /// la ganancia con la exposición real de la toma (antes salía 1-2 EV más oscura).
     private var tetCorrection: Float = 1
+    /// RAW guardado más oscuro de lo que mide el AE (gran angular con poca luz): Apple lo marca
+    /// con BaselineExposure alto (+2,8…+3,7 EV) y su visor ya lleva esa ganancia. En la principal
+    /// la marca va de 0 a ~1 EV y no se toca: solo se suma lo que pasa de 1,2 EV.
+    private var baselineCorrection: Float = 1
     private var mergedCount = 0
     /// Zoom por superresolución sobre el Bayer (reemplaza al merge RGB y al recorte).
     private var sr: SuperRes?
@@ -349,6 +353,12 @@ final class BurstSession {
         autoreleasepool {
             if let f = p.decoder.makeFilter(base.dng) {
                 ShotLog.write(String(format: "DNG base: baselineExposure %+.2f EV · exposure %+.2f", f.baselineExposure, f.exposure))
+                let excess = min(max(Float(f.baselineExposure) - 1.2, 0), 3)
+                if excess > 0.05, plan.kind != .highRes {
+                    baselineCorrection = pow(2, excess)
+                    ShotLog.write(String(format: "DNG base: RAW %.2f EV más oscuro que el visor · corrección ×%.2f (hdr total hasta ×32)",
+                                         excess, baselineCorrection))
+                }
             }
         }
         if plan.kind == .highRes {
@@ -539,7 +549,8 @@ final class BurstSession {
                                                            expectedFrames: plan.frameCount,
                                                            actualFrames: mergedCount,
                                                            target: tuning.targetMergedSNR)
-        let restore = plan.restoreGain * tetCorrection * pow(2, report.partialBurstEV) * tuning.whitePointScale
+        var restore = plan.restoreGain * tetCorrection * pow(2, report.partialBurstEV) * tuning.whitePointScale
+        if baselineCorrection > 1 { restore = max(restore, min(restore * baselineCorrection, 32)) }
         report.restoreGain = restore
 
         let sh = sharpenParams(snr: snrMerged)
