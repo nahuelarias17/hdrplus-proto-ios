@@ -354,9 +354,9 @@ final class BurstSession {
             if let f = p.decoder.makeFilter(base.dng) {
                 ShotLog.write(String(format: "DNG base: baselineExposure %+.2f EV · exposure %+.2f", f.baselineExposure, f.exposure))
                 let excess = min(max(Float(f.baselineExposure) - 1.2, 0), 3)
-                if excess > 0.05, plan.kind != .highRes {
+                if excess > 0.05, plan.kind != .highRes, tuning.compensateBaseline {
                     baselineCorrection = pow(2, excess)
-                    ShotLog.write(String(format: "DNG base: RAW %.2f EV más oscuro que el visor · corrección ×%.2f (hdr total hasta ×32)",
+                    ShotLog.write(String(format: "DNG base: RAW %.2f EV más oscuro que el visor · corrección ×%.2f (hdr total hasta ×16)",
                                          excess, baselineCorrection))
                 }
             }
@@ -550,7 +550,7 @@ final class BurstSession {
                                                            actualFrames: mergedCount,
                                                            target: tuning.targetMergedSNR)
         var restore = plan.restoreGain * tetCorrection * pow(2, report.partialBurstEV) * tuning.whitePointScale
-        if baselineCorrection > 1 { restore = max(restore, min(restore * baselineCorrection, 32)) }
+        if baselineCorrection > 1 { restore = max(restore, min(restore * baselineCorrection, 16)) }
         report.restoreGain = restore
 
         let sh = sharpenParams(snr: snrMerged)

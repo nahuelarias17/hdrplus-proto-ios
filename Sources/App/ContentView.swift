@@ -234,7 +234,7 @@ final class AppModel: ObservableObject {
         case .night: return astroActive ? .astro : .night
         case .longExposure: return .longExposure
         case .highRes: return .highRes
-        case .photo, .portrait: return autoNightNow ? .night : .normal
+        case .photo, .portrait, .macro: return autoNightNow ? .night : .normal
         default: return .normal
         }
     }
@@ -1529,6 +1529,8 @@ final class AppModel: ObservableObject {
         if bs.on.contains(.upscale) { t.upscale = bs.upscale }
         t.heif10 = settings.output.heif10
         t.portraitAIDepth = settings.output.portraitAIDepth
+        // Macro con el gran angular: su RAW viene más oscuro con poca luz (BaselineExposure alto).
+        t.compensateBaseline = mode == .macro && !camera.macroUsesTele
         let kind = shotKind
         // Exposición y calidad del modo.
         // Noche (también la automática de Foto y Retrato) usa la exposición de Noche.
@@ -2997,7 +2999,7 @@ struct ContentView: View {
                 // Como GCam (jbq): en Noche, y en Foto/Retrato con poca luz, el obturador es el de
                 // Noche con la duración de la toma; mientras captura, la cuenta regresiva y el avance.
                 let night = model.mode == .night
-                    || ((model.mode == .photo || model.mode == .portrait) && model.nightWillApply)
+                    || ((model.mode == .photo || model.mode == .portrait || model.mode == .macro) && model.nightWillApply)
                 if let c = model.captureLeft, model.busy {
                     Circle().fill(Color(white: 0.15)).frame(width: 64, height: 64)
                     Circle().trim(from: 0, to: c.progress)

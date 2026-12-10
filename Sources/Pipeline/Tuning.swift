@@ -146,6 +146,8 @@ struct Tuning {
     var dehaze: Float = 0
     var blackLevelOffset: Float = 0
     var whitePointScale: Float = 1
+    /// Sumar la ganancia que marca BaselineExposure por encima de 1,2 EV (solo Macro con gran angular).
+    var compensateBaseline = false
     /// Escala de la exposición sintética larga (sombras) y corta (luces).
     var shadowsScale: Float = 1
     var highlightsScale: Float = 1
