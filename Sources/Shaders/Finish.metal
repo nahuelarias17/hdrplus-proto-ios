@@ -517,3 +517,18 @@ kernel void rn8p_match(texture2d<half, access::read> src [[texture(0)]],
     float g = (yn - 0.2126f * r - 0.0722f * b) / 0.7152f;
     dst.write(half4(half3(clamp(float3(r, g, b), 0.0f, 1.0f)), h.a), gid);
 }
+
+
+// Baja solo la saturación de los colores muy saturados (k = 0…0,5); grises, piel y
+// colores suaves casi no cambian. Se usa de día con ganancia alta (ver HDRPlusPipeline).
+kernel void chroma_tame(texture2d<half, access::read_write> t [[texture(0)]],
+                        constant float &k [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= t.get_width() || gid.y >= t.get_height()) return;
+    float4 c = float4(t.read(gid));
+    float y = dot(c.rgb, float3(0.299f, 0.587f, 0.114f));
+    float3 d = c.rgb - y;
+    float C = max(max(fabs(d.r), fabs(d.g)), fabs(d.b));
+    float s = 1.0f - k * smoothstep(0.08f, 0.35f, C);
+    t.write(half4(half3(y + d * s), half(c.a)), gid);
+}

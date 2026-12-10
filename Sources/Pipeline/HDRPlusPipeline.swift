@@ -739,6 +739,20 @@ final class BurstSession {
             p.metal.dispatch(enc2, "sharpen", width: width, height: height)
             enc2.endEncoding()
         }
+        // Color de día con ganancia alta (contraluz, exteriores): el acabado MGC con hdr ×7…16
+        // satura mucho los colores ya fuertes (cielo, pileta, verdes). Como vibrance al revés:
+        // solo se bajan los colores muy saturados, de a poco según el hdr; la piel y los colores
+        // suaves no cambian. Noche y fotos con hdr ≤ 4,5 quedan idénticas.
+        if mgcFinished && plan.kind == .normal {
+            var k = min(max((restore - 4.5) / 5, 0), 1) * 0.5
+            if k > 0.01, let enc = cb.makeComputeCommandEncoder() {
+                enc.setTexture(a, index: 0)
+                enc.setBytes(&k, length: MemoryLayout<Float>.stride, index: 0)
+                p.metal.dispatch(enc, "chroma_tame", width: width, height: height)
+                enc.endEncoding()
+                ShotLog.write(String(format: "COLOR: hdr ×%.1f → colores fuertes −%.0f %%", restore, k * 100))
+            }
+        }
         // Zoom digital del RAW (a → b), antes del retrato para que coincida con la
         // profundidad y el matte, que salen de una toma procesada ya con zoom.
         var cur = a
