@@ -501,6 +501,20 @@ final class CameraController: NSObject, ObservableObject {
     /// Si la cámara doble da RAW Bayer en este iPhone (se averigua la primera vez).
     private var dualHasRaw: Bool?
 
+    /// Cuadros del visor de Retrato derechos (y espejados en la frontal).
+    private func orientPortraitFrames() {
+        guard let c = videoDataOutput.connection(with: .video) else { return }
+        if #available(iOS 17.0, *) {
+            if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
+        } else if c.isVideoOrientationSupported {
+            c.videoOrientation = .portrait
+        }
+        if c.isVideoMirroringSupported {
+            c.automaticallyAdjustsVideoMirroring = false
+            c.isVideoMirrored = useFront
+        }
+    }
+
     private func configurePhoto(_ m: CaptureMode) {
         let started = Date()
         var commits = 1
@@ -581,20 +595,7 @@ final class CameraController: NSObject, ObservableObject {
                                                 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
             videoDataOutput.alwaysDiscardsLateVideoFrames = true
             videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
-            if session.canAddOutput(videoDataOutput) {
-                session.addOutput(videoDataOutput)
-                if portraitPreview, let c = videoDataOutput.connection(with: .video) {
-                    if #available(iOS 17.0, *) {
-                        if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
-                    } else if c.isVideoOrientationSupported {
-                        c.videoOrientation = .portrait
-                    }
-                    if c.isVideoMirroringSupported {
-                        c.automaticallyAdjustsVideoMirroring = false
-                        c.isVideoMirrored = useFront
-                    }
-                }
-            }
+            if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
         }
         tracker.rotated = m == .portrait
         tracker.stop()
@@ -610,6 +611,10 @@ final class CameraController: NSObject, ObservableObject {
             session.commitConfiguration()
             commits += 1
         }
+        // El giro se aplica con la cámara ya armada: dentro de la misma configuración
+        // en que cambia la lente, iOS puede no aceptarlo y el visor de Retrato
+        // recibía cuadros acostados (se veía una imagen de costado encima).
+        if portraitPreview { orientPortraitFrames() }
         formats = rawFormats()
         if let dev = device { photoGraph = (dev, portraitPreview) }
         ShotLog.write(String(format: "MODO %@ · cámara lista en %.0f ms (%@, %d aplicación%@)", m.rawValue,

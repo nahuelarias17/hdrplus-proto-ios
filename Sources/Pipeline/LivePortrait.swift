@@ -53,7 +53,10 @@ final class LivePortrait {
 
     /// Cola de video.
     func handle(_ sample: CMSampleBuffer) {
-        guard let pb = CMSampleBufferGetImageBuffer(sample) else { return }
+        // Solo cuadros derechos: al entrar a Retrato todavía pueden llegar cuadros
+        // acostados del modo anterior y quedaban pintados encima del visor.
+        guard let pb = CMSampleBufferGetImageBuffer(sample),
+              CVPixelBufferGetHeight(pb) >= CVPixelBufferGetWidth(pb) else { return }
         lock.lock()
         if frozen { lock.unlock(); return }
         let launch = !busy
