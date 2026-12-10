@@ -1253,11 +1253,30 @@ final class CameraController: NSObject, ObservableObject {
                 completion(.failure(CameraError.notReady))
                 return
             }
+            // Astro: foco al infinito (como Pixel). El cielo no tiene contraste y el
+            // autofoco se iba a cerca (foto desenfocada del 8/12). Si el usuario puso
+            // foco manual, se respeta; al terminar vuelve el autofoco.
+            var astroFocus = false
+            if plan.kind == .astro, dev.focusMode != .locked, dev.isLockingFocusWithCustomLensPositionSupported,
+               (try? dev.lockForConfiguration()) != nil {
+                dev.setFocusModeLocked(lensPosition: 1.0)
+                dev.unlockForConfiguration()
+                astroFocus = true
+                ShotLog.write("Astro: foco fijo al infinito (lente 1.0)")
+                Thread.sleep(forTimeInterval: 0.4)   // que la lente llegue antes del primer cuadro
+            }
             let burst = BurstCaptureDelegate(target: plan.frameCount, plan: plan,
                                              minISO: dev.activeFormat.minISO,
                                              keepBayer: keepBayer,
                                              onFrame: onFrame) { [weak self] result in
-                self?.sessionQueue.async { self?.activeBurst = nil }
+                self?.sessionQueue.async {
+                    self?.activeBurst = nil
+                    if astroFocus, let d = self?.device, d.isFocusModeSupported(.continuousAutoFocus),
+                       (try? d.lockForConfiguration()) != nil {
+                        d.focusMode = .continuousAutoFocus
+                        d.unlockForConfiguration()
+                    }
+                }
                 completion(result)
             }
             burst.requestNext = { [weak self, weak burst] count in
