@@ -114,7 +114,9 @@ enum AIScene: Int, CaseIterable {
         case .sunriseSunset: return "A-SUNRISE_SUNSET.png"
         case .cat: return "A-CAT.png"
         case .dog: return "A-DOG.png"
-        case .greenPlants: return "A-GREEN_PLANTS.png"
+        // Verde de la config "Universal Click" (LMC R17): verdes ×1,35 sin ir a amarillo y
+        // curva −7/+21, sobre el filtro de MIUI. Si no está, se usa el de MIUI.
+        case .greenPlants: return "A-GREEN_PLANTS_ICAM.png"
         case .night: return "A-NIGHT.png"
         case .snow: return "A-SNOW.png"
         case .sea: return "A-SEA.png"
@@ -136,7 +138,7 @@ enum AIScene: Int, CaseIterable {
         case .temple: return "A-TEMPLE.png"
         case .beach: return "A-BEACH.png"
         // Bichos: el verde de plantas (suelen estar sobre hojas o flores).
-        case .insect: return "A-GREEN_PLANTS.png"
+        case .insect: return "A-GREEN_PLANTS_ICAM.png"
         }
     }
 

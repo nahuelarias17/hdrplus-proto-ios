@@ -211,6 +211,9 @@ final class BurstSession {
     private var accum: MTLBuffer?
     private var mp: MergeParams?
     private var baseGain: Float = 1
+    /// 48MP (ProRAW): Apple elige su propia exposición y no la del plan; se corrige
+    /// la ganancia con la exposición real de la toma (antes salía 1-2 EV más oscura).
+    private var tetCorrection: Float = 1
     private var mergedCount = 0
     /// Zoom por superresolución sobre el Bayer (reemplaza al merge RGB y al recorte).
     private var sr: SuperRes?
@@ -286,6 +289,15 @@ final class BurstSession {
         let tex = try decodeClean(base)
         if let f = p.decoder.makeFilter(base.dng) {
             ShotLog.write(String(format: "DNG base: baselineExposure %+.2f EV · exposure %+.2f", f.baselineExposure, f.exposure))
+        }
+        if plan.kind == .highRes {
+            let planTET = plan.durationSeconds * Double(plan.iso)
+            let realTET = base.exposureSeconds * Double(base.iso)
+            if planTET > 0, realTET > 0 {
+                tetCorrection = Float(min(max(planTET / realTET, 1), 8))
+            }
+            ShotLog.write(String(format: "48MP: plan %.4f s ISO %.0f · real %.4f s ISO %.0f · corrección ×%.2f",
+                                 plan.durationSeconds, plan.iso, base.exposureSeconds, base.iso, tetCorrection))
         }
         // También en Retrato: SR deja la imagen ya ampliada al tamaño final (como el
         // zoom_crop que se saltea), así que la profundidad y el matte siguen calzando.
@@ -437,7 +449,7 @@ final class BurstSession {
                                                            expectedFrames: plan.frameCount,
                                                            actualFrames: mergedCount,
                                                            target: tuning.targetMergedSNR)
-        let restore = plan.restoreGain * pow(2, report.partialBurstEV) * tuning.whitePointScale
+        let restore = plan.restoreGain * tetCorrection * pow(2, report.partialBurstEV) * tuning.whitePointScale
         report.restoreGain = restore
 
         let sh = sharpenParams(snr: snrMerged)

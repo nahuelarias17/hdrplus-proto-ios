@@ -961,6 +961,12 @@ final class AppModel: ObservableObject {
         if area([.dog]) > 0.04 { c = .dog }
         else if area([.cat]) > 0.04 { c = .cat }
         else if area([.face]) > 0.01 { c = .human }
+        // Con gente en cuadro manda la persona (como el ASD de MIUI, que pone las caras
+        // primero): en Retrato alcanza con cualquier cara o cuerpo; en Foto, con un cuerpo
+        // grande o con que el clasificador vea gente (antes ganaba "Edificio").
+        else if mode == .portrait && (area([.face]) > 0 || area([.person]) > 0) { c = .human }
+        else if area([.person]) > 0.05 { c = .human }
+        else if labels.contains(where: { ["people", "person", "adult", "child", "baby", "portrait", "selfie"].contains($0.0) && $0.1 >= 0.3 }) { c = .human }
         else if camera.isDark { c = .night }
         else if camera.highlights.clippedFraction > 0.03 { c = .backlight }
         else { c = AIScene.classify(labels) }
@@ -997,7 +1003,10 @@ final class AppModel: ObservableObject {
         guard let s = aiScene else { return " · escena — [\(top)]" }
         var note = " · escena \(s.name)"
         if mode == .photo || mode == .portrait {
-            if let lut = s.lut {
+            if var lut = s.lut {
+                if LUTCache.shared.filter(named: lut) == nil, lut.hasSuffix("_ICAM.png") {
+                    lut = lut.replacingOccurrences(of: "_ICAM.png", with: ".png")
+                }
                 if t.lutName != nil {
                     note += " (sin filtro: la config tiene LUT)"
                 } else if LUTCache.shared.filter(named: lut) != nil {
@@ -1466,7 +1475,11 @@ final class AppModel: ObservableObject {
         switch true {
         case kind == .astro: t.shotEV = t.evAstro; t.heicQuality = t.qualityNight
         case kind == .night: t.shotEV = t.evNight; t.heicQuality = t.qualityNight
-        case mode == .portrait: t.shotEV = t.evPortrait; t.heicQuality = t.qualityPortrait
+        case mode == .portrait:
+            t.shotEV = t.evPortrait; t.heicQuality = t.qualityPortrait
+            // Retrato: el contraluz extendido (hasta ×16) solo hasta ×12,5. Las tomas que no
+            // pasan de ×9,8 (la gran mayoría) no cambian; solo se suaviza el extremo.
+            t.backlitMaxHdrRatio = min(t.backlitMaxHdrRatio, 12.5)
         default: t.shotEV = t.evPhoto; t.heicQuality = t.qualityPhoto
         }
         let sceneNote = applyScene(to: &t)
@@ -2174,6 +2187,7 @@ struct ContentView: View {
             lookChip
             rawChip
         case .highRes:
+            aiChipOff
             mp48Chip
             lookChip
             rawChip
@@ -2530,6 +2544,25 @@ struct ContentView: View {
                   systemImage: model.mode == .portrait ? "camera.aperture" : "slider.horizontal.3")
                 .chip(highlight: showLook)
         }
+    }
+
+    /// En 48MP la Cámara AI no actúa (toma ProRAW única): el botón queda gris, tachado
+    /// y deshabilitado, como hace MIUI con los botones que no aplican al modo.
+    private var aiChipOff: some View {
+        Text("AI")
+            .chip()
+            .opacity(0.4)
+            .overlay(
+                GeometryReader { g in
+                    Path { p in
+                        p.move(to: CGPoint(x: 6, y: g.size.height - 4))
+                        p.addLine(to: CGPoint(x: g.size.width - 6, y: 4))
+                    }
+                    .stroke(Color.white.opacity(0.8), lineWidth: 1.5)
+                }
+            )
+            .allowsHitTesting(false)
+            .accessibilityLabel("Cámara AI no disponible en 48MP")
     }
 
     /// Botón AI de MIUI: "AI" apagado; amarillo encendido; con escena, su ícono.
