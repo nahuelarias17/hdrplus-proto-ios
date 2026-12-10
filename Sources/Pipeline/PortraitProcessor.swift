@@ -68,19 +68,25 @@ final class PortraitProcessor {
         var fineMatte: CIImage?
         // La imagen llega acostada (sensor apaisado): a veces Vision no ve a la persona así.
         // Si no la encuentra, se prueba girada 90° y la máscara se vuelve a girar.
+        // Foto horizontal o vertical, el sensor la entrega en una sola orientación: se prueban
+        // las otras tres (giro y su inverso para volver la máscara).
         var personPB = seg.results?.first?.pixelBuffer.flatMap { coverage($0) > 0.01 ? $0 : nil }
-        var personTurned = false
+        var undo: CGImagePropertyOrientation?
         if personPB == nil {
-            let seg2 = VNGeneratePersonSegmentationRequest()
-            seg2.qualityLevel = .accurate
-            seg2.outputPixelFormat = kCVPixelFormatType_OneComponent8
-            try? VNImageRequestHandler(ciImage: image.oriented(.right), options: [:]).perform([seg2])
-            if let pb2 = seg2.results?.first?.pixelBuffer, coverage(pb2) > 0.01 { personPB = pb2; personTurned = true }
+            for (turn, back) in [(CGImagePropertyOrientation.right, CGImagePropertyOrientation.left),
+                                 (.left, .right), (.down, .down)] {
+                let seg2 = VNGeneratePersonSegmentationRequest()
+                seg2.qualityLevel = .accurate
+                seg2.outputPixelFormat = kCVPixelFormatType_OneComponent8
+                try? VNImageRequestHandler(ciImage: image.oriented(turn), options: [:]).perform([seg2])
+                if let pb2 = seg2.results?.first?.pixelBuffer, coverage(pb2) > 0.01 { personPB = pb2; undo = back; break }
+            }
         }
+        let personTurned = undo != nil
         if let pb = personPB {
-            mask = personTurned ? CIImage(cvPixelBuffer: pb).oriented(.left) : CIImage(cvPixelBuffer: pb)
-            fineMatte = personTurned ? CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()]).oriented(.left)
-                                     : CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()])
+            let m0 = CIImage(cvPixelBuffer: pb), f0 = CIImage(cvPixelBuffer: pb, options: [.colorSpace: NSNull()])
+            mask = undo.map { m0.oriented($0) } ?? m0
+            fineMatte = undo.map { f0.oriented($0) } ?? f0
             if personTurned { result.extra = "persona (girada)" }
             result.subject = "persona"
             if let appleMatte, !personTurned {
