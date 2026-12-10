@@ -494,13 +494,31 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - Foto (RAW)
 
+    /// Estado del armado de foto que ya está en la sesión: si el modo nuevo usa la
+    /// misma cámara y el mismo tipo de visor, no se sacan ni se vuelven a poner las
+    /// salidas (cada vez que se tocan, iOS reinicia la cámara por dentro).
+    private var photoGraph: (device: AVCaptureDevice, portraitPreview: Bool)?
+    /// Si la cámara doble da RAW Bayer en este iPhone (se averigua la primera vez).
+    private var dualHasRaw: Bool?
+
     private func configurePhoto(_ m: CaptureMode) {
+        let started = Date()
+        var commits = 1
         session.beginConfiguration()
-        detachAll(keepAudio: false)
+        let fromPhoto = photoGraph != nil && session.outputs.contains { $0 === photoOutput }
+        if fromPhoto {
+            // Entre modos de foto solo se sacan las salidas que no son de foto.
+            for o in session.outputs where o !== photoOutput && o !== videoDataOutput { session.removeOutput(o) }
+            if let a = audioInput { session.removeInput(a); audioInput = nil }
+        } else {
+            detachAll(keepAudio: false)
+            photoGraph = nil
+        }
         macroCrop = 1
         macroUsesTele = false
         switch m {
         case _ where useFront: use(front)
+        case .portrait where dualHasRaw == false: use(wide)
         case .portrait: use(dual ?? wide)
         case .macro where macroTele && telephoto != nil:
             use(telephoto)
@@ -515,39 +533,57 @@ final class CameraController: NSObject, ObservableObject {
         default: use(mainCamera)
         }
         processedBurst = false
-        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
-        if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+        if !session.outputs.contains(where: { $0 === photoOutput }), session.canAddOutput(photoOutput) {
+            session.addOutput(photoOutput)
+        }
+        if session.sessionPreset != .photo, session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
         photoOutput.maxPhotoQualityPrioritization = .quality
-        proRAW = m == .highRes && photoOutput.isAppleProRAWSupported
-        if photoOutput.isAppleProRAWSupported { photoOutput.isAppleProRAWEnabled = proRAW }
+        let wantProRAW = m == .highRes && photoOutput.isAppleProRAWSupported
+        proRAW = wantProRAW
+        if photoOutput.isAppleProRAWSupported, photoOutput.isAppleProRAWEnabled != wantProRAW {
+            photoOutput.isAppleProRAWEnabled = wantProRAW
+        }
         if #available(iOS 16.0, *), let dev = device {
             let dims = dev.activeFormat.supportedMaxPhotoDimensions
-            if let maxDim = dims.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) {
+            if let maxDim = dims.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }),
+               photoOutput.maxPhotoDimensions.width != maxDim.width || photoOutput.maxPhotoDimensions.height != maxDim.height {
                 photoOutput.maxPhotoDimensions = maxDim
             }
         }
-        session.commitConfiguration()
 
         // Retrato: la cámara doble tiene que dar RAW Bayer; si no, se vuelve a la principal.
-        var formats = rawFormats()
-        if m == .portrait, formats.isEmpty, device === dual {
-            session.beginConfiguration()
-            use(wide)
+        // Solo la primera vez hace falta aplicar la configuración para saberlo.
+        var formats: [OSType] = []
+        if m == .portrait, dualHasRaw == nil, let d = dual, device === d {
             session.commitConfiguration()
+            commits += 1
             formats = rawFormats()
+            dualHasRaw = !formats.isEmpty
+            session.beginConfiguration()
+            if formats.isEmpty { use(wide) }
         }
-        session.beginConfiguration()
-        photoOutput.isDepthDataDeliveryEnabled = m == .portrait && photoOutput.isDepthDataDeliverySupported
-        photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isDepthDataDeliveryEnabled
-            && photoOutput.isPortraitEffectsMatteDeliverySupported
-        if m == .portrait {
-            // Cuadros del visor para mostrar el desenfoque en vivo.
-            videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        // Profundidad: se apaga acá; en Retrato se prende después de aplicar la cámara
+        // doble (antes iOS todavía no sabe si la admite).
+        if m != .portrait {
+            if photoOutput.isPortraitEffectsMatteDeliveryEnabled { photoOutput.isPortraitEffectsMatteDeliveryEnabled = false }
+            if photoOutput.isDepthDataDeliveryEnabled { photoOutput.isDepthDataDeliveryEnabled = false }
+        }
+
+        // Cuadros del visor. Se rearman solo si cambió la cámara o el tipo de visor
+        // (Retrato: BGRA derecho para el desenfoque en vivo; el resto: sin girar,
+        // para el botón TF y la medición de luces de la ráfaga).
+        let portraitPreview = m == .portrait
+        let keepFrames = fromPhoto && session.outputs.contains { $0 === videoDataOutput }
+            && photoGraph?.device === device && photoGraph?.portraitPreview == portraitPreview
+        if !keepFrames {
+            if session.outputs.contains(where: { $0 === videoDataOutput }) { session.removeOutput(videoDataOutput) }
+            videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: portraitPreview
+                                                ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
             videoDataOutput.alwaysDiscardsLateVideoFrames = true
             videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
             if session.canAddOutput(videoDataOutput) {
                 session.addOutput(videoDataOutput)
-                if let c = videoDataOutput.connection(with: .video) {
+                if portraitPreview, let c = videoDataOutput.connection(with: .video) {
                     if #available(iOS 17.0, *) {
                         if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
                     } else if c.isVideoOrientationSupported {
@@ -559,14 +595,6 @@ final class CameraController: NSObject, ObservableObject {
                     }
                 }
             }
-        } else {
-            // Cuadros del visor sin girar (orientación del sensor): botón TF y
-            // medición de luces para la exposición de la ráfaga.
-            videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
-                                                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
-            videoDataOutput.alwaysDiscardsLateVideoFrames = true
-            videoDataOutput.setSampleBufferDelegate(self, queue: videoQueue)
-            if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
         }
         tracker.rotated = m == .portrait
         tracker.stop()
@@ -575,6 +603,18 @@ final class CameraController: NSObject, ObservableObject {
         userTap = false
         autoPoint = nil
         session.commitConfiguration()
+        if m == .portrait, photoOutput.isDepthDataDeliverySupported, !photoOutput.isDepthDataDeliveryEnabled {
+            session.beginConfiguration()
+            photoOutput.isDepthDataDeliveryEnabled = true
+            photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
+            session.commitConfiguration()
+            commits += 1
+        }
+        formats = rawFormats()
+        if let dev = device { photoGraph = (dev, portraitPreview) }
+        ShotLog.write(String(format: "MODO %@ · cámara lista en %.0f ms (%@, %d aplicación%@)", m.rawValue,
+                             Date().timeIntervalSince(started) * 1000, fromPhoto ? "sin rearmar" : "armado completo",
+                             commits, commits == 1 ? "" : "es"))
 
         // Cámara virtual (doble): en Retrato se fija la lente principal. Si al hacer
         // zoom pasara al tele, cambian el ISO, los tiempos y el RAW en plena ráfaga.
@@ -631,6 +671,7 @@ final class CameraController: NSObject, ObservableObject {
     // MARK: - Video (película)
 
     private func configureMovie(_ m: CaptureMode, _ base: VideoSettings) {
+        photoGraph = nil
         var vs = base
         switch m {
         case .slowMotion:
@@ -688,6 +729,7 @@ final class CameraController: NSObject, ObservableObject {
     // MARK: - Frames (timelapse, video nocturno, panorama, photo sphere)
 
     private func configureFrames(_ m: CaptureMode, _ base: VideoSettings) {
+        photoGraph = nil
         var vs = base
         switch m {
         case .timelapse:
